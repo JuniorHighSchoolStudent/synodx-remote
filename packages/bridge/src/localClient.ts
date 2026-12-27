@@ -95,7 +95,15 @@ export class LoopbackSynodxClient {
     }
   }
 
-  async executeRpc(req: RpcRequestEnvelope, deviceToken: string): Promise<RpcResponseEnvelope> {
+  async executeRpc(
+    req: RpcRequestEnvelope,
+    deviceToken: string,
+    options?: { signal?: AbortSignal },
+  ): Promise<RpcResponseEnvelope> {
+    const aborted = (): RpcResponseEnvelope => ({
+      schema: RPC_SCHEMA, kind: 'res', req_id: req.req_id, status: 502, body: { error: 'rpc_aborted' },
+    });
+    if (options?.signal?.aborted) return aborted();
     let safePath: string;
     try {
       safePath = validateRpcApiPath(req.path);
@@ -108,10 +116,12 @@ export class LoopbackSynodxClient {
     };
     try {
       const result = req.method === 'GET' && safePath === '/api/v1/mobile/feed'
-        ? await this.executeMobileFeed(req, deviceToken, headers)
-        : await this.executeDirect(req, safePath, headers);
+        ? await this.executeMobileFeed(req, deviceToken, headers, options?.signal)
+        : await this.executeDirect(req, safePath, headers, options?.signal);
+      if (options?.signal?.aborted) return aborted();
       return { schema: RPC_SCHEMA, kind: 'res', req_id: req.req_id, status: result.status, body: result.body };
     } catch (err) {
+      if (options?.signal?.aborted || (err instanceof Error && err.name === 'AbortError')) return aborted();
       return {
         schema: RPC_SCHEMA,
         kind: 'res',
@@ -136,8 +146,9 @@ export class LoopbackSynodxClient {
     req: RpcRequestEnvelope,
     safePath: string,
     headers: Record<string, string>,
+    signal?: AbortSignal,
   ): Promise<JsonFetchResult> {
-    const init: RequestInit = { method: req.method, headers, redirect: 'error' };
+    const init: RequestInit = { method: req.method, headers, redirect: 'error', signal };
     if (req.method === 'POST') {
       headers['Content-Type'] = 'application/json';
       init.body = JSON.stringify(req.body ?? {});
@@ -149,10 +160,11 @@ export class LoopbackSynodxClient {
     req: RpcRequestEnvelope,
     deviceToken: string,
     headers: Record<string, string>,
+    signal?: AbortSignal,
   ): Promise<JsonFetchResult> {
     const upstream = await fetchJsonResponse(
       this.buildTarget('/api/v1/mobile/feed', req.query),
-      { method: 'GET', headers, redirect: 'error' },
+      { method: 'GET', headers, redirect: 'error', signal },
       this.fetchImpl,
     );
     if (upstream.status !== 404) return upstream;
