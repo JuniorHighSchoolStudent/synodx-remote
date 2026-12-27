@@ -1,24 +1,34 @@
 # synodx-remote
 
-面向 **SynodX** 的独立零知识端到端加密（E2EE）远程控制套件，统一采用 TypeScript + Node 24 Monorepo 构建，使前后端与浏览器 PWA 100% 共享同一套协议与 WebCrypto 加密原语。
+面向 **SynodX** 的独立零知识端到端加密（E2EE）远程控制套件，统一采用 TypeScript + Node 24 Monorepo 构建，使宿主机守护进程、盲中继与移动端 PWA 100% 共享同一套协议与 WebCrypto 加密原语。
 
-## 架构组件
+## 架构与协议文档
+
+- **[架构说明](docs/architecture.md)**：总体分层架构、模块单向依赖、安全不变量与分阶段演进路线
+- **[Remote Control Protocol v1](docs/protocol-v1.md)**：中继帧协议（`synodx-relay-wire/1`）、端到端加密规范（`synodx-e2ee/1`）、密文 RPC（`synodx-rpc/1`）与脱敏通知契约
+
+## 工作区组成
 
 | 包 | 职责 |
 |---|---|
-| `packages/protocol` | `synodx-relay-wire/1`、`synodx-e2ee/1`（X25519 + HKDF-SHA256 + AES-256-GCM）、`synodx-rpc/1`、无状态 `relay_ticket` 与白名单 `NotifySummary` 脱敏器 |
-| `packages/relay` | 零知识 WSS 盲中继（按 `(host_id, channel_id, recipient)` 有界密文环形缓冲）、内嵌静态 PWA 托管与受限企业微信固定出口代理 |
-| `packages/bridge` | PC 端纯出站自愈守护进程（零入站端口，仅访问 `127.0.0.1` 本机 SynodX，管理多设备独立 E2EE 信道与 SSE 转发） |
-| `packages/notifier` | 脱敏推送与交互适配器（飞书群 Webhook / 交互卡片解析 + 企业微信自建应用/微信插件），强制仅发送白名单 `NotifySummary` |
-| `packages/pwa` | Mobile-First PWA（免应用商店审核，支持局域网/Tailscale 直连与公网 E2EE WSS 自动切换、审批卡片与本地优先语音派活） |
+| `packages/protocol` | Wire/RPC Schema、WebCrypto `X25519 + HKDF-SHA256 + AES-256-GCM`、无状态 `relay_ticket` 与白名单 `NotifySummary` 脱敏器 |
+| `packages/relay` | 零知识 WSS 盲中继（有界密文环形补帧）、静态 PWA 托管与受控企业微信出口代理 |
+| `packages/bridge` | PC 端纯出站自愈守护进程（零入站端口，仅访问 `127.0.0.1` 本机控制面，管理每设备独立 E2EE 信道） |
+| `packages/notifier` | 脱敏推送与回调适配器（飞书卡片 / `open_id` 白名单 RBAC 回调解析 + 企业微信自建应用/微信插件） |
+| `packages/pwa` | Mobile-First PWA（免应用商店审核，支持局域网/Tailscale 直连与公网 E2EE WSS 自动切换、审批卡片与语音派活） |
 
-## 快速验证
+## 独立开发与验证
+
+本仓库与 `synodx` 主仓通过 [Remote Control Protocol v1](docs/protocol-v1.md) 协议解耦，可直接独立开发、构建并运行包含 Mock 控制面的端到端测试：
 
 ```bash
 npm install
 npm run build
 npm run typecheck
 npm test
+
+# 独立启动 PWA 前端开发服务器
+npm run dev -w @synodx/pwa
 ```
 
 ## 自托管部署
