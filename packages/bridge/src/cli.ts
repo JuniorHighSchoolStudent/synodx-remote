@@ -1,5 +1,3 @@
-import os from 'node:os';
-import path from 'node:path';
 import {
   FeishuWebhookNotifier,
   NotificationDispatcher,
@@ -7,6 +5,7 @@ import {
   type NotifierChannel,
 } from '@synodx/notifier';
 import { HostOutboundBridge } from './bridge.js';
+import { resolveBridgeEnvDefaults, runBridgeCliCommand } from './cliCommands.js';
 import { HostBridgeStore } from './hostStore.js';
 
 function buildNotifierFromEnv(): NotificationDispatcher | undefined {
@@ -38,20 +37,27 @@ function buildNotifierFromEnv(): NotificationDispatcher | undefined {
 }
 
 async function main(): Promise<void> {
-  const hostId = process.env.SYNODX_HOST_ID || os.hostname().replace(/[^A-Za-z0-9._-]/g, '-');
-  const stateDir = process.env.BRIDGE_STATE_DIR || path.join(os.homedir(), '.synodx-bridge');
-  const localSynodxUrl = process.env.SYNODX_LOCAL_URL || 'http://127.0.0.1:8765';
-  const relayWsUrl = process.env.RELAY_WS_URL || '';
+  const result = await runBridgeCliCommand(process.argv.slice(2), process.env);
+  if (!result.runDaemon || result.exitCode !== 0) {
+    if (result.stdout) process.stdout.write(result.stdout);
+    if (result.stderr) process.stderr.write(result.stderr);
+    process.exit(result.exitCode);
+  }
+  const defaults = resolveBridgeEnvDefaults(process.env);
+  const relayWsUrl = defaults.relayWsUrl || '';
   const relayHostSecret = process.env.RELAY_HOST_SECRET || '';
   if (!relayWsUrl || !relayHostSecret) {
     throw new Error('RELAY_WS_URL and RELAY_HOST_SECRET are required');
   }
-  const store = await HostBridgeStore.open(stateDir, hostId);
+  const store = await HostBridgeStore.open(defaults.stateDir, undefined, {
+    explicitHostId: defaults.explicitHostId,
+    fallbackHostId: defaults.fallbackHostId,
+  });
   const enableSse = process.env.SYNODX_ENABLE_SSE === 'true' || process.env.SYNODX_ENABLE_SSE === '1';
   const bridge = new HostOutboundBridge({
     relayWsUrl,
     relayHostSecret,
-    localSynodxUrl,
+    localSynodxUrl: defaults.localSynodxUrl,
     store,
     notifier: buildNotifierFromEnv(),
     enableSseSubscription: enableSse,
