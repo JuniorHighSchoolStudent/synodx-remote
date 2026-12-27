@@ -17,7 +17,7 @@ Thumbs.db
 .vscode/
 .idea/
 
-# Local AI / spec-kit tooling (kept local, excluded from public repo)
+# Local AI / spec-kit / agent-coop tooling (kept local, excluded from public repo)
 .agents/
 .claude/
 .cursor/
@@ -26,3 +26,4 @@ Thumbs.db
 .spec-kit-pre-commit.json
 spec-kit.lock.json
 AGENTS.md
+coordination/
