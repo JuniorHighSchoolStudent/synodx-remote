@@ -21,13 +21,13 @@ npm run typecheck
 npm test
 ```
 
-## 自托管部署（传源码到 VPS 直接编译，不依赖本机 Docker）
+## 自托管部署
 
-参考 `deploy/` 目录下的标准化零私服硬编码模板：
-- `.dockerignore`：过滤 `node_modules/`、`.git/`、`dist/` 与 `.env`，避免上传或构建上下文夹带冗余文件
-- `deploy/Dockerfile`：面向 Linux VPS 源码直编的多阶段 `node:24-alpine` 镜像（默认支持 `NPM_REGISTRY` 国内镜像加速并执行 `npm prune --omit=dev`，运行时仅保留生产依赖与预构建 PWA）
-- `deploy/docker-compose.relay.yml`：直接 `docker compose -f deploy/docker-compose.relay.yml up -d --build` 在 VPS 上编译启动（128m 内存、只读根文件系统、零宿主机端口暴露）
-- `deploy/nginx.synodx.conf.snippet`：HTTPS 子路径挂载片段（`/synodx/` + `/synodx-relay/`）
+`deploy/` 目录提供容器化自托管部署模板：
+
+- `deploy/Dockerfile`：多阶段 `node:24-alpine` 镜像构建（内置 `relay` 与预构建 `pwa`，支持通过 `NODE_IMAGE`、`NPM_REGISTRY`、`VITE_BASE_PATH` 构建参数定制）
+- `deploy/docker-compose.relay.yml`：使用 `docker compose -f deploy/docker-compose.relay.yml up -d --build` 启动（128m 内存限额、只读根文件系统、零宿主机端口暴露）
+- `deploy/nginx.synodx.conf.snippet`：HTTPS 子路径反向代理片段（`/synodx/` + `/synodx-relay/`）
 - `deploy/.env.example`：环境变量配置模板
 
 ## 许可协议

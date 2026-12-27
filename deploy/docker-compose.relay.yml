@@ -5,7 +5,7 @@ services:
       dockerfile: deploy/Dockerfile
       args:
         NODE_IMAGE: ${SYNODX_NODE_IMAGE:-node:24-alpine}
-        NPM_REGISTRY: ${SYNODX_NPM_REGISTRY:-https://registry.npmmirror.com}
+        NPM_REGISTRY: ${SYNODX_NPM_REGISTRY:-https://registry.npmjs.org}
         VITE_BASE_PATH: ${PWA_BASE_PATH:-/synodx/}
     container_name: synodx_relay
     restart: unless-stopped
@@ -25,4 +25,4 @@ services:
 networks:
   proxy_network:
     external: true
-    name: ${DOCKER_PROXY_NETWORK:-md_server_network}
+    name: ${DOCKER_PROXY_NETWORK:-proxy_network}

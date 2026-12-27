@@ -1,10 +1,9 @@
-# Multi-stage build designed for direct source-upload build on Linux VPS
-# (zero dependency on local Windows Docker).
+# Multi-stage build for synodx-relay and embedded Mobile-First PWA
 ARG NODE_IMAGE=node:24-alpine
 
 FROM ${NODE_IMAGE} AS builder
 WORKDIR /app
-ARG NPM_REGISTRY=https://registry.npmmirror.com
+ARG NPM_REGISTRY=https://registry.npmjs.org
 ARG VITE_BASE_PATH=/synodx/
 ENV VITE_BASE_PATH=${VITE_BASE_PATH}
 
