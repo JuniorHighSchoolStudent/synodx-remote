@@ -236,13 +236,14 @@ export function isDeliberateDisambiguation(
   activeProjectId: string | null,
   candidates: SavedHostEntry[],
 ): boolean {
-  return Boolean(
-    choice
-    && choice.hash === rawHash
-    && choice.entryId === localEntryId
-    && choice.projectId === activeProjectId
-    && candidates.some((entry) => entry.id === localEntryId),
-  );
+  if (!choice || choice.hash !== rawHash || choice.entryId !== localEntryId) return false;
+  const route = parseDeepLinkHash(rawHash);
+  if (!route) return false;
+  const selectedCandidate = candidates.find((entry) => entry.id === localEntryId);
+  if (!selectedCandidate || choice.hostId !== selectedCandidate.profile.hostId) return false;
+  if (route.hostId && choice.hostId !== route.hostId) return false;
+  return (route.projectId ?? null) === choice.projectId
+    && (route.projectId ?? null) === activeProjectId;
 }
 
 function disambiguatedCandidateMatches(
@@ -277,7 +278,9 @@ export function doesSelectionAgreeWithCurrentRoute(
   if (route.hostId) {
     const matches = book.hosts.filter((entry) => entry.profile.hostId === route.hostId);
     if (matches.length > 1) {
-      return isDeliberateDisambiguation(disambiguatedChoice, rawHash, localEntryId, activeProjectId, matches);
+      const selectedCandidate = matches.find((entry) => entry.id === localEntryId);
+      return selectedCandidate !== undefined
+        && isDeliberateDisambiguation(disambiguatedChoice, rawHash, localEntryId, activeProjectId, matches);
     }
     return matches.length === 1
       && matches[0]!.id === localEntryId
@@ -2173,18 +2176,22 @@ async function pickAmbiguousHostEntry(args: HostControlsArgs, entryId: string): 
   const ambiguous = args.ambiguousDeepLink;
   if (!chosen || !ambiguous || guard.identityResetBarrierRef.current || guard.deviceKeysRef.current === null) return;
   const nextProjectId = ambiguous.projectId ?? null;
+  const originHash = hashForWindow(args.windowTarget);
   const navEpoch = guard.beginPendingNav({
     hostId: chosen.profile.hostId, entryId: chosen.id, projectId: nextProjectId,
   });
   const start = beginGuardedWriter(guard, { incrementNav: false, block: false });
   try {
+    const baseShouldCommit = makeShouldCommit(guard, start.startIdentityEpoch, start.navEpoch);
     const nextBook = await switchActiveHostLocked(args.hostBook, entryId, {
       storage: args.storage, locks: args.locks,
-      shouldCommit: makeShouldCommit(guard, start.startIdentityEpoch, start.navEpoch),
+      shouldCommit: () => (baseShouldCommit?.() ?? false)
+        && hashForWindow(args.windowTarget) === originHash,
     });
+    if (hashForWindow(args.windowTarget) !== originHash) return;
     if (isMutationStale(guard, start.startIdentityEpoch, start.navEpoch)) return;
     args.disambiguatedChoiceRef.current = {
-      hash: hashForWindow(args.windowTarget), entryId: chosen.id,
+      hash: originHash, entryId: chosen.id,
       hostId: chosen.profile.hostId, projectId: nextProjectId,
     };
     guard.liveFeedRef.current = null;
@@ -2236,8 +2243,16 @@ function useHostBookControls(args: HostControlsArgs) {
         shouldCommit: makeShouldCommit(guard, start.startIdentityEpoch, start.navEpoch),
       });
       if (isMutationStale(guard, start.startIdentityEpoch, start.navEpoch)) return;
-      applyRemovedHostState(args, entryId, loadHostProfileBook(storage), hadPendingNav);
-      args.disambiguatedChoiceRef.current = null;
+      const nextBook = loadHostProfileBook(storage);
+      applyRemovedHostState(args, entryId, nextBook, hadPendingNav);
+      const choice = args.disambiguatedChoiceRef.current;
+      if (choice && (
+        entryId === choice.entryId
+        || !nextBook.hosts.some((host) => host.id === choice.entryId)
+        || hashForWindow(args.windowTarget) !== choice.hash
+      )) {
+        args.disambiguatedChoiceRef.current = null;
+      }
       setNotice('已移除已保存主机');
     } catch {
       if (isMutationStale(guard, start.startIdentityEpoch, start.navEpoch)) return;
@@ -3004,12 +3019,10 @@ function useAppIdentityResetRelease(
     const persisted = readPersistedDeviceKeyPair(effectiveStorage);
     if (!persisted || persisted.publicKey !== keys.publicKey || isHostBookClearPending(effectiveStorage)) return;
     const currentBook = loadHostProfileBook(effectiveStorage);
-    const retired = pending.retiredPublicKey;
-    const canRelease = currentBook.hosts.length === 0
-      || (retired !== null && !currentBook.hosts.some(
-        (host) => host.profile.mode === 'relay_e2ee' && host.profile.clientPublicKey === retired))
-      || (retired === null && currentBook.hosts.every(
-        (host) => host.profile.mode !== 'relay_e2ee' || host.profile.clientPublicKey === keys.publicKey));
+    const allRelayMatchNewKey = currentBook.hosts.every(
+      (h) => h.profile.mode !== 'relay_e2ee' || h.profile.clientPublicKey === keys.publicKey,
+    );
+    const canRelease = currentBook.hosts.length === 0 || allRelayMatchNewKey;
     if (!canRelease) return;
     guard.pendingIdentityResetRef.current = null;
     guard.identityResetBarrierRef.current = false;
