@@ -1,0 +1,5 @@
+#!/usr/bin/env sh
+set -eu
+
+echo "[pre-commit] Running incremental affected build, typecheck, and tests on staged changes..."
+node scripts/test-affected.mjs --staged
