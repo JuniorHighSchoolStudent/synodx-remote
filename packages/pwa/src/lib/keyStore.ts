@@ -1,4 +1,5 @@
 import { generateX25519KeyPair, type ExportedX25519KeyPair } from '@synodx/protocol';
+import { clearHostProfileBookLocked } from './hostProfiles.js';
 import type { ConnectionProfile, LockManagerLike } from './transport.js';
 
 export type StorageLike = Pick<Storage, 'getItem' | 'setItem' | 'removeItem'>;
@@ -27,7 +28,7 @@ export class DeviceIdentityStorageError extends Error {
 }
 
 const STORAGE_KEY = 'synodx_remote_profile_v1';
-const DEVICE_KEYPAIR_STORAGE_KEY = 'synodx_remote_device_keypair_v1';
+export const DEVICE_KEYPAIR_STORAGE_KEY = 'synodx_remote_device_keypair_v1';
 const CHANNEL_SEQ_PREFIX = 'synodx_remote_seq_v1:';
 const DEVICE_IDENTITY_LOCK_NAME = 'synodx-remote-device-identity';
 const inProcessIdentityLocks = new Map<unknown, Promise<void>>();
@@ -112,15 +113,91 @@ function readStoredDeviceKeyPair(target: StorageLike): ExportedX25519KeyPair | n
   return { publicKey, privateKeyPkcs8 };
 }
 
-function persistDeviceKeyPair(keys: ExportedX25519KeyPair, storage: StorageLike | null): void {
+function persistDeviceKeyPair(
+  keys: ExportedX25519KeyPair,
+  storage: StorageLike | null,
+  pendingHostBookClear = false,
+): void {
   if (!storage) {
     throw new DeviceIdentityStorageError('device_identity_storage_unavailable');
   }
+  const record = pendingHostBookClear ? { ...keys, pendingHostBookClear: true as const } : keys;
   try {
-    storage.setItem(DEVICE_KEYPAIR_STORAGE_KEY, JSON.stringify(keys));
+    storage.setItem(DEVICE_KEYPAIR_STORAGE_KEY, JSON.stringify(record));
   } catch {
     throw new DeviceIdentityStorageError('device_identity_write_failed');
   }
+}
+
+function readRawDeviceKeyRecord(target: StorageLike): Record<string, unknown> | null {
+  let raw: string | null;
+  try {
+    raw = target.getItem(DEVICE_KEYPAIR_STORAGE_KEY);
+  } catch {
+    return null;
+  }
+  if (raw === null) return null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+  return parsed as Record<string, unknown>;
+}
+
+export function readPersistedDeviceKeyPair(storage?: StorageLike): ExportedX25519KeyPair | null {
+  const target = resolveStorage(storage);
+  if (!target) return null;
+  try {
+    return readStoredDeviceKeyPair(target);
+  } catch {
+    return null;
+  }
+}
+
+export function isHostBookClearPending(storage?: StorageLike): boolean {
+  const target = resolveStorage(storage);
+  if (!target) return false;
+  let raw: string | null;
+  try {
+    raw = target.getItem(DEVICE_KEYPAIR_STORAGE_KEY);
+  } catch {
+    // Fail closed: unreadable identity state cannot prove the host book is clean.
+    return true;
+  }
+  if (raw === null) return false;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return true;
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return true;
+  return (parsed as Record<string, unknown>).pendingHostBookClear === true;
+}
+
+export async function markHostBookClearComplete(
+  expectedPublicKey: string,
+  storage?: StorageLike,
+  locks?: LockManagerLike,
+): Promise<boolean> {
+  const target = resolveStorage(storage);
+  return withIdentityLock(target, locks, async () => {
+    if (!target) return false;
+    const record = readRawDeviceKeyRecord(target);
+    if (!record) return false;
+    const persisted = readPersistedDeviceKeyPair(target);
+    if (!persisted || persisted.publicKey !== expectedPublicKey) return false;
+    if (record.pendingHostBookClear === true) {
+      persistDeviceKeyPair(
+        { publicKey: persisted.publicKey, privateKeyPkcs8: persisted.privateKeyPkcs8 },
+        target,
+      );
+    }
+    return true;
+  });
 }
 
 async function withIdentityLock<T>(
@@ -166,24 +243,39 @@ export async function loadOrCreateDeviceKeyPair(
   });
 }
 
-export async function rotateDeviceKeyPair(
+export async function resetDeviceKeyPair(
   storage?: StorageLike,
   locks?: LockManagerLike,
+  options: { pendingHostBookClear?: boolean } = {},
 ): Promise<ExportedX25519KeyPair> {
   const target = resolveStorage(storage);
   return withIdentityLock(target, locks, async () => {
     const created = await generateX25519KeyPair();
-    persistDeviceKeyPair(created, target);
+    persistDeviceKeyPair(created, target, options.pendingHostBookClear === true);
     return created;
   });
+}
+
+export async function rotateDeviceKeyPair(
+  storage?: StorageLike,
+  locks?: LockManagerLike,
+): Promise<ExportedX25519KeyPair> {
+  return resetDeviceKeyPair(storage, locks);
 }
 
 export async function executeResetDeviceKeys(
   options: { storage?: StorageLike; locks?: LockManagerLike } = {},
 ): Promise<{ nextKeys: ExportedX25519KeyPair; nextDraft: ConnectionProfile }> {
-  const nextKeys = await rotateDeviceKeyPair(options.storage, options.locks);
-  clearProfile(options.storage);
-  return { nextKeys, nextDraft: buildDefaultProfileForKeys(nextKeys) };
+  const keys = await resetDeviceKeyPair(options.storage, options.locks, { pendingHostBookClear: true });
+  await clearHostProfileBookLocked({
+    storage: options.storage,
+    locks: options.locks,
+    shouldCommit: () => readPersistedDeviceKeyPair(options.storage)?.publicKey === keys.publicKey
+      && isHostBookClearPending(options.storage),
+  });
+  const completed = await markHostBookClearComplete(keys.publicKey, options.storage, options.locks);
+  if (!completed) throw new DeviceIdentityStorageError('device_identity_superseded');
+  return { nextKeys: keys, nextDraft: buildDefaultProfileForKeys(keys) };
 }
 
 export function channelSeqStorageKey(channelKey: string): string {

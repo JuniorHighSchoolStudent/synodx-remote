@@ -1,6 +1,19 @@
 import { createHmac } from 'node:crypto';
-import { sanitizeNotifySummary, type NotifySummary } from '@synodx/protocol';
-import type { FeishuOpenIdBinding, FeishuWebhookConfig, NotificationResult, NotifierChannel } from './types.js';
+import {
+  isSafeHostId,
+  isSafeProjectScopeId,
+  isSafeTargetId,
+  sanitizeNotifySummary,
+  type NotifySummary,
+} from '@synodx/protocol';
+import type {
+  FeishuAppNotifierConfig,
+  FeishuCardActionOptions,
+  FeishuOpenIdBinding,
+  FeishuWebhookConfig,
+  NotificationResult,
+  NotifierChannel,
+} from './types.js';
 
 function headerTemplate(severity: NotifySummary['severity']): string {
   if (severity === 'action_required') return 'red';
@@ -14,9 +27,52 @@ export function buildDeepLink(pwaBaseUrl: string, fragment: string): string {
   return `${cleanBase}/${cleanFrag}`;
 }
 
-export function buildFeishuCardPayload(rawSummary: NotifySummary, pwaBaseUrl: string): Record<string, unknown> {
+function buildInteractiveActions(
+  targetId: string,
+  hostId: string,
+  projectId: string,
+  expectedRevision: number,
+): Record<string, unknown>[] {
+  return (['approve', 'reject'] as const).map((decision) => ({
+    tag: 'button',
+    text: { tag: 'plain_text', content: decision === 'approve' ? '批准' : '打回' },
+    type: decision === 'approve' ? 'primary' : 'danger',
+    value: { target_id: targetId, host_id: hostId, project_id: projectId, decision, expected_revision: expectedRevision },
+  }));
+}
+
+export function buildFeishuCardPayload(
+  rawSummary: NotifySummary,
+  pwaBaseUrl: string,
+  options?: FeishuCardActionOptions,
+): Record<string, unknown> {
   const s = sanitizeNotifySummary(rawSummary);
   const url = buildDeepLink(pwaBaseUrl, s.deep_link_fragment);
+  const targetId = s.target_id;
+  const hostId = s.host_id;
+  const projectId = s.scope_project_id;
+  const expectedRevision = s.expected_revision;
+  const interactiveEligible =
+    options?.enableInteractiveButtons === true &&
+    s.action_kind === 'help_request' &&
+    isSafeTargetId(targetId) &&
+    isSafeHostId(hostId) &&
+    isSafeProjectScopeId(projectId) &&
+    typeof expectedRevision === 'number' &&
+    Number.isSafeInteger(expectedRevision) &&
+    expectedRevision >= 1;
+  const linkButton = {
+    tag: 'button',
+    text: { tag: 'plain_text', content: s.action_kind === 'view_only' ? '查看详情' : '前往 E2EE 审批' },
+    type: s.action_kind === 'view_only' ? 'default' : 'primary',
+    url,
+  };
+  const actions = interactiveEligible
+    ? [
+        ...buildInteractiveActions(targetId as string, hostId as string, projectId as string, expectedRevision as number),
+        linkButton,
+      ]
+    : [linkButton];
   return {
     msg_type: 'interactive',
     card: {
@@ -26,17 +82,7 @@ export function buildFeishuCardPayload(rawSummary: NotifySummary, pwaBaseUrl: st
       },
       elements: [
         { tag: 'div', text: { tag: 'lark_md', content: s.summary } },
-        {
-          tag: 'action',
-          actions: [
-            {
-              tag: 'button',
-              text: { tag: 'plain_text', content: s.action_kind === 'view_only' ? '查看详情' : '前往 E2EE 审批' },
-              type: s.action_kind === 'view_only' ? 'default' : 'primary',
-              url,
-            },
-          ],
-        },
+        { tag: 'action', actions },
       ],
     },
   };
@@ -80,6 +126,74 @@ export class FeishuWebhookNotifier implements NotifierChannel {
   }
 }
 
+export class FeishuAppNotifier implements NotifierChannel {
+  readonly name = 'feishu-app';
+  private readonly cfg: FeishuAppNotifierConfig;
+  private readonly apiBaseUrl: string;
+  private readonly fetchImpl: typeof fetch;
+  private token = '';
+  private tokenExpiresAtMs = 0;
+
+  constructor(cfg: FeishuAppNotifierConfig) {
+    this.cfg = cfg;
+    this.apiBaseUrl = (cfg.apiBaseUrl ?? 'https://open.feishu.cn').replace(/\/+$/, '');
+    this.fetchImpl = cfg.fetchImpl ?? globalThis.fetch;
+  }
+
+  async send(summary: NotifySummary): Promise<NotificationResult> {
+    try {
+      const token = await this.getTenantAccessToken();
+      const payload = buildFeishuCardPayload(summary, this.cfg.pwaBaseUrl, {
+        enableInteractiveButtons: this.cfg.enableInteractiveButtons ?? true,
+      });
+      const endpoint = `${this.apiBaseUrl}/open-apis/im/v1/messages?receive_id_type=${encodeURIComponent(this.cfg.receiveIdType)}`;
+      const res = await this.fetchImpl(endpoint, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          receive_id: this.cfg.receiveId,
+          msg_type: 'interactive',
+          content: JSON.stringify(payload.card),
+        }),
+      });
+      if (!res.ok) return { channel: this.name, ok: false, error: `feishu_message_http_${res.status}` };
+      const data = (await res.json().catch(() => ({}))) as { code?: number };
+      if (data.code !== 0) return { channel: this.name, ok: false, error: `feishu_message_error_${String(data.code)}` };
+      return { channel: this.name, ok: true };
+    } catch (err) {
+      const message = err instanceof Error ? err.message : '';
+      return { channel: this.name, ok: false, error: /^feishu_[a-z0-9_]+$/.test(message) ? message : 'feishu_network_error' };
+    }
+  }
+
+  private async getTenantAccessToken(): Promise<string> {
+    if (this.token && Date.now() < this.tokenExpiresAtMs) return this.token;
+    let res: Response;
+    try {
+      res = await this.fetchImpl(`${this.apiBaseUrl}/open-apis/auth/v3/tenant_access_token/internal`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ app_id: this.cfg.appId, app_secret: this.cfg.appSecret }),
+      });
+    } catch {
+      throw new Error('feishu_network_error');
+    }
+    if (!res.ok) throw new Error(`feishu_token_http_${res.status}`);
+    const data = (await res.json().catch(() => ({}))) as {
+      code?: number;
+      tenant_access_token?: string;
+      expire?: number;
+    };
+    if (data.code !== 0 || typeof data.tenant_access_token !== 'string' || !data.tenant_access_token) {
+      throw new Error(`feishu_token_error_${String(data.code)}`);
+    }
+    const expire = typeof data.expire === 'number' && Number.isFinite(data.expire) ? data.expire : 7200;
+    this.token = data.tenant_access_token;
+    this.tokenExpiresAtMs = Date.now() + Math.max(0, (expire - 60) * 1000);
+    return this.token;
+  }
+}
+
 export interface ParsedFeishuActionIntent {
   actorDeviceId: string;
   actorRole: FeishuOpenIdBinding['role'];
@@ -87,6 +201,14 @@ export interface ParsedFeishuActionIntent {
   decision: 'approve' | 'reject';
   expectedRevision: number;
   note: string;
+  hostId?: string;
+  projectId?: string;
+}
+
+function readOpenId(e: Record<string, unknown>): string {
+  const operator = e.operator && typeof e.operator === 'object' ? (e.operator as Record<string, unknown>) : undefined;
+  const raw = typeof operator?.open_id === 'string' ? operator.open_id : e.open_id;
+  return typeof raw === 'string' ? raw.trim() : '';
 }
 
 /**
@@ -99,7 +221,7 @@ export function parseFeishuCardAction(
 ): ParsedFeishuActionIntent {
   if (!event || typeof event !== 'object') throw new Error('invalid_feishu_event');
   const e = event as Record<string, unknown>;
-  const openId = typeof e.open_id === 'string' ? e.open_id.trim() : '';
+  const openId = readOpenId(e);
   const binding = bindings.find((b) => b.openId === openId);
   if (!binding) throw new Error('feishu_open_id_unauthorized');
   if (binding.role === 'viewer') throw new Error('insufficient_device_role');
@@ -108,14 +230,14 @@ export function parseFeishuCardAction(
   const decision = value.decision;
   const targetId = typeof value.target_id === 'string' ? value.target_id.trim() : '';
   const expectedRevision = value.expected_revision;
-  if ((decision !== 'approve' && decision !== 'reject') || !targetId) {
+  if ((decision !== 'approve' && decision !== 'reject') || !isSafeTargetId(targetId)) {
     throw new Error('invalid_feishu_action_payload');
   }
   if (typeof expectedRevision !== 'number' || !Number.isInteger(expectedRevision) || expectedRevision < 1) {
     throw new Error('missing_expected_revision');
   }
   const note = typeof value.note === 'string' ? value.note.trim().slice(0, 200) : '';
-  return {
+  const result: ParsedFeishuActionIntent = {
     actorDeviceId: binding.deviceId,
     actorRole: binding.role,
     targetId,
@@ -123,4 +245,7 @@ export function parseFeishuCardAction(
     expectedRevision,
     note,
   };
+  if (isSafeHostId(value.host_id)) result.hostId = value.host_id.trim();
+  if (isSafeProjectScopeId(value.project_id)) result.projectId = value.project_id.trim();
+  return result;
 }

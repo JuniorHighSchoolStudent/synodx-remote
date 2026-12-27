@@ -70,6 +70,9 @@ export interface NotifySummary {
   action_kind: NotifyActionKind;
   target_id: string;
   deep_link_fragment: string;
+  host_id?: string;
+  scope_project_id?: string;
+  expected_revision?: number;
 }
 
 export interface RelayTicketPayload {
