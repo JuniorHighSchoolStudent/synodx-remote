@@ -625,11 +625,12 @@ export class HostBridgeStore {
           devices: {},
           revision: 1,
         };
-        writeJsonAtomic(filePath, fresh, assertLockOwned);
+        const validated = validateBridgeState(fresh);
+        writeJsonAtomic(filePath, validated, assertLockOwned);
         const committed = readBridgeStateWithSig(filePath);
         return new HostBridgeStore(
           filePath,
-          committed?.state ?? fresh,
+          committed?.state ?? validated,
           committed?.sig ?? statSig(filePath),
           options?.lockOptions,
         );
@@ -715,7 +716,8 @@ export class HostBridgeStore {
             devices: { [params.deviceId]: record },
             revision: 1,
           };
-          writeJsonAtomic(filePath, fresh, assertLockOwned);
+          const validatedFresh = validateBridgeState(fresh);
+          writeJsonAtomic(filePath, validatedFresh, assertLockOwned);
           return { ...record };
         }
         const disk = readBridgeStateRequired(filePath);
@@ -740,7 +742,8 @@ export class HostBridgeStore {
           devices: { ...disk.devices, [params.deviceId]: record },
           revision: (disk.revision ?? 0) + 1,
         };
-        writeJsonAtomic(filePath, next, assertLockOwned);
+        const validatedNext = validateBridgeState(next);
+        writeJsonAtomic(filePath, validatedNext, assertLockOwned);
         return { ...record };
       },
       params.lockOptions ?? undefined,
@@ -810,8 +813,9 @@ export class HostBridgeStore {
       (assertLockOwned) => {
         const disk = this.requireAuthoritativeDiskState();
         const merged = mergeRegisteredDevice(disk, params);
-        writeJsonAtomic(this.filePath, merged.next, assertLockOwned);
-        this.applyWrittenState(merged.next);
+        const next = validateBridgeState(merged.next);
+        writeJsonAtomic(this.filePath, next, assertLockOwned);
+        this.applyWrittenState(next);
         return { ...merged.record };
       },
       this.lockOptions,
@@ -827,8 +831,9 @@ export class HostBridgeStore {
       (assertLockOwned) => {
         const disk = this.requireAuthoritativeDiskState();
         const merged = mergeRegisteredDevice(disk, params);
-        writeJsonAtomic(this.filePath, merged.next, assertLockOwned);
-        this.applyWrittenState(merged.next);
+        const next = validateBridgeState(merged.next);
+        writeJsonAtomic(this.filePath, next, assertLockOwned);
+        this.applyWrittenState(next);
         return { ...merged.record };
       },
       lockOptions ?? this.lockOptions,
@@ -858,8 +863,9 @@ export class HostBridgeStore {
       this.applyWrittenState(disk);
       return false;
     }
-    writeJsonAtomic(this.filePath, merged.next, assertLockOwned);
-    this.applyWrittenState(merged.next);
+    const next = validateBridgeState(merged.next);
+    writeJsonAtomic(this.filePath, next, assertLockOwned);
+    this.applyWrittenState(next);
     return true;
   }
 

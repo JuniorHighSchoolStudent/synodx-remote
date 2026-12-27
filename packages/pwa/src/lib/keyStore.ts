@@ -17,6 +17,15 @@ export class WatermarkStorageError extends Error {
   }
 }
 
+export class DeviceIdentityStorageError extends Error {
+  readonly code = 'device_identity_storage_error';
+
+  constructor(message = 'device_identity_storage_error') {
+    super(message);
+    this.name = 'DeviceIdentityStorageError';
+  }
+}
+
 const STORAGE_KEY = 'synodx_remote_profile_v1';
 const DEVICE_KEYPAIR_STORAGE_KEY = 'synodx_remote_device_keypair_v1';
 const CHANNEL_SEQ_PREFIX = 'synodx_remote_seq_v1:';
@@ -69,27 +78,43 @@ export function clearProfile(storage?: StorageLike): void {
   }
 }
 
-function parseDeviceKeyPair(raw: string | null): ExportedX25519KeyPair | null {
-  if (!raw) return null;
+function readStoredDeviceKeyPair(target: StorageLike): ExportedX25519KeyPair | null {
+  let raw: string | null;
   try {
-    const parsed = JSON.parse(raw) as Record<string, unknown> | null;
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
-    const publicKey = parsed.publicKey;
-    const privateKeyPkcs8 = parsed.privateKeyPkcs8;
-    if (typeof publicKey !== 'string' || publicKey.length === 0) return null;
-    if (typeof privateKeyPkcs8 !== 'string' || privateKeyPkcs8.length === 0) return null;
-    return { publicKey, privateKeyPkcs8 };
+    raw = target.getItem(DEVICE_KEYPAIR_STORAGE_KEY);
   } catch {
-    return null;
+    throw new DeviceIdentityStorageError('device_identity_read_failed');
   }
+  if (raw === null) return null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw new DeviceIdentityStorageError('device_identity_corrupt');
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new DeviceIdentityStorageError('device_identity_corrupt');
+  }
+  const record = parsed as Record<string, unknown>;
+  const publicKey = record.publicKey;
+  const privateKeyPkcs8 = record.privateKeyPkcs8;
+  if (typeof publicKey !== 'string' || publicKey.length === 0) {
+    throw new DeviceIdentityStorageError('device_identity_corrupt');
+  }
+  if (typeof privateKeyPkcs8 !== 'string' || privateKeyPkcs8.length === 0) {
+    throw new DeviceIdentityStorageError('device_identity_corrupt');
+  }
+  return { publicKey, privateKeyPkcs8 };
 }
 
 function persistDeviceKeyPair(keys: ExportedX25519KeyPair, storage: StorageLike | null): void {
-  if (!storage) return;
+  if (!storage) {
+    throw new DeviceIdentityStorageError('device_identity_storage_unavailable');
+  }
   try {
     storage.setItem(DEVICE_KEYPAIR_STORAGE_KEY, JSON.stringify(keys));
   } catch {
-    // Ignore storage quota / private-mode failures.
+    throw new DeviceIdentityStorageError('device_identity_write_failed');
   }
 }
 
@@ -126,13 +151,9 @@ export async function loadOrCreateDeviceKeyPair(
   const target = resolveStorage(storage);
   return withIdentityLock(target, locks, async () => {
     if (target) {
-      try {
-        // Re-read inside the identity lock: a concurrent caller may have already persisted the keypair.
-        const existing = parseDeviceKeyPair(target.getItem(DEVICE_KEYPAIR_STORAGE_KEY));
-        if (existing) return existing;
-      } catch {
-        // Fall through to regenerate when storage reads fail.
-      }
+      // Re-read inside the identity lock: a concurrent caller may have already persisted the keypair.
+      const existing = readStoredDeviceKeyPair(target);
+      if (existing) return existing;
     }
     const created = await generateX25519KeyPair();
     persistDeviceKeyPair(created, target);
@@ -150,6 +171,14 @@ export async function rotateDeviceKeyPair(
     persistDeviceKeyPair(created, target);
     return created;
   });
+}
+
+export async function executeResetDeviceKeys(
+  options: { storage?: StorageLike; locks?: LockManagerLike } = {},
+): Promise<ExportedX25519KeyPair> {
+  const nextKeys = await rotateDeviceKeyPair(options.storage, options.locks);
+  clearProfile(options.storage);
+  return nextKeys;
 }
 
 export function channelSeqStorageKey(channelKey: string): string {

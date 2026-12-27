@@ -28,6 +28,8 @@ import {
   bindProfileToDeviceKeys,
   channelSeqStorageKey,
   createDefaultProfile,
+  DeviceIdentityStorageError,
+  executeResetDeviceKeys,
   loadChannelWatermarks,
   loadOrCreateDeviceKeyPair,
   loadSavedProfile,
@@ -456,6 +458,107 @@ describe('keyStore persistent device keys and per-channel watermarks', () => {
     expect(profile.clientPrivateKeyPkcs8).toBe(keys.privateKeyPkcs8);
     expect(profile.clientPublicKey).toBe(keys.publicKey);
     expect(profile.keyEpoch).toBe(1);
+  });
+});
+
+describe('fail-closed device identity storage', () => {
+  const DEVICE_KEY = 'synodx_remote_device_keypair_v1';
+  const PROFILE_KEY = 'synodx_remote_profile_v1';
+
+  function createControllableStorage(initial: Record<string, string> = {}) {
+    const inner = createMemoryStorage(initial);
+    const fail = { getItem: false, setItem: false, removeItem: false };
+    const calls = { getItem: 0, setItem: 0, removeItem: 0 };
+    const storage: StorageLike = {
+      getItem(key: string): string | null {
+        calls.getItem += 1;
+        if (fail.getItem) throw new Error('storage_read_failed');
+        return inner.getItem(key);
+      },
+      setItem(key: string, value: string): void {
+        calls.setItem += 1;
+        if (fail.setItem) throw new Error('storage_write_failed');
+        inner.setItem(key, value);
+      },
+      removeItem(key: string): void {
+        calls.removeItem += 1;
+        if (fail.removeItem) throw new Error('storage_remove_failed');
+        inner.removeItem(key);
+      },
+    };
+    return { storage, inner, fail, calls };
+  }
+
+  async function expectIdentityError(promise: Promise<unknown>, message: string): Promise<void> {
+    const err = await promise.then(
+      () => null,
+      (reason: unknown) => reason,
+    );
+    expect(err).toBeInstanceOf(DeviceIdentityStorageError);
+    expect((err as DeviceIdentityStorageError).code).toBe('device_identity_storage_error');
+    expect((err as DeviceIdentityStorageError).message).toBe(message);
+  }
+
+  it('throws DeviceIdentityStorageError on getItem failure without regenerating keys', async () => {
+    const { storage, inner, fail } = createControllableStorage();
+    const seeded = await loadOrCreateDeviceKeyPair(storage);
+    const rawBefore = inner.map.get(DEVICE_KEY);
+    expect(rawBefore).toBeTruthy();
+
+    fail.getItem = true;
+    await expectIdentityError(loadOrCreateDeviceKeyPair(storage), 'device_identity_read_failed');
+    expect(inner.map.get(DEVICE_KEY)).toBe(rawBefore);
+    expect(JSON.parse(inner.map.get(DEVICE_KEY)!)).toEqual(seeded);
+  });
+
+  it('throws DeviceIdentityStorageError on corrupt JSON or invalid structure without overwriting', async () => {
+    for (const raw of ['{not json', 'null', '[]', '{"publicKey":"","privateKeyPkcs8":""}', '{"publicKey":"a"}']) {
+      const { storage, inner } = createControllableStorage({ [DEVICE_KEY]: raw });
+      await expectIdentityError(loadOrCreateDeviceKeyPair(storage), 'device_identity_corrupt');
+      expect(inner.map.get(DEVICE_KEY)).toBe(raw);
+    }
+  });
+
+  it('throws DeviceIdentityStorageError on setItem failure and does not return unpersisted keys', async () => {
+    const { storage, inner, fail } = createControllableStorage();
+    fail.setItem = true;
+    await expectIdentityError(loadOrCreateDeviceKeyPair(storage), 'device_identity_write_failed');
+    expect(inner.map.has(DEVICE_KEY)).toBe(false);
+
+    await expectIdentityError(rotateDeviceKeyPair(storage), 'device_identity_write_failed');
+    expect(inner.map.has(DEVICE_KEY)).toBe(false);
+  });
+
+  it('keeps previous identity and saved profile intact when reset fails, then reloads both', async () => {
+    const { storage, inner, fail, calls } = createControllableStorage();
+    const originalKeys = await loadOrCreateDeviceKeyPair(storage);
+    const originalProfile = makeProfile();
+    saveProfile(originalProfile, storage);
+    const rawKeysBefore = inner.map.get(DEVICE_KEY);
+    const rawProfileBefore = inner.map.get(PROFILE_KEY);
+
+    fail.setItem = true;
+    await expectIdentityError(rotateDeviceKeyPair(storage), 'device_identity_write_failed');
+    await expectIdentityError(executeResetDeviceKeys({ storage }), 'device_identity_write_failed');
+    expect(calls.removeItem).toBe(0);
+    expect(inner.map.get(DEVICE_KEY)).toBe(rawKeysBefore);
+    expect(inner.map.get(PROFILE_KEY)).toBe(rawProfileBefore);
+
+    const reloadedStorage = createMemoryStorage(Object.fromEntries(inner.map));
+    expect(await loadOrCreateDeviceKeyPair(reloadedStorage)).toEqual(originalKeys);
+    expect(loadSavedProfile(reloadedStorage)).toEqual(originalProfile);
+  });
+
+  it('executeResetDeviceKeys rotates and clears profile only after the write succeeds', async () => {
+    const storage = createMemoryStorage();
+    const originalKeys = await loadOrCreateDeviceKeyPair(storage);
+    const originalProfile = makeProfile();
+    saveProfile(originalProfile, storage);
+
+    const nextKeys = await executeResetDeviceKeys({ storage });
+    expect(nextKeys.publicKey).not.toBe(originalKeys.publicKey);
+    expect(JSON.parse(storage.getItem(DEVICE_KEY)!)).toEqual(nextKeys);
+    expect(storage.getItem(PROFILE_KEY)).toBeNull();
   });
 });
 

@@ -8,13 +8,12 @@ import {
 import { VoiceBar } from './components/VoiceBar.js';
 import {
   bindProfileToDeviceKeys,
-  clearProfile,
   createDefaultProfile,
+  executeResetDeviceKeys,
   loadOrCreateDeviceKeyPair,
   loadSavedProfile,
   prepareProfileForSave,
   reconcileProfileWithDeviceKeys,
-  rotateDeviceKeyPair,
   saveProfile,
 } from './lib/keyStore.js';
 import {
@@ -371,8 +370,8 @@ function useDeviceBootstrap(args: {
       let keys: ExportedX25519KeyPair;
       try {
         keys = await loadOrCreateDeviceKeyPair();
-      } catch (err) {
-        if (alive) setNotice(err instanceof Error ? err.message : '设备密钥初始化失败');
+      } catch {
+        if (alive) setNotice('本机密钥存储不可用，无法初始化配对身份');
         return;
       }
       if (!alive || bootGenRef.current !== bootGen) return;
@@ -461,14 +460,14 @@ function useProfileActions(args: {
   };
 
   const resetDeviceKeys = async () => {
-    const keys = await rotateDeviceKeyPair();
-    clearProfile();
-    const created = bindProfileToDeviceKeys(await createDefaultProfile(), keys);
-    setDeviceKeys(keys);
-    setProfile(null);
-    setDraft(created);
-    setTab('connect');
-    setNotice('设备密钥已重置，请重新配对');
+    try {
+      const nextKeys = await executeResetDeviceKeys();
+      setDeviceKeys(nextKeys);
+      setProfile(null);
+      setNotice('已重置本机密钥，请重新配对');
+    } catch {
+      setNotice('重置密钥失败：本地存储不可用，已保留现有配置');
+    }
   };
 
   const copyDevicePublicKey = () => {

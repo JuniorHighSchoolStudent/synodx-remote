@@ -1932,6 +1932,69 @@ const bridges: HostOutboundBridge[] = [];
     }
   });
 
+  it('validates candidate state before atomic write on invalid device records, preserving bytes and valid pairings', async () => {
+    const dir = makeTempDir();
+    const validKeys = await generateX25519KeyPair();
+    const store = await HostBridgeStore.open(dir, 'host-validate');
+    store.registerDevice({
+      deviceId: 'dev-valid', deviceToken: 'tok-valid', clientPublicKey: validKeys.publicKey, role: 'owner',
+    });
+    const before = readFileSync(statePath(dir));
+    const badCases = [
+      { deviceId: 'dev-bad', deviceToken: '', clientPublicKey: validKeys.publicKey, role: 'viewer' as const },
+      { deviceId: 'dev-bad', deviceToken: 'tok-bad', clientPublicKey: 'short', role: 'viewer' as const },
+      { deviceId: 'bad id!', deviceToken: 'tok-bad', clientPublicKey: validKeys.publicKey, role: 'viewer' as const },
+      { deviceId: 'dev-bad', deviceToken: 'tok-bad', clientPublicKey: validKeys.publicKey, role: 'admin' as unknown as DeviceRole },
+    ];
+
+    for (const bad of badCases) {
+      expect(() => store.registerDevice(bad)).toThrow('state_corrupt');
+      expect(readFileSync(statePath(dir)).equals(before)).toBe(true);
+      await expect(store.registerDeviceAsync(bad)).rejects.toThrow('state_corrupt');
+      expect(readFileSync(statePath(dir)).equals(before)).toBe(true);
+
+      const ctx = await HostBridgeStore.preparePairContext(dir, bad.deviceId);
+      await expect(HostBridgeStore.commitPairedDevice(dir, {
+        ctx,
+        deviceId: bad.deviceId,
+        deviceToken: bad.deviceToken,
+        clientPublicKey: bad.clientPublicKey,
+        role: bad.role,
+        expectedKeyEpoch: ctx.nextKeyEpoch,
+      })).rejects.toThrow('state_corrupt');
+      expect(readFileSync(statePath(dir)).equals(before)).toBe(true);
+
+      const freshDir = makeTempDir();
+      const freshKeys = await generateX25519KeyPair();
+      await expect(HostBridgeStore.commitPairedDevice(freshDir, {
+        ctx: {
+          isNewHost: true,
+          hostId: 'host-new',
+          hostPublicKey: freshKeys.publicKey,
+          hostPrivateKeyPkcs8: freshKeys.privateKeyPkcs8,
+          nextKeyEpoch: 1,
+          revision: 0,
+        },
+        deviceId: bad.deviceId,
+        deviceToken: bad.deviceToken,
+        clientPublicKey: bad.clientPublicKey,
+        role: bad.role,
+        expectedKeyEpoch: 1,
+      })).rejects.toThrow('state_corrupt');
+      expect(existsSync(statePath(freshDir))).toBe(false);
+    }
+
+    expect(store.getDevice('dev-valid')?.deviceToken).toBe('tok-valid');
+    expect(store.getDevice('dev-bad')).toBeUndefined();
+    expect(store.listAllDevices().map((d) => d.deviceId)).toEqual(['dev-valid']);
+    expect(readFileSync(statePath(dir)).equals(before)).toBe(true);
+
+    const reopened = await HostBridgeStore.openExisting(dir);
+    expect(reopened.getDevice('dev-valid')?.deviceToken).toBe('tok-valid');
+    expect(reopened.listAllDevices().map((d) => d.deviceId)).toEqual(['dev-valid']);
+    expect(readFileSync(statePath(dir)).equals(before)).toBe(true);
+  });
+
   it('resolves run overrides with the same precedence as pair and opens the persisted host', async () => {
     const dir = makeTempDir();
     const hostId = 'override-host-s2';
