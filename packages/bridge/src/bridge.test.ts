@@ -2641,6 +2641,47 @@ describe('WP-S3-1 Part B: @synodx/bridge longconn + multihost deeplink', () => {
     expect(harness.binaryFrames.length).toBe(framesAfterTimeout);
   });
 
+  it('2c. settled multipart message_id quarantines retransmitted fragment after success (S3-CODE-R2-REV-001)', async () => {
+    const harness = await createFeishuWsHarness(100, 120);
+    cleanups.push(() => harness.close());
+    const core = createIntentCore(200);
+    const state = await createStateHost(HOST_A);
+    cleanups.push(() => rmSync(state.dir, { recursive: true, force: true }));
+    const callbackDeadlineMs = 200;
+    const client = new FeishuLongConnClient({
+      appId: 'cli_app', appSecret: 'cli_secret',
+      hostId: HOST_A, hostPublicKey: state.store.hostPublicKey,
+      stateFilePath: state.stateFilePath,
+      localClient: core.client, bindings: BINDINGS,
+      projectId: PROJ_B, verificationToken: 'verify-token',
+      apiBaseUrl: harness.apiBaseUrl, allowLoopbackPlainWs: true,
+      callbackDeadlineMs, nowMs: () => FEISHU_NOW_MS,
+      initialBackoffMs: 30, maxBackoffMs: 60,
+    });
+    cleanups.push(() => client.stop());
+    client.start();
+    await waitFor(() => harness.serverSockets.size >= 1, 4000);
+
+    harness.clear();
+    const payload = JSON.stringify(feishuCallback(FEISHU_NOW_SEC, { eventId: 'evt-settled-quarantine' }));
+    const cut = Math.floor(payload.length / 2);
+    const part1 = payload.slice(cut);
+    harness.sendBinary(chunkFrame(harness.serviceId, 'msg-settled-quarantine', 2, 1, part1, 299n));
+    harness.sendBinary(chunkFrame(harness.serviceId, 'msg-settled-quarantine', 2, 0, payload.slice(0, cut), 300n));
+    const success = await harness.waitForBinary((r) => isResponseToast(r, '审批已提交'), 1000);
+    expect(responseCode(success)).toBe(200);
+    expect(success.frame.seqId).toBe(299n);
+    expect(core.rpcs).toHaveLength(1);
+
+    // Retransmitted seq=1 fragment with the same message_id must be silently dropped:
+    // no new lifecycle, no assembler push, no second response or contradictory timeout.
+    harness.clear();
+    harness.sendBinary(chunkFrame(harness.serviceId, 'msg-settled-quarantine', 2, 1, part1, 301n));
+    await new Promise((r) => setTimeout(r, callbackDeadlineMs + 120));
+    expect(harness.binaryFrames).toHaveLength(0);
+    expect(core.rpcs).toHaveLength(1);
+  });
+
   it('3. two-host foreign callback isolation: host-b stamped callback fails closed on host-a bridge', async () => {
     const harness = await createFeishuWsHarness(100, 120);
     cleanups.push(() => harness.close());

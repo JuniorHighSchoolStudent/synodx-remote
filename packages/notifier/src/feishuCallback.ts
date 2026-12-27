@@ -169,7 +169,6 @@ export class BoundedEventDeduper {
   private readonly ttlMs: number;
   private readonly inFlightTtlMs: number;
   private nextAttemptId = 1;
-  private lastNowMs = Date.now();
 
   constructor(options?: { maxEntries?: number; maxInFlight?: number; ttlMs?: number; inFlightTtlMs?: number }) {
     this.maxEntries = positiveInt(options?.maxEntries, 1024);
@@ -196,7 +195,6 @@ export class BoundedEventDeduper {
   }
 
   begin(eventId: string, nowMs: number = Date.now()): BoundedEventBeginResult {
-    this.lastNowMs = nowMs;
     this.prune(nowMs);
     const done = this.committed.get(eventId);
     if (done) return { status: 'committed', outcome: done.outcome };
@@ -214,7 +212,6 @@ export class BoundedEventDeduper {
   }
 
   commit(eventId: string, outcome: FeishuActionOutcome, attemptId: number, nowMs: number = Date.now()): boolean {
-    this.lastNowMs = nowMs;
     if (!this.ownsActiveAttempt(eventId, attemptId, nowMs)) return false;
     this.inFlight.delete(eventId);
     const safeOutcome: FeishuActionOutcome = {
@@ -229,8 +226,10 @@ export class BoundedEventDeduper {
     return true;
   }
 
-  abort(eventId: string, attemptId: number): boolean {
-    if (!this.ownsActiveAttempt(eventId, attemptId, this.lastNowMs)) return false;
+  abort(eventId: string, attemptId: number, nowMs?: number): boolean {
+    const now = nowMs ?? Date.now();
+    this.prune(now);
+    if (!this.ownsActiveAttempt(eventId, attemptId, now)) return false;
     return this.inFlight.delete(eventId);
   }
 }

@@ -29,8 +29,8 @@ const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);
 const DEVICE_ID_RE = /^[A-Za-z0-9._-]{1,64}$/;
 const VALID_ROLES = new Set(['owner', 'operator', 'viewer']);
 const DEFAULT_MAX_FRAME_BYTES = 262_144;
-const EXPIRED_MESSAGE_TTL_MS = 30_000;
-const MAX_EXPIRED_MESSAGES = 256;
+const MIN_SETTLED_MESSAGE_TTL_MS = 60_000;
+const MAX_SETTLED_MESSAGES = 512;
 
 export interface FeishuLongConnClientOptions {
   appId: string;
@@ -207,7 +207,7 @@ export class FeishuLongConnClient {
   private readonly deduper: BoundedEventDeduper;
   private readonly readAuthoritativeState: () => Promise<HostBridgeState | null>;
   private readonly pendingLifecycles = new Map<string, CallbackLifecycle>();
-  private readonly expiredMessageIds = new Map<string, number>();
+  private readonly settledMessageIds = new Map<string, number>();
   private readonly activePromises = new Set<Promise<void>>();
   private readonly stopWaiters = new Set<() => void>();
   private ws: WebSocket | null = null;
@@ -252,10 +252,13 @@ export class FeishuLongConnClient {
     for (const [key, lifecycle] of this.pendingLifecycles) {
       clearTimeout(lifecycle.timer);
       lifecycle.settled = true;
-      if (lifecycle.messageId) this.assembler.drop(lifecycle.messageId);
+      if (lifecycle.messageId) {
+        this.assembler.drop(lifecycle.messageId);
+        this.markMessageSettled(lifecycle.messageId);
+      }
       lifecycle.controller.abort();
       if (lifecycle.eventId && lifecycle.attemptId !== undefined) {
-        this.deduper.abort(lifecycle.eventId, lifecycle.attemptId);
+        this.deduper.abort(lifecycle.eventId, lifecycle.attemptId, this.nowMs());
       }
       this.pendingLifecycles.delete(key);
     }
@@ -397,26 +400,31 @@ export class FeishuLongConnClient {
     this.ws.send(Buffer.from(bytes));
   }
 
-  /** Bounded TTL quarantine for multipart messageIds whose lifecycle already expired. */
-  private markMessageExpired(messageId: string): void {
-    const now = Date.now();
-    for (const [id, atMs] of this.expiredMessageIds) {
-      if (now - atMs > EXPIRED_MESSAGE_TTL_MS) this.expiredMessageIds.delete(id);
+  private settledMessageTtlMs(): number {
+    return Math.max(MIN_SETTLED_MESSAGE_TTL_MS, this.callbackDeadlineMs * 10);
+  }
+
+  /** Bounded TTL quarantine for multipart messageIds whose lifecycle already settled. */
+  private markMessageSettled(messageId: string): void {
+    const now = this.nowMs();
+    const ttlMs = this.settledMessageTtlMs();
+    for (const [id, atMs] of this.settledMessageIds) {
+      if (now - atMs > ttlMs) this.settledMessageIds.delete(id);
     }
-    if (!this.expiredMessageIds.has(messageId)) {
-      if (this.expiredMessageIds.size >= MAX_EXPIRED_MESSAGES) {
-        const oldest = this.expiredMessageIds.keys().next().value;
-        if (oldest !== undefined) this.expiredMessageIds.delete(oldest);
+    if (!this.settledMessageIds.has(messageId)) {
+      if (this.settledMessageIds.size >= MAX_SETTLED_MESSAGES) {
+        const oldest = this.settledMessageIds.keys().next().value;
+        if (oldest !== undefined) this.settledMessageIds.delete(oldest);
       }
-      this.expiredMessageIds.set(messageId, now);
+      this.settledMessageIds.set(messageId, now);
     }
   }
 
-  private isExpiredMessageId(key: string): boolean {
-    const atMs = this.expiredMessageIds.get(key);
+  private isSettledMessageId(key: string): boolean {
+    const atMs = this.settledMessageIds.get(key);
     if (atMs === undefined) return false;
-    if (Date.now() - atMs > EXPIRED_MESSAGE_TTL_MS) {
-      this.expiredMessageIds.delete(key);
+    if (this.nowMs() - atMs > this.settledMessageTtlMs()) {
+      this.settledMessageIds.delete(key);
       return false;
     }
     return true;
@@ -445,7 +453,7 @@ export class FeishuLongConnClient {
     const sum = parseHeaderInt(frame, 'sum', 1);
     const messageId = getFeishuHeader(frame, 'message_id') ?? '';
     const key = sum > 1 && messageId ? messageId : `frame:${this.nextFrameKey++}`;
-    if (sum > 1 && this.isExpiredMessageId(key)) return;
+    if (sum > 1 && this.isSettledMessageId(key)) return;
     let lifecycle = sum > 1 ? this.pendingLifecycles.get(key) : undefined;
     if (!lifecycle) {
       if (sum > 1 && !messageId) return;
@@ -549,12 +557,12 @@ export class FeishuLongConnClient {
     clearTimeout(lifecycle.timer);
     if (lifecycle.messageId) {
       this.assembler.drop(lifecycle.messageId);
-      this.markMessageExpired(lifecycle.messageId);
+      this.markMessageSettled(lifecycle.messageId);
     }
     this.pendingLifecycles.delete(key);
     lifecycle.controller.abort();
     if (lifecycle.eventId && lifecycle.attemptId !== undefined) {
-      this.deduper.abort(lifecycle.eventId, lifecycle.attemptId);
+      this.deduper.abort(lifecycle.eventId, lifecycle.attemptId, this.nowMs());
     }
     this.sendOutcomeToast(
       lifecycle,
@@ -571,7 +579,10 @@ export class FeishuLongConnClient {
     if (lifecycle.settled) return;
     lifecycle.settled = true;
     clearTimeout(lifecycle.timer);
-    if (lifecycle.messageId) this.assembler.drop(lifecycle.messageId);
+    if (lifecycle.messageId) {
+      this.assembler.drop(lifecycle.messageId);
+      this.markMessageSettled(lifecycle.messageId);
+    }
     this.pendingLifecycles.delete(key);
     this.sendOutcomeToast(lifecycle, buildFeishuCardActionToast(type, content).toast);
   }
@@ -586,9 +597,12 @@ export class FeishuLongConnClient {
     if (lifecycle.settled) return;
     lifecycle.settled = true;
     clearTimeout(lifecycle.timer);
-    if (lifecycle.messageId) this.assembler.drop(lifecycle.messageId);
+    if (lifecycle.messageId) {
+      this.assembler.drop(lifecycle.messageId);
+      this.markMessageSettled(lifecycle.messageId);
+    }
     this.pendingLifecycles.delete(key);
-    this.deduper.abort(eventId, attemptId);
+    this.deduper.abort(eventId, attemptId, this.nowMs());
     this.sendOutcomeToast(
       lifecycle,
       buildFeishuCardActionToast('error', content).toast,
@@ -605,7 +619,10 @@ export class FeishuLongConnClient {
     if (lifecycle.settled) return;
     lifecycle.settled = true;
     clearTimeout(lifecycle.timer);
-    if (lifecycle.messageId) this.assembler.drop(lifecycle.messageId);
+    if (lifecycle.messageId) {
+      this.assembler.drop(lifecycle.messageId);
+      this.markMessageSettled(lifecycle.messageId);
+    }
     this.pendingLifecycles.delete(key);
     this.deduper.commit(eventId, outcome, attemptId, this.nowMs());
     this.sendOutcomeToast(lifecycle, outcome.toast);
@@ -697,8 +714,12 @@ export class FeishuLongConnClient {
     res: RpcResponseEnvelope,
     attemptId: number,
   ): void {
+    if (lifecycle.messageId) {
+      this.assembler.drop(lifecycle.messageId);
+      this.markMessageSettled(lifecycle.messageId);
+    }
     if (lifecycle.controller.signal.aborted) {
-      this.deduper.abort(cb.eventId, attemptId);
+      this.deduper.abort(cb.eventId, attemptId, this.nowMs());
       this.sendOutcomeToast(
         lifecycle,
         buildFeishuCardActionToast('warning', '操作超时，请重试').toast,
@@ -722,7 +743,7 @@ export class FeishuLongConnClient {
       this.deduper.commit(cb.eventId, outcome, attemptId, this.nowMs());
       this.sendOutcomeToast(lifecycle, outcome.toast);
     } else {
-      this.deduper.abort(cb.eventId, attemptId);
+      this.deduper.abort(cb.eventId, attemptId, this.nowMs());
       this.sendOutcomeToast(
         lifecycle,
         buildFeishuCardActionToast('error', '审批提交失败，请重试').toast,

@@ -1,11 +1,45 @@
 import { getDefaultStorage, loadSavedProfile, type StorageLike } from './keyStore.js';
-import type { ConnectionProfile } from './transport.js';
+import type { ConnectionProfile, LockManagerLike } from './transport.js';
 
 export const HOST_BOOK_STORAGE_KEY = 'synodx_remote_hosts_v1';
 export const HOST_BOOK_SCHEMA = 'synodx-host-book/1';
 export const MAX_SAVED_HOSTS = 20;
+export const HOST_BOOK_LOCK_NAME = 'synodx-remote-host-book';
 
 const LEGACY_PROFILE_STORAGE_KEY = 'synodx_remote_profile_v1';
+const inProcessHostBookLocks = new Map<unknown, Promise<void>>();
+
+export interface HostBookMutationOptions {
+  storage?: StorageLike;
+  locks?: LockManagerLike;
+  beforePersistHook?: () => Promise<void>;
+}
+
+export async function withHostBookLock<T>(
+  storage: StorageLike | null,
+  locks: LockManagerLike | undefined,
+  fn: () => Promise<T>,
+): Promise<T> {
+  const injected = locks ?? (globalThis as unknown as { navigator?: { locks?: LockManagerLike } }).navigator?.locks;
+  if (injected && typeof injected.request === 'function') {
+    return injected.request(HOST_BOOK_LOCK_NAME, fn);
+  }
+  const key = storage ?? globalThis;
+  const previous = inProcessHostBookLocks.get(key) ?? Promise.resolve();
+  let release!: () => void;
+  const current = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const tail = previous.then(() => current);
+  inProcessHostBookLocks.set(key, tail);
+  await previous;
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (inProcessHostBookLocks.get(key) === tail) inProcessHostBookLocks.delete(key);
+  }
+}
 
 export class HostBookStorageError extends Error {
   readonly code = 'host_book_storage_error';
@@ -166,10 +200,10 @@ export function getActiveHostProfile(book: HostProfileBook): ConnectionProfile |
   return book.hosts.find((entry) => entry.id === book.activeId)?.profile ?? null;
 }
 
-export function upsertHostProfile(
+function computeUpsertedHostBook(
   book: HostProfileBook,
   profile: ConnectionProfile,
-  options: { label?: string; storage?: StorageLike; nowMs?: number } = {},
+  options: { label?: string; nowMs?: number } = {},
 ): HostProfileBook {
   const id = deriveHostEntryId(profile);
   const nowMs = options.nowMs ?? Date.now();
@@ -193,25 +227,18 @@ export function upsertHostProfile(
     if (evictIndex < 0) break;
     hosts.splice(evictIndex, 1);
   }
-  assertFreshBookRevision(book.revision, options.storage);
-  const next: HostProfileBook = { schema: HOST_BOOK_SCHEMA, revision: book.revision + 1, activeId: id, hosts };
-  saveHostProfileBook(next, options.storage);
-  return next;
+  return { schema: HOST_BOOK_SCHEMA, revision: book.revision + 1, activeId: id, hosts };
 }
 
-export function switchActiveHost(book: HostProfileBook, entryId: string, storage?: StorageLike): HostProfileBook {
-  assertFreshBookRevision(book.revision, storage);
+function computeSwitchedHostBook(book: HostProfileBook, entryId: string): HostProfileBook {
   const targetEntry = book.hosts.find((entry) => entry.id === entryId);
   if (!targetEntry) throw new HostBookStorageError('host_entry_not_found');
   const nowMs = Date.now();
   const hosts = book.hosts.map((entry) => (entry.id === entryId ? { ...entry, lastUsedAt: nowMs } : entry));
-  const next: HostProfileBook = { schema: HOST_BOOK_SCHEMA, revision: book.revision + 1, activeId: entryId, hosts };
-  saveHostProfileBook(next, storage);
-  return next;
+  return { schema: HOST_BOOK_SCHEMA, revision: book.revision + 1, activeId: entryId, hosts };
 }
 
-export function removeHostProfile(book: HostProfileBook, entryId: string, storage?: StorageLike): HostProfileBook {
-  assertFreshBookRevision(book.revision, storage);
+function computeRemovedHostBook(book: HostProfileBook, entryId: string): HostProfileBook {
   const hosts = book.hosts.filter((entry) => entry.id !== entryId);
   let activeId = book.activeId;
   if (activeId === entryId) {
@@ -221,9 +248,76 @@ export function removeHostProfile(book: HostProfileBook, entryId: string, storag
     }
     activeId = mostRecent ? mostRecent.id : null;
   }
-  const next: HostProfileBook = { schema: HOST_BOOK_SCHEMA, revision: book.revision + 1, activeId, hosts };
+  return { schema: HOST_BOOK_SCHEMA, revision: book.revision + 1, activeId, hosts };
+}
+
+async function persistLockedHostBook(
+  book: HostProfileBook,
+  options: HostBookMutationOptions,
+  compute: (stored: HostProfileBook) => HostProfileBook,
+): Promise<HostProfileBook> {
+  const target = options.storage ?? getDefaultStorage();
+  return withHostBookLock(target, options.locks, async () => {
+    const stored = loadHostProfileBook(target ?? undefined);
+    if (stored.revision !== book.revision) throw new HostBookStorageError('host_book_stale_revision');
+    assertFreshBookRevision(book.revision, target ?? undefined);
+    if (options.beforePersistHook) await options.beforePersistHook();
+    const current = loadHostProfileBook(target ?? undefined);
+    if (current.revision !== stored.revision) throw new HostBookStorageError('host_book_stale_revision');
+    const computed = compute(current);
+    const next: HostProfileBook = { ...computed, revision: current.revision + 1 };
+    saveHostProfileBook(next, target ?? undefined);
+    return next;
+  });
+}
+
+export function upsertHostProfile(
+  book: HostProfileBook,
+  profile: ConnectionProfile,
+  options: { label?: string; storage?: StorageLike; nowMs?: number } = {},
+): HostProfileBook {
+  assertFreshBookRevision(book.revision, options.storage);
+  const next = computeUpsertedHostBook(book, profile, options);
+  saveHostProfileBook(next, options.storage);
+  return next;
+}
+
+export async function upsertHostProfileLocked(
+  book: HostProfileBook,
+  profile: ConnectionProfile,
+  options: HostBookMutationOptions & { label?: string; nowMs?: number } = {},
+): Promise<HostProfileBook> {
+  return persistLockedHostBook(book, options, (stored) => computeUpsertedHostBook(stored, profile, options));
+}
+
+export function switchActiveHost(book: HostProfileBook, entryId: string, storage?: StorageLike): HostProfileBook {
+  assertFreshBookRevision(book.revision, storage);
+  const next = computeSwitchedHostBook(book, entryId);
   saveHostProfileBook(next, storage);
   return next;
+}
+
+export async function switchActiveHostLocked(
+  book: HostProfileBook,
+  entryId: string,
+  options: HostBookMutationOptions = {},
+): Promise<HostProfileBook> {
+  return persistLockedHostBook(book, options, (stored) => computeSwitchedHostBook(stored, entryId));
+}
+
+export function removeHostProfile(book: HostProfileBook, entryId: string, storage?: StorageLike): HostProfileBook {
+  assertFreshBookRevision(book.revision, storage);
+  const next = computeRemovedHostBook(book, entryId);
+  saveHostProfileBook(next, storage);
+  return next;
+}
+
+export async function removeHostProfileLocked(
+  book: HostProfileBook,
+  entryId: string,
+  options: HostBookMutationOptions = {},
+): Promise<HostProfileBook> {
+  return persistLockedHostBook(book, options, (stored) => computeRemovedHostBook(stored, entryId));
 }
 
 export function clearHostProfileBook(storage?: StorageLike): HostProfileBook {
@@ -242,4 +336,27 @@ export function clearHostProfileBook(storage?: StorageLike): HostProfileBook {
     // The authoritative empty book already guarantees legacy profiles cannot resurrect.
   }
   return cleared;
+}
+
+export async function clearHostProfileBookLocked(
+  options: HostBookMutationOptions = {},
+): Promise<HostProfileBook> {
+  const target = options.storage ?? getDefaultStorage();
+  return withHostBookLock(target, options.locks, async () => {
+    if (options.beforePersistHook) await options.beforePersistHook();
+    const currentRev = loadHostProfileBook(target ?? undefined).revision;
+    const cleared: HostProfileBook = {
+      schema: HOST_BOOK_SCHEMA,
+      revision: currentRev + 1,
+      activeId: null,
+      hosts: [],
+    };
+    saveHostProfileBook(cleared, target ?? undefined);
+    try {
+      target?.removeItem(LEGACY_PROFILE_STORAGE_KEY);
+    } catch {
+      // The authoritative empty book already guarantees legacy profiles cannot resurrect.
+    }
+    return cleared;
+  });
 }

@@ -704,10 +704,10 @@ describe('BoundedEventDeduper', () => {
     const first = deduper.begin('e1', 1000);
     expect(first.status).toBe('acquired');
     const oldAttempt = first.status === 'acquired' ? first.attemptId : -1;
-    expect(deduper.abort('e1', oldAttempt + 999)).toBe(false);
+    expect(deduper.abort('e1', oldAttempt + 999, 1001)).toBe(false);
     expect(deduper.commit('e1', outcome('stale', 'stale'), oldAttempt + 999, 1001)).toBe(false);
     expect(deduper.committedCount).toBe(0);
-    expect(deduper.abort('e1', oldAttempt)).toBe(true);
+    expect(deduper.abort('e1', oldAttempt, 1001)).toBe(true);
     expect(deduper.begin('e1', 1002)).toEqual({ status: 'acquired', attemptId: oldAttempt + 1 });
 
     expect(deduper.commit('e1', outcome('stale', 'stale'), oldAttempt, 1003)).toBe(false);
@@ -724,11 +724,11 @@ describe('BoundedEventDeduper', () => {
     if (begun.status !== 'acquired') return;
     const attemptId = begun.attemptId;
 
-    expect(deduper.abort('e-active', undefined as unknown as number)).toBe(false);
+    expect(deduper.abort('e-active', undefined as unknown as number, 1001)).toBe(false);
     expect(deduper.commit('e-active', outcome('bad', 'bad'), undefined as unknown as number, 1001)).toBe(false);
-    expect(deduper.abort('e-active', attemptId + 999)).toBe(false);
+    expect(deduper.abort('e-active', attemptId + 999, 1001)).toBe(false);
     expect(deduper.commit('e-active', outcome('bad', 'bad'), attemptId + 999, 1001)).toBe(false);
-    expect(deduper.abort('e-missing', attemptId)).toBe(false);
+    expect(deduper.abort('e-missing', attemptId, 1001)).toBe(false);
     expect(deduper.commit('e-missing', outcome('bad', 'bad'), attemptId, 1001)).toBe(false);
     expect(deduper.inFlightCount).toBe(1);
     expect(deduper.committedCount).toBe(0);
@@ -736,10 +736,29 @@ describe('BoundedEventDeduper', () => {
 
     // Expired in-flight attempt cannot be committed or aborted by its old attemptId.
     expect(deduper.commit('e-active', outcome('stale', 'stale'), attemptId, 1101)).toBe(false);
-    expect(deduper.abort('e-active', attemptId)).toBe(false);
+    expect(deduper.abort('e-active', attemptId, 1101)).toBe(false);
     expect(deduper.committedCount).toBe(0);
     expect(acquireAndCommit(deduper, 'e-active', outcome('final', 'final'), 1102)).toBe(true);
     expect(deduper.begin('e-active', 1103)).toMatchObject({ status: 'committed', outcome: { code: 'final' } });
+  });
+
+  it('abort uses live clock and prunes/rejects expired attempts without mutating committed state', async () => {
+    const realClock = new BoundedEventDeduper({ inFlightTtlMs: 10 });
+    const begun = realClock.begin('e-expired');
+    expect(begun.status).toBe('acquired');
+    if (begun.status !== 'acquired') return;
+    await new Promise((r) => setTimeout(r, 45));
+    expect(realClock.abort('e-expired', begun.attemptId)).toBe(false);
+    expect(realClock.committedCount).toBe(0);
+    expect(realClock.inFlightCount).toBe(0);
+    expect(realClock.begin('e-expired')).toMatchObject({ status: 'acquired' });
+
+    const logical = new BoundedEventDeduper({ inFlightTtlMs: 25 });
+    const logicalBegun = logical.begin('e', 1000);
+    expect(logicalBegun.status).toBe('acquired');
+    if (logicalBegun.status !== 'acquired') return;
+    expect(logical.abort('e', logicalBegun.attemptId, 1050)).toBe(false);
+    expect(logical.committedCount).toBe(0);
   });
 
   it('prunes expired committed/in-flight entries and evicts oldest committed when full', () => {

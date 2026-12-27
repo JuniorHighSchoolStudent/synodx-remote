@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
-import { createElement } from 'react';
+import React, { createElement } from 'react';
+import { createRoot } from 'react-dom/client';
 import { renderToString } from 'react-dom/server';
 import {
   channelWatermarkKey,
@@ -31,6 +32,7 @@ import {
   bindProfileToDeviceKeys,
   channelSeqStorageKey,
   createDefaultProfile,
+  DEVICE_KEYPAIR_STORAGE_KEY,
   DeviceIdentityStorageError,
   executeResetDeviceKeys,
   loadChannelWatermarks,
@@ -49,6 +51,7 @@ import { consumePairingHash, importPairingBundle } from './lib/pairingImport.js'
 import {
   assertFreshBookRevision,
   clearHostProfileBook,
+  clearHostProfileBookLocked,
   deriveHostEntryId,
   getActiveHostProfile,
   HOST_BOOK_SCHEMA,
@@ -59,6 +62,7 @@ import {
   removeHostProfile,
   saveHostProfileBook,
   switchActiveHost,
+  switchActiveHostLocked,
   upsertHostProfile,
   type HostProfileBook,
 } from './lib/hostProfiles.js';
@@ -70,6 +74,7 @@ import {
 import {
   App,
   applyDeepLinkHashForBook,
+  type AppProps,
   applyHostBookStorageSync,
   applyManualHostSwitch,
   canSubmitApprovalDecision,
@@ -2055,70 +2060,71 @@ describe('S3 default-project compatibility and scoped project decisions', () => 
   });
 });
 
+type MemoryStorage = ReturnType<typeof createMemoryStorage>;
+
+interface RecordedCall {
+  hostId: string;
+  method: 'GET' | 'POST';
+  path: string;
+  options?: { query?: Record<string, string>; body?: Record<string, unknown> };
+}
+
+function makeFeed(hostId: string, projectId: string, inboxRevision = 1): MobileFeedSnapshot {
+  return {
+    schema: 'synodx-mobile-feed/1',
+    host_id: hostId,
+    project_id: projectId,
+    dispatch_state: 'idle',
+    inbox_revision: inboxRevision,
+    pending_approvals: [makeItem({ id: 'help:17' })],
+    active_tasks: [],
+    latest_cursor: `c-${projectId}`,
+  };
+}
+
+function makeInboxTransport(hostId: string, options: {
+  defaultFeed: MobileFeedSnapshot;
+  projBFeed: MobileFeedSnapshot;
+  feedOverride?: (project: string | undefined) => MobileFeedSnapshot;
+  responseOverride?: (call: RecordedCall) => Promise<{ status: number; body: MobileFeedSnapshot }> | null;
+}) {
+  const calls: RecordedCall[] = [];
+  const defaultInbox = new Map<string, string>([['help:17', 'open']]);
+  const projBInbox = new Map<string, string>([['help:17', 'open']]);
+  const templateFor = (project: string | undefined) => (project === 'proj-b' ? options.projBFeed : options.defaultFeed);
+  const transport: RemoteTransport = {
+    mode: 'relay_e2ee',
+    request: async <T = unknown>(method: 'GET' | 'POST', path: string, requestOptions?: {
+      query?: Record<string, string>;
+      body?: Record<string, unknown>;
+    }): Promise<{ status: number; body: T }> => {
+      const call: RecordedCall = { hostId, method, path, options: requestOptions };
+      calls.push(call);
+      const override = options.responseOverride?.(call);
+      if (override) return (await override) as { status: number; body: T };
+      const project = requestOptions?.query?.project;
+      if (method === 'GET' && path === '/api/v1/mobile/feed') {
+        const body = options.feedOverride?.(project) ?? { ...templateFor(project), host_id: hostId };
+        return { status: 200, body: body as T };
+      }
+      if (method === 'POST' && path === '/api/v1/intents') {
+        const payload = requestOptions?.body?.payload as Record<string, unknown> | undefined;
+        const helpId = String(payload?.help_id ?? '');
+        const inbox = project === 'proj-b' ? projBInbox : defaultInbox;
+        const existed = inbox.has(helpId);
+        if (existed) inbox.set(helpId, 'approved');
+        return { status: existed ? 200 : 409, body: { ...templateFor(project), host_id: hostId } as T };
+      }
+      throw new Error(`unexpected ${method} ${path}`);
+    },
+    onEvent: () => () => undefined,
+    onStatus: () => () => undefined,
+    close: () => undefined,
+  };
+  return { transport, calls, defaultInbox, projBInbox };
+}
+
 describe('S3 R1->R2 behavioral PWA routing, provenance, and revision guard', () => {
-  type MemoryStorage = ReturnType<typeof createMemoryStorage>;
-
-  interface RecordedCall {
-    hostId: string;
-    method: 'GET' | 'POST';
-    path: string;
-    options?: { query?: Record<string, string>; body?: Record<string, unknown> };
-  }
-
-  function makeFeed(hostId: string, projectId: string, inboxRevision = 1): MobileFeedSnapshot {
-    return {
-      schema: 'synodx-mobile-feed/1',
-      host_id: hostId,
-      project_id: projectId,
-      dispatch_state: 'idle',
-      inbox_revision: inboxRevision,
-      pending_approvals: [makeItem({ id: 'help:17' })],
-      active_tasks: [],
-      latest_cursor: `c-${projectId}`,
-    };
-  }
-
-  function makeInboxTransport(hostId: string, options: {
-    defaultFeed: MobileFeedSnapshot;
-    projBFeed: MobileFeedSnapshot;
-    feedOverride?: (project: string | undefined) => MobileFeedSnapshot;
-    responseOverride?: (call: RecordedCall) => Promise<{ status: number; body: MobileFeedSnapshot }> | null;
-  }) {
-    const calls: RecordedCall[] = [];
-    const defaultInbox = new Map<string, string>([['help:17', 'open']]);
-    const projBInbox = new Map<string, string>([['help:17', 'open']]);
-    const templateFor = (project: string | undefined) => (project === 'proj-b' ? options.projBFeed : options.defaultFeed);
-    const transport: RemoteTransport = {
-      mode: 'relay_e2ee',
-      request: async <T = unknown>(method: 'GET' | 'POST', path: string, requestOptions?: {
-        query?: Record<string, string>;
-        body?: Record<string, unknown>;
-      }): Promise<{ status: number; body: T }> => {
-        const call: RecordedCall = { hostId, method, path, options: requestOptions };
-        calls.push(call);
-        const override = options.responseOverride?.(call);
-        if (override) return (await override) as { status: number; body: T };
-        const project = requestOptions?.query?.project;
-        if (method === 'GET' && path === '/api/v1/mobile/feed') {
-          const body = options.feedOverride?.(project) ?? { ...templateFor(project), host_id: hostId };
-          return { status: 200, body: body as T };
-        }
-        if (method === 'POST' && path === '/api/v1/intents') {
-          const payload = requestOptions?.body?.payload as Record<string, unknown> | undefined;
-          const helpId = String(payload?.help_id ?? '');
-          const inbox = project === 'proj-b' ? projBInbox : defaultInbox;
-          const existed = inbox.has(helpId);
-          if (existed) inbox.set(helpId, 'approved');
-          return { status: existed ? 200 : 409, body: { ...templateFor(project), host_id: hostId } as T };
-        }
-        throw new Error(`unexpected ${method} ${path}`);
-      },
-      onEvent: () => () => undefined,
-      onStatus: () => () => undefined,
-      close: () => undefined,
-    };
-    return { transport, calls, defaultInbox, projBInbox };
-  }
 
   function installMockWindow(storage: StorageLike, initialHash: string) {
     const listeners = new Map<string, Set<(event: { type: string; key?: string | null }) => void>>();
@@ -2561,6 +2567,455 @@ describe('S3 R1->R2 behavioral PWA routing, provenance, and revision guard', () 
       expect(loadHostProfileBook(storage).hosts).toEqual([]);
     } finally {
       harness.dispose();
+    }
+  });
+});
+
+describe('S3 R2->R3 mounted production App behavioral regressions', () => {
+  type MiniListener = (event: { type: string; key?: string | null }) => void;
+
+  class MiniNode {
+    nodeType: number;
+    nodeName: string;
+    tagName: string;
+    childNodes: MiniNode[] = [];
+    parentNode: MiniNode | null = null;
+    attributes = new Map<string, string>();
+    style: Record<string, unknown> = {
+      setProperty: (name: string, value: string) => { this.style[name] = value; },
+      removeProperty: (name: string) => { delete this.style[name]; },
+    };
+    listeners = new Map<string, Set<MiniListener>>();
+    ownerDocument: MiniDocument | null = null;
+    namespaceURI: string | null = null;
+    private text = '';
+    constructor(nodeName: string, nodeType = 1) {
+      this.nodeName = nodeName;
+      this.tagName = nodeName.toUpperCase();
+      this.nodeType = nodeType;
+    }
+    get value(): string { return this.attributes.get('value') ?? this.textContent; }
+    set value(next: string) { this.attributes.set('value', String(next)); }
+    get options(): MiniNode[] {
+      const result: MiniNode[] = [];
+      const walk = (node: MiniNode) => {
+        for (const child of node.childNodes) {
+          if (child.tagName === 'OPTION') result.push(child);
+          walk(child);
+        }
+      };
+      walk(this);
+      return result;
+    }
+    getAttribute(name: string): string | null { return this.attributes.get(name) ?? null; }
+    get nodeValue(): string | null { return this.nodeType === 3 ? this.text : null; }
+    set nodeValue(value: string | null) { if (this.nodeType === 3) this.text = value ?? ''; }
+    get textContent(): string {
+      return this.nodeType === 3 ? this.text : this.childNodes.map((c) => c.textContent).join('');
+    }
+    set textContent(value: string) {
+      this.childNodes = [];
+      if (value) {
+        const text = new MiniNode('#text', 3);
+        text.text = value;
+        text.parentNode = this;
+        this.childNodes.push(text);
+      }
+    }
+    get firstChild(): MiniNode | null { return this.childNodes[0] ?? null; }
+    get lastChild(): MiniNode | null { return this.childNodes[this.childNodes.length - 1] ?? null; }
+    get nextSibling(): MiniNode | null {
+      if (!this.parentNode) return null;
+      const i = this.parentNode.childNodes.indexOf(this);
+      return this.parentNode.childNodes[i + 1] ?? null;
+    }
+    appendChild(child: MiniNode): MiniNode {
+      if (child.parentNode) child.parentNode.removeChild(child);
+      child.parentNode = this;
+      this.childNodes.push(child);
+      return child;
+    }
+    removeChild(child: MiniNode): MiniNode {
+      const i = this.childNodes.indexOf(child);
+      if (i >= 0) this.childNodes.splice(i, 1);
+      child.parentNode = null;
+      return child;
+    }
+    insertBefore(child: MiniNode, ref: MiniNode | null): MiniNode {
+      if (child.parentNode) child.parentNode.removeChild(child);
+      const i = ref ? this.childNodes.indexOf(ref) : this.childNodes.length;
+      child.parentNode = this;
+      this.childNodes.splice(i < 0 ? this.childNodes.length : i, 0, child);
+      return child;
+    }
+    setAttribute(name: string, value: string): void { this.attributes.set(name, String(value)); }
+    setAttributeNS(_ns: string | null, name: string, value: string): void { this.setAttribute(name, value); }
+    removeAttribute(name: string): void { this.attributes.delete(name); }
+    removeAttributeNS(_ns: string | null, name: string): void { this.removeAttribute(name); }
+    hasAttribute(name: string): boolean { return this.attributes.has(name); }
+    addEventListener(type: string, fn: MiniListener): void {
+      if (!this.listeners.has(type)) this.listeners.set(type, new Set());
+      this.listeners.get(type)!.add(fn);
+    }
+    removeEventListener(type: string, fn: MiniListener): void { this.listeners.get(type)?.delete(fn); }
+    dispatchEvent(event: { type: string; key?: string | null }): boolean {
+      const evt = {
+        bubbles: true,
+        cancelable: true,
+        defaultPrevented: false,
+        timeStamp: Date.now(),
+        ...event,
+        target: this,
+        currentTarget: this,
+        preventDefault() { evt.defaultPrevented = true; },
+        stopPropagation() {},
+        persist() {},
+        isDefaultPrevented: () => evt.defaultPrevented,
+        isPropagationStopped: () => false,
+      };
+      let current: MiniNode | null = this;
+      while (current) {
+        for (const fn of [...(current.listeners.get(evt.type) ?? [])]) fn(evt);
+        current = current.parentNode;
+      }
+      return true;
+    }
+  }
+
+  class MiniDocument extends MiniNode {
+    activeElement: MiniNode | null = null;
+    defaultView: (Window & typeof globalThis) | null = null;
+    constructor() {
+      super('#document', 9);
+      const html = new MiniNode('html');
+      const body = new MiniNode('body');
+      const head = new MiniNode('head');
+      html.appendChild(head);
+      html.appendChild(body);
+      this.appendChild(html);
+      this.body = body;
+      this.documentElement = html;
+      this.head = head;
+    }
+    body: MiniNode;
+    documentElement: MiniNode;
+    head: MiniNode;
+    createElement(tag: string): MiniNode { const n = new MiniNode(tag); n.ownerDocument = this; return n; }
+    createElementNS(ns: string, tag: string): MiniNode {
+      const n = new MiniNode(tag);
+      n.ownerDocument = this;
+      n.namespaceURI = ns;
+      return n;
+    }
+    createTextNode(text: string): MiniNode {
+      const n = new MiniNode('#text', 3);
+      n.ownerDocument = this;
+      n.nodeValue = text;
+      return n;
+    }
+    createComment(text: string): MiniNode {
+      const n = new MiniNode('#comment', 8);
+      n.ownerDocument = this;
+      n.nodeValue = text;
+      return n;
+    }
+  }
+
+  function installMiniWindow(storage: StorageLike, initialHash: string) {
+    const document = new MiniDocument();
+    const listeners = new Map<string, Set<MiniListener>>();
+    const location = { hash: initialHash, protocol: 'https:', host: 'pwa.example', origin: 'https://pwa.example' };
+    const mockWindow = {
+      document,
+      location,
+      localStorage: storage,
+      navigator: { userAgent: 'node' },
+      history: { replaceState: () => undefined },
+      HTMLIFrameElement: class HTMLIFrameElement {},
+      addEventListener(type: string, fn: MiniListener) {
+        if (!listeners.has(type)) listeners.set(type, new Set());
+        listeners.get(type)!.add(fn);
+      },
+      removeEventListener(type: string, fn: MiniListener) { listeners.get(type)?.delete(fn); },
+      dispatchEvent(event: { type: string; key?: string | null }) {
+        for (const fn of [...(listeners.get(event.type) ?? [])]) fn(event);
+      },
+    };
+    document.defaultView = mockWindow as unknown as Window & typeof globalThis;
+    const previous = Object.getOwnPropertyDescriptor(globalThis, 'window');
+    const previousActEnv = (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT;
+    Object.defineProperty(globalThis, 'window', { value: mockWindow, configurable: true, writable: true });
+    (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+    return {
+      window: mockWindow,
+      document,
+      setHash(hash: string) { location.hash = hash; mockWindow.dispatchEvent({ type: 'hashchange' }); },
+      emitStorage(key: string | null) { mockWindow.dispatchEvent({ type: 'storage', key }); },
+      dispose() {
+        if (previous) Object.defineProperty(globalThis, 'window', previous);
+        else delete (globalThis as { window?: unknown }).window;
+        (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = previousActEnv;
+      },
+    };
+  }
+
+  function findButtons(root: MiniNode, label: string): MiniNode[] {
+    const result: MiniNode[] = [];
+    const walk = (node: MiniNode) => {
+      if (node.tagName === 'BUTTON' && node.textContent.includes(label)) result.push(node);
+      for (const child of node.childNodes) walk(child);
+    };
+    walk(root);
+    return result;
+  }
+
+  function clickButton(root: MiniNode, label: string) {
+    const button = findButtons(root, label)[0];
+    if (!button) throw new Error(`button not found: ${label}`);
+    button.dispatchEvent({ type: 'click' });
+  }
+
+  function actAsync(fn: () => Promise<void>): Promise<void> {
+    return React.act(async () => {
+      await fn();
+      await flushAsync();
+    });
+  }
+
+  function mountApp(props: AppProps, initialHash: string, storage: StorageLike) {
+    const win = installMiniWindow(storage, initialHash);
+    const container = win.document.createElement('div');
+    win.document.body.appendChild(container);
+    const root = createRoot(container as unknown as Element);
+    return {
+      win,
+      container,
+      render: async () => actAsync(async () => {
+        root.render(createElement(App as React.FunctionComponent<AppProps>, props));
+      }),
+      dispose: async () => {
+        await React.act(async () => { root.unmount(); });
+        win.dispose();
+      },
+    };
+  }
+
+  function makeTwoHostStorage(): { storage: MemoryStorage; entryA: string; entryB: string } {
+    const storage = createMemoryStorage();
+    let book: HostProfileBook = { schema: HOST_BOOK_SCHEMA, revision: 0, activeId: null, hosts: [] };
+    book = upsertHostProfile(book, makeProfile({ hostId: 'host-a', hostPublicKey: 'pub-a' }), { storage, nowMs: 1 });
+    book = upsertHostProfile(book, makeProfile({ hostId: 'host-b', hostPublicKey: 'pub-b' }), { storage, nowMs: 2 });
+    const entryA = book.hosts.find((e) => e.profile.hostId === 'host-a')!.id;
+    const entryB = book.hosts.find((e) => e.profile.hostId === 'host-b')!.id;
+    book = switchActiveHost(book, entryA, storage);
+    return { storage, entryA, entryB };
+  }
+
+  const feeds = {
+    defaultFeed: makeFeed('host-a', 'default', 1),
+    projBFeed: makeFeed('host-b', 'proj-b', 2),
+  };
+
+  it('1. mounts production App on initial same-host deep link and keeps live generation on repeated same-scope hashchange', async () => {
+    const { storage } = makeTwoHostStorage();
+    const hostA = makeInboxTransport('host-a', feeds);
+    const app = mountApp({
+      transportFactory: () => hostA.transport,
+      storage,
+      locks: createSerialLockManager(),
+    }, '#/hosts/host-a/approvals/help:17', storage);
+    try {
+      await app.render();
+      expect(app.container.textContent).toContain('待办与审批（1）');
+      expect(hostA.calls.some((c) => c.method === 'GET' && c.path === '/api/v1/mobile/feed')).toBe(true);
+      const before = hostA.calls.length;
+      await actAsync(async () => { app.win.setHash('#/hosts/host-a/approvals/help:17'); });
+      expect(hostA.calls.slice(before).filter((c) => c.method === 'POST')).toEqual([]);
+      expect(app.container.textContent).toContain('待办与审批（1）');
+      clickButton(app.container, '批准');
+      await actAsync(async () => undefined);
+      expect(hostA.defaultInbox.get('help:17')).toBe('approved');
+      expect(hostA.calls.filter((c) => c.method === 'POST')).toHaveLength(1);
+    } finally {
+      await app.dispose();
+    }
+  });
+
+  it('2. cross-host + cross-project hashchange replaces transport, scopes GET/POST to proj-b, leaves default inbox untouched', async () => {
+    const { storage } = makeTwoHostStorage();
+    const hostA = makeInboxTransport('host-a', feeds);
+    const hostB = makeInboxTransport('host-b', feeds);
+    const app = mountApp({
+      transportFactory: (profile) => (profile.hostId === 'host-a' ? hostA.transport : hostB.transport),
+      storage,
+      locks: createSerialLockManager(),
+    }, '#/hosts/host-a/feed', storage);
+    try {
+      await app.render();
+      expect(hostA.calls[0]).toMatchObject({ method: 'GET', path: '/api/v1/mobile/feed', options: undefined });
+      await actAsync(async () => {
+        app.win.setHash('#/hosts/host-b/projects/proj-b/approvals/help:17');
+      });
+      const getB = hostB.calls.find((c) => c.method === 'GET' && c.path === '/api/v1/mobile/feed');
+      expect(getB?.options).toEqual({ query: { project: 'proj-b' } });
+      expect(app.container.textContent).toContain('待办与审批（1）');
+      clickButton(app.container, '批准');
+      await actAsync(async () => undefined);
+      const postB = hostB.calls.find((c) => c.method === 'POST' && c.path === '/api/v1/intents');
+      expect(postB?.options?.query).toEqual({ project: 'proj-b' });
+      expect(hostB.projBInbox.get('help:17')).toBe('approved');
+      expect(hostB.defaultInbox.get('help:17')).toBe('open');
+      expect(hostA.calls.filter((c) => c.method === 'POST')).toEqual([]);
+      expect(hostA.defaultInbox.get('help:17')).toBe('open');
+    } finally {
+      await app.dispose();
+    }
+  });
+
+  it('3a. cross-tab storage event preserves blocking ambiguity until the local user picks a host', async () => {
+    const { storage, entryB } = makeTwoHostStorage();
+    const hostA = makeInboxTransport('host-a', feeds);
+    const hostB = makeInboxTransport('host-b', feeds);
+    const app = mountApp({
+      transportFactory: (profile) => (profile.hostId === 'host-a' ? hostA.transport : hostB.transport),
+      storage,
+      locks: createSerialLockManager(),
+    }, '#/approvals/help:17', storage);
+    try {
+      await app.render();
+      expect(app.container.textContent).toContain('检测到多个主机');
+      expect(findButtons(app.container, '批准')).toEqual([]);
+      // Another tab switches the active host and emits a host-book storage event.
+      const reloaded = loadHostProfileBook(storage);
+      saveHostProfileBook({ ...reloaded, revision: reloaded.revision + 1, activeId: entryB }, storage);
+      await actAsync(async () => { app.win.emitStorage(HOST_BOOK_STORAGE_KEY); });
+      expect(app.container.textContent).toContain('检测到多个主机');
+      expect(findButtons(app.container, '批准')).toEqual([]);
+      expect([...hostA.calls, ...hostB.calls].filter((c) => c.method === 'POST')).toEqual([]);
+      clickButton(app.container, 'host-b · host-b');
+      await actAsync(async () => undefined);
+      expect(app.container.textContent).not.toContain('检测到多个主机');
+      clickButton(app.container, '批准');
+      await actAsync(async () => undefined);
+      expect([...hostA.calls, ...hostB.calls].filter((c) => c.method === 'POST')).toHaveLength(1);
+    } finally {
+      await app.dispose();
+    }
+  });
+
+  it('3b. cross-tab storage event preserves explicit project scope and never falls back to default', async () => {
+    const { storage, entryB } = makeTwoHostStorage();
+    const hostA = makeInboxTransport('host-a', feeds);
+    const hostB = makeInboxTransport('host-b', feeds);
+    const app = mountApp({
+      transportFactory: (profile) => (profile.hostId === 'host-a' ? hostA.transport : hostB.transport),
+      storage,
+      locks: createSerialLockManager(),
+    }, '#/hosts/host-a/projects/proj-b/approvals/help:17', storage);
+    try {
+      await app.render();
+      const getA = hostA.calls.find((c) => c.method === 'GET' && c.path === '/api/v1/mobile/feed');
+      expect(getA?.options).toEqual({ query: { project: 'proj-b' } });
+      const reloaded = loadHostProfileBook(storage);
+      saveHostProfileBook({ ...reloaded, revision: reloaded.revision + 1, activeId: entryB }, storage);
+      await actAsync(async () => { app.win.emitStorage(HOST_BOOK_STORAGE_KEY); });
+      clickButton(app.container, '批准');
+      await actAsync(async () => undefined);
+      expect(hostA.calls.every((c) => c.options?.query?.project === 'proj-b')).toBe(true);
+      expect(hostA.projBInbox.get('help:17')).toBe('approved');
+      expect(hostA.defaultInbox.get('help:17')).toBe('open');
+      expect(hostB.calls).toEqual([]);
+    } finally {
+      await app.dispose();
+    }
+  });
+
+  it('4. retained stale approval handler after host/project navigation dispatches zero POSTs and zero GETs', async () => {
+    const { storage } = makeTwoHostStorage();
+    const hostA = makeInboxTransport('host-a', feeds);
+    const hostB = makeInboxTransport('host-b', {
+      defaultFeed: feeds.defaultFeed,
+      projBFeed: {
+        ...feeds.projBFeed,
+        pending_approvals: [makeItem({ id: 'help:17', title: 'proj-b 需要协助' })],
+      },
+    });
+    const app = mountApp({
+      transportFactory: (profile) => (profile.hostId === 'host-a' ? hostA.transport : hostB.transport),
+      storage,
+      locks: createSerialLockManager(),
+    }, '#/hosts/host-a/approvals/help:17', storage);
+    try {
+      await app.render();
+      const staleApprove = findButtons(app.container, '批准')[0]!;
+      expect(staleApprove).toBeTruthy();
+      await actAsync(async () => {
+        app.win.setHash('#/hosts/host-b/projects/proj-b/approvals/help:17');
+      });
+      expect(app.container.textContent).toContain('proj-b 需要协助');
+      const callsBefore = [...hostA.calls, ...hostB.calls].length;
+      await actAsync(async () => { staleApprove.dispatchEvent({ type: 'click' }); });
+      expect([...hostA.calls, ...hostB.calls].length).toBe(callsBefore);
+      expect([...hostA.calls, ...hostB.calls].filter((c) => c.method === 'POST')).toEqual([]);
+      expect(hostB.projBInbox.get('help:17')).toBe('open');
+      expect(hostA.defaultInbox.get('help:17')).toBe('open');
+      expect(app.container.textContent).toContain('proj-b 需要协助');
+    } finally {
+      await app.dispose();
+    }
+  });
+
+  it('5. concurrent reset vs switch interleaving never overwrites cleared book with stale snapshot (REV-005)', async () => {
+    const { storage, entryA } = makeTwoHostStorage();
+    const stale = loadHostProfileBook(storage);
+    const locks = createSerialLockManager();
+    let queuedReset: Promise<HostProfileBook> | null = null;
+    const switchAttempt = switchActiveHostLocked(stale, entryA, {
+      storage,
+      locks,
+      beforePersistHook: async () => {
+        // Authoritative reset landing inside the switch critical section before persist.
+        clearHostProfileBook(storage);
+        queuedReset = clearHostProfileBookLocked({ storage, locks });
+      },
+    });
+    await expect(switchAttempt).rejects.toThrow(new HostBookStorageError('host_book_stale_revision'));
+    expect(queuedReset).not.toBeNull();
+    const cleared = await queuedReset!;
+    expect(cleared.hosts).toEqual([]);
+    expect(cleared.revision).toBe(stale.revision + 2);
+    expect(loadHostProfileBook(storage)).toEqual(cleared);
+    await expect(switchActiveHostLocked(stale, entryA, { storage, locks }))
+      .rejects.toThrow(new HostBookStorageError('host_book_stale_revision'));
+    expect(loadHostProfileBook(storage).hosts).toEqual([]);
+  });
+
+  it('6. two mounted tabs sync rotated identity after real executeResetDeviceKeys (REV-006)', async () => {
+    const storage = createMemoryStorage();
+    const locks = createSerialLockManager();
+    const oldKeys = await loadOrCreateDeviceKeyPair(storage, locks);
+    const app = mountApp({ storage, locks, transportFactory: () => makeInboxTransport('host-a', feeds).transport },
+      '#/connect', storage);
+    try {
+      await app.render();
+      expect(app.container.textContent).toContain(oldKeys.publicKey);
+      const { nextKeys } = await executeResetDeviceKeys({ storage, locks });
+      expect(nextKeys.publicKey).not.toBe(oldKeys.publicKey);
+      await actAsync(async () => {
+        app.win.emitStorage(DEVICE_KEYPAIR_STORAGE_KEY);
+        app.win.emitStorage(HOST_BOOK_STORAGE_KEY);
+      });
+      expect(app.container.textContent).toContain(nextKeys.publicKey);
+      expect(app.container.textContent).not.toContain(oldKeys.publicKey);
+      expect(loadHostProfileBook(storage).hosts).toEqual([]);
+      await actAsync(async () => { clickButton(app.container, '添加主机'); });
+      await actAsync(async () => { clickButton(app.container, '保存并连接'); });
+      const saved = loadHostProfileBook(storage).hosts;
+      expect(saved).toHaveLength(1);
+      expect(saved[0]!.profile.clientPublicKey).toBe(nextKeys.publicKey);
+      expect(saved[0]!.profile.clientPrivateKeyPkcs8).toBe(nextKeys.privateKeyPkcs8);
+    } finally {
+      await app.dispose();
     }
   });
 });

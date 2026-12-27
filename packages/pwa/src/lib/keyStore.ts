@@ -1,5 +1,5 @@
 import { generateX25519KeyPair, type ExportedX25519KeyPair } from '@synodx/protocol';
-import { clearHostProfileBook } from './hostProfiles.js';
+import { clearHostProfileBookLocked } from './hostProfiles.js';
 import type { ConnectionProfile, LockManagerLike } from './transport.js';
 
 export type StorageLike = Pick<Storage, 'getItem' | 'setItem' | 'removeItem'>;
@@ -28,7 +28,7 @@ export class DeviceIdentityStorageError extends Error {
 }
 
 const STORAGE_KEY = 'synodx_remote_profile_v1';
-const DEVICE_KEYPAIR_STORAGE_KEY = 'synodx_remote_device_keypair_v1';
+export const DEVICE_KEYPAIR_STORAGE_KEY = 'synodx_remote_device_keypair_v1';
 const CHANNEL_SEQ_PREFIX = 'synodx_remote_seq_v1:';
 const DEVICE_IDENTITY_LOCK_NAME = 'synodx-remote-device-identity';
 const inProcessIdentityLocks = new Map<unknown, Promise<void>>();
@@ -183,7 +183,7 @@ export async function executeResetDeviceKeys(
   options: { storage?: StorageLike; locks?: LockManagerLike } = {},
 ): Promise<{ nextKeys: ExportedX25519KeyPair; nextDraft: ConnectionProfile }> {
   const nextKeys = await rotateDeviceKeyPair(options.storage, options.locks);
-  clearHostProfileBook(options.storage);
+  await clearHostProfileBookLocked({ storage: options.storage, locks: options.locks });
   return { nextKeys, nextDraft: buildDefaultProfileForKeys(nextKeys) };
 }
 

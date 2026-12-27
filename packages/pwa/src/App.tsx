@@ -10,6 +10,7 @@ import {
   bindProfileToDeviceKeys,
   buildDefaultProfileForKeys,
   createDefaultProfile,
+  DEVICE_KEYPAIR_STORAGE_KEY,
   executeResetDeviceKeys,
   loadOrCreateDeviceKeyPair,
   prepareProfileForSave,
@@ -17,12 +18,16 @@ import {
   type StorageLike,
 } from './lib/keyStore.js';
 import {
+  deriveHostEntryId,
   getActiveHostProfile,
   HOST_BOOK_STORAGE_KEY,
   loadHostProfileBook,
   removeHostProfile,
+  removeHostProfileLocked,
   switchActiveHost,
+  switchActiveHostLocked,
   upsertHostProfile,
+  upsertHostProfileLocked,
   type HostProfileBook,
   type SavedHostEntry,
 } from './lib/hostProfiles.js';
@@ -48,6 +53,7 @@ import {
   DirectHttpTransport,
   E2eeWssTransport,
   type ConnectionProfile,
+  type LockManagerLike,
   type RemoteTransport,
 } from './lib/transport.js';
 
@@ -134,6 +140,14 @@ function noticeForDecisionBlock(reason: ApprovalDecisionBlockReason): string {
   return '项目不匹配，已阻止审批';
 }
 
+export interface BoundFeedState {
+  feed: MobileFeedSnapshot;
+  generation: number;
+  hostId: string;
+  entryId: string | null;
+  projectId: string | null;
+}
+
 export interface AppStateSetters {
   setHostBook: (book: HostProfileBook) => void;
   setProfile: (profile: ConnectionProfile | null) => void;
@@ -144,6 +158,7 @@ export interface AppStateSetters {
   setHighlightedApprovalId: (id: string | null) => void;
   setAmbiguousDeepLink: (link: AmbiguousDeepLink | null) => void;
   advanceGeneration: () => void;
+  clearFeedState?: () => void;
 }
 
 export function applyDeepLinkHashForBook(
@@ -158,21 +173,25 @@ export function applyDeepLinkHashForBook(
   if (!route) return;
   const resolved = resolveDeepLinkForHostBook(route, book);
   if (resolved.kind === 'switch_and_highlight') {
-    try {
-      const nextBook = switchActiveHost(book, resolved.entryId, storage);
-      const nextProfile = getActiveHostProfile(nextBook);
-      actions.setHostBook(nextBook);
-      actions.setProfile(nextProfile);
-      actions.setDraft(nextProfile);
-    } catch {
-      actions.setNotice('切换主机失败：本地存储不可用');
-      return;
+    // Same active host entry + unchanged project scope: preserve live session & generation.
+    if (book.activeId !== resolved.entryId) {
+      try {
+        const nextBook = switchActiveHost(book, resolved.entryId, storage);
+        const nextProfile = getActiveHostProfile(nextBook);
+        actions.setHostBook(nextBook);
+        actions.setProfile(nextProfile);
+        actions.setDraft(nextProfile);
+      } catch {
+        actions.setNotice('切换主机失败：本地存储不可用');
+        return;
+      }
+    } else {
+      actions.setProfile(getActiveHostProfile(book));
     }
     actions.setActiveProjectId(resolved.projectId ?? null);
     actions.setHighlightedApprovalId(resolved.targetId ?? null);
     actions.setAmbiguousDeepLink(null);
     actions.setTab(resolved.tab);
-    actions.advanceGeneration();
     return;
   }
   if (resolved.kind === 'host_not_found') {
@@ -196,16 +215,84 @@ export function applyDeepLinkHashForBook(
   actions.setTab(resolved.tab);
 }
 
-export function applyHostBookStorageSync(actions: AppStateSetters, storage?: StorageLike): void {
-  const fresh = loadHostProfileBook(storage);
-  const nextProfile = getActiveHostProfile(fresh);
+export interface HostBookStorageSyncContext {
+  activeEntryId?: string | null;
+  activeProjectId?: string | null;
+  ambiguousDeepLink?: AmbiguousDeepLink | null;
+  locationHash?: string;
+}
+
+function reresolveAmbiguousDeepLink(
+  local: AmbiguousDeepLink,
+  reloaded: HostProfileBook,
+): AmbiguousDeepLink {
+  const byId = new Map(reloaded.hosts.map((entry) => [entry.id, entry]));
+  const candidates = local.candidates
+    .map((candidate) => byId.get(candidate.id))
+    .filter((entry): entry is SavedHostEntry => Boolean(entry));
+  return { ...local, candidates: candidates.length > 0 ? candidates : reloaded.hosts };
+}
+
+export function applyHostBookStorageSync(
+  actions: AppStateSetters,
+  storage?: StorageLike,
+  context: HostBookStorageSyncContext = {},
+): void {
+  const reloaded = loadHostProfileBook(storage);
+  const hash = context.locationHash ?? (typeof window !== 'undefined' ? window.location?.hash ?? '' : '');
+  const route = parseDeepLinkHash(hash);
+  const hashResolution = route ? resolveDeepLinkForHostBook(route, reloaded) : null;
+  const localAmbiguous = context.ambiguousDeepLink ?? null;
+
+  if (reloaded.hosts.length === 0) {
+    actions.setHostBook(reloaded);
+    actions.setProfile(null);
+    actions.setActiveProjectId(null);
+    actions.setHighlightedApprovalId(null);
+    actions.setAmbiguousDeepLink(null);
+    actions.clearFeedState?.();
+    actions.advanceGeneration();
+    return;
+  }
+  if (localAmbiguous || hashResolution?.kind === 'ambiguous_host') {
+    const preserved = hashResolution?.kind === 'ambiguous_host'
+      ? hashResolution
+      : reresolveAmbiguousDeepLink(localAmbiguous!, reloaded);
+    actions.setHostBook(reloaded);
+    actions.setAmbiguousDeepLink(preserved);
+    actions.setActiveProjectId(null);
+    actions.setHighlightedApprovalId(null);
+    actions.clearFeedState?.();
+    return;
+  }
+  const hasLocalScope = (context.activeProjectId !== null && context.activeProjectId !== undefined)
+    || Boolean(context.activeEntryId);
+  if (hasLocalScope) {
+    const entry = context.activeEntryId
+      ? reloaded.hosts.find((host) => host.id === context.activeEntryId) ?? null
+      : null;
+    if (entry) {
+      actions.setHostBook(reloaded);
+      actions.setProfile(entry.profile);
+      actions.setAmbiguousDeepLink(null);
+      return;
+    }
+    actions.setHostBook({ ...reloaded, activeId: null });
+    actions.setProfile(null);
+    actions.setDraft(null);
+    actions.setActiveProjectId(null);
+    actions.setHighlightedApprovalId(null);
+    actions.setAmbiguousDeepLink(null);
+    actions.clearFeedState?.();
+    actions.setNotice('当前主机已在其他标签页移除，已阻止审批');
+    actions.advanceGeneration();
+    return;
+  }
+  const active = getActiveHostProfile(reloaded);
+  actions.setHostBook(reloaded);
+  actions.setProfile(active);
+  actions.setDraft(active);
   actions.advanceGeneration();
-  actions.setHostBook(fresh);
-  actions.setProfile(nextProfile);
-  actions.setDraft(nextProfile);
-  actions.setActiveProjectId(null);
-  actions.setHighlightedApprovalId(null);
-  actions.setAmbiguousDeepLink(null);
 }
 
 export function applyManualHostSwitch(
@@ -224,7 +311,6 @@ export function applyManualHostSwitch(
     actions.setHighlightedApprovalId(null);
     actions.setAmbiguousDeepLink(null);
     const entry = nextBook.hosts.find((host) => host.id === entryId);
-    actions.advanceGeneration();
     actions.setNotice(`已切换到主机：${entry?.label ?? entryId}`);
     return true;
   } catch {
@@ -277,9 +363,13 @@ export interface GuardedApprovalDecisionArgs {
   ambiguousDeepLink: AmbiguousDeepLink | null;
   onNotice: (notice: string) => void;
   onRefresh: () => Promise<boolean>;
+  feedState?: BoundFeedState | null;
+  hasAmbiguousDeepLink?: boolean;
 }
 
 export async function executeGuardedApprovalDecision(args: GuardedApprovalDecisionArgs): Promise<boolean> {
+  // Generation must already be current before any dispatch or side effect.
+  if (!args.guard.isCurrent(args.gen)) return false;
   const eligibility = canSubmitApprovalDecision({
     ambiguousDeepLink: args.ambiguousDeepLink,
     feed: args.feed,
@@ -289,6 +379,16 @@ export async function executeGuardedApprovalDecision(args: GuardedApprovalDecisi
   if (!eligibility.ok) {
     args.onNotice(noticeForDecisionBlock(eligibility.reason));
     return false;
+  }
+  if (args.hasAmbiguousDeepLink) return false;
+  if (args.feedState !== undefined) {
+    const bound = args.feedState;
+    const boundOk = bound !== null
+      && bound.generation === args.gen
+      && bound.feed === args.feed
+      && bound.feed.host_id === args.profile?.hostId
+      && (args.activeProjectId === null || bound.feed.project_id === args.activeProjectId);
+    if (!boundOk) return false;
   }
   const req = buildApprovalRequest(args.item, args.decision, args.feed!.inbox_revision ?? 1, `pwa-${args.item.id}-${Date.now()}`);
   if (!req) return false;
@@ -642,19 +742,35 @@ function AppView(props: AppViewProps) {
   );
 }
 
-function useConnectionSession(
+interface RemoteSessionOptions {
+  transportFactory?: (profile: ConnectionProfile) => RemoteTransport;
+  storage?: StorageLike;
+  locks?: LockManagerLike;
+}
+
+function createSessionTransport(profile: ConnectionProfile, options: RemoteSessionOptions): RemoteTransport {
+  if (options.transportFactory) return options.transportFactory(profile);
+  return profile.mode === 'direct_http'
+    ? new DirectHttpTransport(profile.directBaseUrl, profile.directToken)
+    : new E2eeWssTransport(profile, { storage: options.storage, locks: options.locks });
+}
+
+function useRemoteSession(
   profile: ConnectionProfile | null,
   activeProjectId: string | null,
+  sessionEpoch: number,
   ambiguousDeepLink: AmbiguousDeepLink | null,
+  options: RemoteSessionOptions,
   setTab: (tab: Tab) => void,
   setDraft: (profile: ConnectionProfile | null) => void,
 ) {
-  const [transport, setTransport] = useState<RemoteTransport | null>(null);
+  const [sessionBinding, setSessionBinding] = useState<{ transport: RemoteTransport; gen: number } | null>(null);
   const [connState, setConnState] = useState<ConnectionStatus>(INITIAL_CONN_STATE);
-  const [feed, setFeed] = useState<MobileFeedSnapshot | null>(null);
+  const [feedState, setFeedState] = useState<BoundFeedState | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const generationRef = useRef(createProfileGenerationGuard());
-
+  const transport = sessionBinding?.transport ?? null;
+  const sessionGen = sessionBinding?.gen ?? 0;
   const refreshFeed = async (
     active: RemoteTransport | null = transport,
     gen = generationRef.current.current(),
@@ -667,69 +783,79 @@ function useConnectionSession(
       gen,
       profile,
       activeProjectId: projectId,
-      onApply: (body) => setFeed(body),
-      onClear: () => setFeed(null),
+      onApply: (body) => setFeedState({
+        feed: body,
+        generation: gen,
+        hostId: profile?.hostId ?? body.host_id,
+        entryId: profile ? deriveHostEntryId(profile) : null,
+        projectId,
+      }),
+      onClear: () => setFeedState(null),
       onNotice: (text) => setNotice(text),
     });
   };
-
   useEffect(() => {
     const gen = generationRef.current.advance();
-    setFeed(null);
-    setTransport(null);
+    setFeedState(null);
+    setSessionBinding(null);
     if (!profile) {
       setTab('connect');
-      return () => {
-        generationRef.current.advance();
-      };
+      return () => { generationRef.current.advance(); };
     }
     setDraft(profile);
-    const next: RemoteTransport =
-      profile.mode === 'direct_http'
-        ? new DirectHttpTransport(profile.directBaseUrl, profile.directToken)
-        : new E2eeWssTransport(profile);
+    const next = createSessionTransport(profile, options);
     const tracker = createAutoRefreshTracker();
+    let disposed = false;
+    const triggerRefresh = () => {
+      if (!disposed && generationRef.current.isCurrent(gen)) void refreshFeed(next, gen);
+    };
     const unStatus = next.onStatus((st) => {
       if (!generationRef.current.isCurrent(gen)) return;
       setConnState(st);
-      if (tracker.onStatus(st)) void refreshFeed(next, gen);
+      if (tracker.onStatus(st)) triggerRefresh();
     });
     const unEvent = next.onEvent(() => {
-      if (generationRef.current.isCurrent(gen)) void refreshFeed(next, gen);
+      if (generationRef.current.isCurrent(gen)) triggerRefresh();
     });
-    setTransport(next);
+    setSessionBinding({ transport: next, gen });
+    if (tracker.onStatus({ connected: true, hostOnline: true })) triggerRefresh();
     return () => {
+      disposed = true;
       generationRef.current.advance();
       unStatus();
       unEvent();
       next.close();
-      setTransport(null);
+      setSessionBinding(null);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [profile, activeProjectId]);
-
+  }, [profile, activeProjectId, sessionEpoch]);
   const handleDecision = async (item: MobileApprovalItem, decision: 'approve' | 'reject') => {
-    const active = transport;
-    if (!active) return false;
+    const active = sessionBinding?.transport ?? null;
+    const capturedGen = sessionGen;
+    if (!active || !generationRef.current.isCurrent(capturedGen)) return false;
     return executeGuardedApprovalDecision({
       transport: active,
       guard: generationRef.current,
-      gen: generationRef.current.current(),
+      gen: capturedGen,
       item,
       decision,
-      feed,
+      feed: feedState?.feed ?? null,
       profile,
       activeProjectId,
       ambiguousDeepLink,
+      feedState,
+      hasAmbiguousDeepLink: Boolean(ambiguousDeepLink),
       onNotice: (text) => setNotice(text),
-      onRefresh: () => refreshFeed(active, generationRef.current.current(), activeProjectId),
+      onRefresh: () => refreshFeed(active, capturedGen, activeProjectId),
     });
   };
-
-  return { transport, connState, feed, notice, setNotice, generationRef, refreshFeed, handleDecision };
+  return { transport, sessionGen, connState, feedState, setFeedState, notice, setNotice, generationRef, refreshFeed, handleDecision };
 }
 
 interface DeviceBootstrapArgs {
+  storage?: StorageLike;
+  locks?: LockManagerLike;
+  getIdentityEpoch?: () => number;
   setHostBook: (book: HostProfileBook) => void;
   setProfile: (profile: ConnectionProfile | null) => void;
   setDraft: (profile: ConnectionProfile | null) => void;
@@ -745,6 +871,9 @@ function useDeviceBootstrap(args: DeviceBootstrapArgs): {
   setDeviceKeys: (keys: ExportedX25519KeyPair) => void;
 } {
   const {
+    storage,
+    locks,
+    getIdentityEpoch,
     setHostBook,
     setProfile,
     setDraft,
@@ -772,20 +901,21 @@ function useDeviceBootstrap(args: DeviceBootstrapArgs): {
     void (async () => {
       let keys: ExportedX25519KeyPair;
       try {
-        keys = await loadOrCreateDeviceKeyPair();
+        keys = await loadOrCreateDeviceKeyPair(storage, locks);
       } catch {
         if (alive) setNotice('本机密钥存储不可用，无法初始化配对身份');
         return;
       }
-      if (!alive || bootGenRef.current !== bootGen) return;
+      const identityEpoch = getIdentityEpoch?.() ?? 0;
+      if (!alive || bootGenRef.current !== bootGen || (getIdentityEpoch?.() ?? 0) !== identityEpoch) return;
       setDeviceKeys(keys);
-      const book = loadHostProfileBook();
+      const book = loadHostProfileBook(storage);
       const active = getActiveHostProfile(book);
       if (active) {
         const reconciled = reconcileProfileWithDeviceKeys(active, keys);
         if (reconciled !== active) {
           try {
-            const nextBook = upsertHostProfile(book, reconciled);
+            const nextBook = upsertHostProfile(book, reconciled, { storage });
             setHostBook(nextBook);
             setProfile(reconciled);
           } catch {
@@ -793,14 +923,14 @@ function useDeviceBootstrap(args: DeviceBootstrapArgs): {
           }
         }
       } else {
-        const created = bindProfileToDeviceKeys(await createDefaultProfile(), keys);
-        if (alive && bootGenRef.current === bootGen) setDraft(created);
+        const created = bindProfileToDeviceKeys(await createDefaultProfile(storage), keys);
+        if (alive && bootGenRef.current === bootGen && (getIdentityEpoch?.() ?? 0) === identityEpoch) setDraft(created);
       }
       if (!pendingBundle) return;
       try {
-        const imported = await importPairingBundle(pendingBundle, keys, getActiveHostProfile(loadHostProfileBook()));
-        if (!alive || bootGenRef.current !== bootGen) return;
-        const nextBook = upsertHostProfile(loadHostProfileBook(), imported);
+        const imported = await importPairingBundle(pendingBundle, keys, getActiveHostProfile(loadHostProfileBook(storage)));
+        if (!alive || bootGenRef.current !== bootGen || (getIdentityEpoch?.() ?? 0) !== identityEpoch) return;
+        const nextBook = upsertHostProfile(loadHostProfileBook(storage), imported, { storage });
         setHostBook(nextBook);
         setProfile(imported);
         setDraft(imported);
@@ -826,6 +956,8 @@ function useDeviceBootstrap(args: DeviceBootstrapArgs): {
 }
 
 interface ProfileActionsArgs {
+  storage?: StorageLike;
+  locks?: LockManagerLike;
   draft: ConnectionProfile | null;
   deviceKeys: ExportedX25519KeyPair | null;
   generationRef: { current: ProfileGenerationGuard };
@@ -856,6 +988,8 @@ function copyDevicePublicKey(deviceKeys: ExportedX25519KeyPair | null, setNotice
 
 function useProfileActions(args: ProfileActionsArgs) {
   const {
+    storage,
+    locks,
     draft,
     deviceKeys,
     generationRef,
@@ -870,18 +1004,16 @@ function useProfileActions(args: ProfileActionsArgs) {
     setHighlightedApprovalId,
     setAmbiguousDeepLink,
   } = args;
-
   const clearDeepLinkScope = () => {
     setActiveProjectId(null);
     setHighlightedApprovalId(null);
     setAmbiguousDeepLink(null);
   };
-
-  const applyDraft = () => {
+  const applyDraft = async () => {
     if (!draft) return;
     try {
       const next = prepareProfileForSave(draft, deviceKeys);
-      const nextBook = upsertHostProfile(hostBook, next);
+      const nextBook = await upsertHostProfileLocked(hostBook, next, { storage, locks });
       setHostBook(nextBook);
       setProfile(next);
       setDraft(next);
@@ -892,7 +1024,6 @@ function useProfileActions(args: ProfileActionsArgs) {
       setNotice('保存配置失败：本地存储不可用，已保留现有配置');
     }
   };
-
   const importPairingInput = async (raw: string) => {
     if (!deviceKeys) {
       setNotice('设备密钥尚未就绪');
@@ -905,10 +1036,10 @@ function useProfileActions(args: ProfileActionsArgs) {
     }
     const gen = generationRef.current.current();
     try {
-      const existing = getActiveHostProfile(loadHostProfileBook());
+      const existing = getActiveHostProfile(loadHostProfileBook(storage));
       const next = await importPairingBundle(parsed.bundle, deviceKeys, existing);
       if (!generationRef.current.isCurrent(gen)) return;
-      const nextBook = upsertHostProfile(loadHostProfileBook(), next);
+      const nextBook = await upsertHostProfileLocked(loadHostProfileBook(storage), next, { storage, locks });
       setHostBook(nextBook);
       setProfile(next);
       setDraft(next);
@@ -921,21 +1052,19 @@ function useProfileActions(args: ProfileActionsArgs) {
       }
     }
   };
-
   const resetDeviceKeys = async () => {
     try {
-      const { nextKeys, nextDraft } = await executeResetDeviceKeys();
+      const { nextKeys, nextDraft } = await executeResetDeviceKeys({ storage, locks });
       setDeviceKeys(nextKeys);
       setDraft(nextDraft);
       setProfile(null);
-      setHostBook(loadHostProfileBook());
+      setHostBook(loadHostProfileBook(storage));
       clearDeepLinkScope();
       setNotice('已重置本机密钥，请重新配对');
     } catch {
       setNotice('重置密钥失败：本地存储不可用，已保留现有配置');
     }
   };
-
   const addHostDraft = () => {
     if (!deviceKeys) {
       setNotice('设备密钥尚未就绪');
@@ -956,6 +1085,8 @@ function useProfileActions(args: ProfileActionsArgs) {
 }
 
 interface HostControlsArgs {
+  storage?: StorageLike;
+  locks?: LockManagerLike;
   hostBook: HostProfileBook;
   ambiguousDeepLink: AmbiguousDeepLink | null;
   deviceKeys: ExportedX25519KeyPair | null;
@@ -967,11 +1098,12 @@ interface HostControlsArgs {
   setActiveProjectId: (projectId: string | null) => void;
   setHighlightedApprovalId: (id: string | null) => void;
   setAmbiguousDeepLink: (deepLink: AmbiguousDeepLink | null) => void;
-  advanceGeneration: () => void;
 }
 
 function useHostBookControls(args: HostControlsArgs) {
   const {
+    storage,
+    locks,
     hostBook,
     ambiguousDeepLink,
     deviceKeys,
@@ -983,26 +1115,28 @@ function useHostBookControls(args: HostControlsArgs) {
     setActiveProjectId,
     setHighlightedApprovalId,
     setAmbiguousDeepLink,
-    advanceGeneration,
   } = args;
 
-  const switchHost = (entryId: string) => {
-    applyManualHostSwitch(entryId, hostBook, {
-      setHostBook,
-      setProfile,
-      setDraft,
-      setTab,
-      setNotice,
-      setActiveProjectId,
-      setHighlightedApprovalId,
-      setAmbiguousDeepLink,
-      advanceGeneration,
-    });
+  const switchHost = async (entryId: string) => {
+    try {
+      const nextBook = await switchActiveHostLocked(hostBook, entryId, { storage, locks });
+      const nextProfile = getActiveHostProfile(nextBook);
+      setHostBook(nextBook);
+      setProfile(nextProfile);
+      setDraft(nextProfile);
+      setActiveProjectId(null);
+      setHighlightedApprovalId(null);
+      setAmbiguousDeepLink(null);
+      const entry = nextBook.hosts.find((host) => host.id === entryId);
+      setNotice(`已切换到主机：${entry?.label ?? entryId}`);
+    } catch {
+      setNotice('切换主机失败：本地存储不可用');
+    }
   };
 
-  const removeHost = (entryId: string) => {
+  const removeHost = async (entryId: string) => {
     try {
-      const nextBook = removeHostProfile(hostBook, entryId);
+      const nextBook = await removeHostProfileLocked(hostBook, entryId, { storage, locks });
       const nextProfile = getActiveHostProfile(nextBook);
       setHostBook(nextBook);
       setProfile(nextProfile);
@@ -1016,9 +1150,9 @@ function useHostBookControls(args: HostControlsArgs) {
     }
   };
 
-  const pickAmbiguousHost = (entryId: string) => {
+  const pickAmbiguousHost = async (entryId: string) => {
     try {
-      const nextBook = switchActiveHost(hostBook, entryId);
+      const nextBook = await switchActiveHostLocked(hostBook, entryId, { storage, locks });
       const nextProfile = getActiveHostProfile(nextBook);
       setHostBook(nextBook);
       setProfile(nextProfile);
@@ -1036,7 +1170,11 @@ function useHostBookControls(args: HostControlsArgs) {
   return { switchHost, removeHost, pickAmbiguousHost };
 }
 
-function useDeepLinkRouting(hostBook: HostProfileBook, actions: AppStateSetters) {
+function useDeepLinkRouting(
+  hostBook: HostProfileBook,
+  actions: AppStateSetters,
+  storage?: StorageLike,
+) {
   const actionsRef = useRef(actions);
   actionsRef.current = actions;
   const hostBookRef = useRef(hostBook);
@@ -1045,7 +1183,7 @@ function useDeepLinkRouting(hostBook: HostProfileBook, actions: AppStateSetters)
   useEffect(() => {
     if (typeof window === 'undefined' || !window.addEventListener) return;
     const onHashChange = () => {
-      applyDeepLinkHashForBook(window.location?.hash ?? '', hostBookRef.current, actionsRef.current);
+      applyDeepLinkHashForBook(window.location?.hash ?? '', hostBookRef.current, actionsRef.current, storage);
     };
     onHashChange();
     window.addEventListener('hashchange', onHashChange);
@@ -1054,14 +1192,40 @@ function useDeepLinkRouting(hostBook: HostProfileBook, actions: AppStateSetters)
   }, []);
 }
 
-function useHostBookStorageSync(actions: AppStateSetters) {
-  const actionsRef = useRef(actions);
-  actionsRef.current = actions;
+interface CrossTabSyncArgs {
+  identityReloadSeq: React.RefObject<number>;
+  storage?: StorageLike;
+  locks?: LockManagerLike;
+  actions: AppStateSetters;
+  getContext: () => HostBookStorageSyncContext;
+  onDeviceKeysReloaded: (keys: ExportedX25519KeyPair) => void;
+  onIdentityReset: () => void;
+}
+
+function useCrossTabStorageSync(args: CrossTabSyncArgs) {
+  const argsRef = useRef(args);
+  argsRef.current = args;
   useEffect(() => {
     if (typeof window === 'undefined' || !window.addEventListener) return;
     const onStorage = (event: StorageEvent) => {
-      if (event.key !== HOST_BOOK_STORAGE_KEY && event.key !== null) return;
-      applyHostBookStorageSync(actionsRef.current);
+      const current = argsRef.current;
+      if (event.key !== HOST_BOOK_STORAGE_KEY && event.key !== DEVICE_KEYPAIR_STORAGE_KEY && event.key !== null) return;
+      if (event.key === DEVICE_KEYPAIR_STORAGE_KEY || event.key === null) {
+        const seq = ++current.identityReloadSeq.current;
+        void (async () => {
+          try {
+            const keys = await loadOrCreateDeviceKeyPair(current.storage, current.locks);
+            if (current.identityReloadSeq.current !== seq) return;
+            current.onDeviceKeysReloaded(keys);
+          } catch {
+            // Stale pairings must still be torn down even if identity reload fails.
+          }
+          if (current.identityReloadSeq.current === seq) current.onIdentityReset();
+        })();
+      }
+      if (event.key === HOST_BOOK_STORAGE_KEY || event.key === null) {
+        applyHostBookStorageSync(current.actions, current.storage, current.getContext());
+      }
     };
     window.addEventListener('storage', onStorage);
     return () => window.removeEventListener('storage', onStorage);
@@ -1069,86 +1233,200 @@ function useHostBookStorageSync(actions: AppStateSetters) {
   }, []);
 }
 
-export function App() {
-  const initialBookRef = useRef<HostProfileBook | null>(null);
-  if (initialBookRef.current === null) initialBookRef.current = loadHostProfileBook();
-  const [tab, setTab] = useState<Tab>('feed');
-  const [hostBook, setHostBook] = useState<HostProfileBook>(initialBookRef.current);
-  const [profile, setProfile] = useState<ConnectionProfile | null>(() => getActiveHostProfile(initialBookRef.current!));
-  const [draft, setDraft] = useState<ConnectionProfile | null>(null);
-  const [activeProjectId, setActiveProjectId] = useState<string | null>(null);
-  const [highlightedApprovalId, setHighlightedApprovalId] = useState<string | null>(null);
-  const [ambiguousDeepLink, setAmbiguousDeepLink] = useState<AmbiguousDeepLink | null>(null);
-  const session = useConnectionSession(profile, activeProjectId, ambiguousDeepLink, setTab, setDraft);
+interface AppSyncArgs {
+  identityReloadSeq: React.RefObject<number>;
+  storage?: StorageLike;
+  locks?: LockManagerLike;
+  hostBook: HostProfileBook;
+  activeProjectId: string | null;
+  ambiguousDeepLink: AmbiguousDeepLink | null;
+  appActions: AppStateSetters;
+  setDraft: (profile: ConnectionProfile | null) => void;
+  setSessionEpoch: (update: (epoch: number) => number) => void;
+  setDeviceKeys: (keys: ExportedX25519KeyPair) => void;
+  clearNotice: () => void;
+}
+
+function useAppCrossTabSync(args: AppSyncArgs) {
+  useDeepLinkRouting(args.hostBook, args.appActions, args.storage);
+  useCrossTabStorageSync({
+    identityReloadSeq: args.identityReloadSeq,
+    storage: args.storage,
+    locks: args.locks,
+    actions: args.appActions,
+    getContext: () => ({
+      activeEntryId: args.hostBook.activeId,
+      activeProjectId: args.activeProjectId,
+      ambiguousDeepLink: args.ambiguousDeepLink,
+      locationHash: typeof window !== 'undefined' ? window.location?.hash ?? '' : '',
+    }),
+    onDeviceKeysReloaded: (keys) => {
+      args.setDeviceKeys(keys);
+      args.setDraft(buildDefaultProfileForKeys(keys));
+    },
+    onIdentityReset: () => {
+      args.setSessionEpoch((epoch) => epoch + 1);
+      args.clearNotice();
+    },
+  });
+}
+
+interface AppControllerArgs {
+  storage?: StorageLike;
+  locks?: LockManagerLike;
+  transportFactory?: (profile: ConnectionProfile) => RemoteTransport;
+  hostBook: HostProfileBook;
+  profile: ConnectionProfile | null;
+  draft: ConnectionProfile | null;
+  activeProjectId: string | null;
+  highlightedApprovalId: string | null;
+  ambiguousDeepLink: AmbiguousDeepLink | null;
+  sessionEpoch: number;
+  identityReloadSeq: React.RefObject<number>;
+  setHostBook: (book: HostProfileBook) => void;
+  setProfile: (profile: ConnectionProfile | null) => void;
+  setDraft: (profile: ConnectionProfile | null) => void;
+  setTab: (tab: Tab) => void;
+  setActiveProjectId: (projectId: string | null) => void;
+  setHighlightedApprovalId: (id: string | null) => void;
+  setAmbiguousDeepLink: (link: AmbiguousDeepLink | null) => void;
+  setSessionEpoch: (update: (epoch: number) => number) => void;
+}
+
+function useAppController(args: AppControllerArgs) {
+  const common = {
+    setHostBook: args.setHostBook,
+    setProfile: args.setProfile,
+    setDraft: args.setDraft,
+    setTab: args.setTab,
+    setActiveProjectId: args.setActiveProjectId,
+    setHighlightedApprovalId: args.setHighlightedApprovalId,
+    setAmbiguousDeepLink: args.setAmbiguousDeepLink,
+  };
+  const session = useRemoteSession(
+    args.profile, args.activeProjectId, args.sessionEpoch, args.ambiguousDeepLink,
+    { transportFactory: args.transportFactory, storage: args.storage, locks: args.locks },
+    args.setTab, args.setDraft,
+  );
   const bootstrap = useDeviceBootstrap({
-    setHostBook,
-    setProfile,
-    setDraft,
-    setTab,
-    setNotice: session.setNotice,
-    setActiveProjectId,
-    setHighlightedApprovalId,
-    setAmbiguousDeepLink,
+    ...common, storage: args.storage, locks: args.locks, setNotice: session.setNotice,
+    getIdentityEpoch: () => args.identityReloadSeq.current,
   });
   const actions = useProfileActions({
-    draft,
-    deviceKeys: bootstrap.deviceKeys,
-    generationRef: session.generationRef,
-    hostBook,
-    setDeviceKeys: bootstrap.setDeviceKeys,
-    setHostBook,
-    setProfile,
-    setDraft,
-    setTab,
-    setNotice: session.setNotice,
-    setActiveProjectId,
-    setHighlightedApprovalId,
-    setAmbiguousDeepLink,
+    ...common, storage: args.storage, locks: args.locks,
+    draft: args.draft, deviceKeys: bootstrap.deviceKeys, generationRef: session.generationRef,
+    hostBook: args.hostBook, setDeviceKeys: bootstrap.setDeviceKeys, setNotice: session.setNotice,
   });
-  const advanceGeneration = () => {
-    session.generationRef.current.advance();
-  };
   const appActions: AppStateSetters = {
-    setHostBook,
-    setProfile,
-    setDraft,
-    setTab,
-    setNotice: session.setNotice,
-    setActiveProjectId,
-    setHighlightedApprovalId,
-    setAmbiguousDeepLink,
-    advanceGeneration,
+    ...common, setNotice: session.setNotice,
+    advanceGeneration: () => args.setSessionEpoch((epoch) => epoch + 1),
+    clearFeedState: () => session.setFeedState(null),
   };
   const controls = useHostBookControls({
-    hostBook,
-    ambiguousDeepLink,
-    deviceKeys: bootstrap.deviceKeys,
-    setHostBook,
-    setProfile,
-    setDraft,
-    setTab,
-    setNotice: session.setNotice,
-    setActiveProjectId,
-    setHighlightedApprovalId,
-    setAmbiguousDeepLink,
-    advanceGeneration,
+    ...common, storage: args.storage, locks: args.locks,
+    hostBook: args.hostBook, ambiguousDeepLink: args.ambiguousDeepLink,
+    deviceKeys: bootstrap.deviceKeys, setNotice: session.setNotice,
   });
-  useDeepLinkRouting(hostBook, appActions);
-  useHostBookStorageSync(appActions);
+  useAppCrossTabSync({
+    identityReloadSeq: args.identityReloadSeq, storage: args.storage, locks: args.locks,
+    hostBook: args.hostBook, activeProjectId: args.activeProjectId,
+    ambiguousDeepLink: args.ambiguousDeepLink, appActions, setDraft: args.setDraft,
+    setSessionEpoch: args.setSessionEpoch, setDeviceKeys: bootstrap.setDeviceKeys,
+    clearNotice: () => session.setNotice(null),
+  });
+  return { session, bootstrap, actions, controls };
+}
+
+export interface AppProps {
+  transportFactory?: (profile: ConnectionProfile) => RemoteTransport;
+  storage?: StorageLike;
+  locks?: LockManagerLike;
+}
+
+interface InitialDeepLinkState {
+  tab: Tab;
+  profile: ConnectionProfile | null;
+  activeProjectId: string | null;
+  highlightedApprovalId: string | null;
+  ambiguousDeepLink: AmbiguousDeepLink | null;
+}
+
+function deriveInitialDeepLinkState(book: HostProfileBook, rawHash: string): InitialDeepLinkState {
+  const profile = getActiveHostProfile(book);
+  const state: InitialDeepLinkState = {
+    tab: 'feed',
+    profile,
+    activeProjectId: null,
+    highlightedApprovalId: null,
+    ambiguousDeepLink: null,
+  };
+  const route = parseDeepLinkHash(typeof rawHash === 'string' ? rawHash.trim() : '');
+  if (!route) return state;
+  const resolved = resolveDeepLinkForHostBook(route, book);
+  if (resolved.kind === 'switch_and_highlight') {
+    const entry = book.hosts.find((host) => host.id === resolved.entryId);
+    return {
+      tab: resolved.tab,
+      profile: entry?.profile ?? profile,
+      activeProjectId: resolved.projectId ?? null,
+      highlightedApprovalId: resolved.targetId ?? null,
+      ambiguousDeepLink: null,
+    };
+  }
+  if (resolved.kind === 'ambiguous_host') {
+    return { tab: resolved.tab, profile, activeProjectId: null, highlightedApprovalId: null, ambiguousDeepLink: resolved };
+  }
+  if (resolved.kind === 'host_not_found') {
+    return { ...state, activeProjectId: null, highlightedApprovalId: null, ambiguousDeepLink: null };
+  }
+  return {
+    tab: resolved.tab,
+    profile,
+    activeProjectId: resolved.projectId ?? null,
+    highlightedApprovalId: resolved.targetId ?? null,
+    ambiguousDeepLink: null,
+  };
+}
+
+export function App(props: AppProps = {}) {
+  const { transportFactory, storage, locks } = props;
+  const initialBookRef = useRef<HostProfileBook | null>(null);
+  if (initialBookRef.current === null) initialBookRef.current = loadHostProfileBook(storage);
+  const initialDeepLinkRef = useRef<InitialDeepLinkState | null>(null);
+  if (initialDeepLinkRef.current === null) {
+    const hash = typeof window !== 'undefined' ? window.location?.hash ?? '' : '';
+    initialDeepLinkRef.current = deriveInitialDeepLinkState(initialBookRef.current, hash);
+  }
+  const initialDeepLink = initialDeepLinkRef.current;
+  const [tab, setTab] = useState<Tab>(initialDeepLink.tab);
+  const [hostBook, setHostBook] = useState<HostProfileBook>(initialBookRef.current);
+  const [profile, setProfile] = useState<ConnectionProfile | null>(initialDeepLink.profile);
+  const [draft, setDraft] = useState<ConnectionProfile | null>(null);
+  const [activeProjectId, setActiveProjectId] = useState<string | null>(initialDeepLink.activeProjectId);
+  const [highlightedApprovalId, setHighlightedApprovalId] = useState<string | null>(initialDeepLink.highlightedApprovalId);
+  const [ambiguousDeepLink, setAmbiguousDeepLink] = useState<AmbiguousDeepLink | null>(initialDeepLink.ambiguousDeepLink);
+  const [sessionEpoch, setSessionEpoch] = useState(0);
+  const identityReloadSeq = useRef(0);
+  const { session, bootstrap, actions, controls } = useAppController({
+    storage, locks, transportFactory, hostBook, profile, draft, activeProjectId,
+    highlightedApprovalId, ambiguousDeepLink, sessionEpoch, identityReloadSeq,
+    setHostBook, setProfile, setDraft, setTab, setActiveProjectId,
+    setHighlightedApprovalId, setAmbiguousDeepLink, setSessionEpoch,
+  });
   return (
     <AppView
       tab={tab}
       setTab={setTab}
-      title={session.feed?.project_id ?? profile?.hostId ?? '未连接'}
+      title={session.feedState?.feed.project_id ?? profile?.hostId ?? '未连接'}
       connState={session.connState}
       notice={session.notice}
-      feed={session.feed}
-      approvalsCount={session.feed?.pending_approvals?.length ?? 0}
+      feed={session.feedState?.feed ?? null}
+      approvalsCount={session.feedState?.feed.pending_approvals?.length ?? 0}
       onRefresh={() => void session.refreshFeed()}
       onDecision={(item, decision) => void session.handleDecision(item, decision)}
       draft={draft}
       onDraftChange={setDraft}
-      onApply={actions.applyDraft}
+      onApply={() => void actions.applyDraft()}
       deviceKey={bootstrap.deviceKeys?.publicKey ?? ''}
       onCopyPublicKey={actions.copyDevicePublicKey}
       onImportPairing={actions.importPairingInput}
@@ -1158,9 +1436,9 @@ export function App() {
       hostBook={hostBook}
       highlightedApprovalId={highlightedApprovalId}
       ambiguousDeepLink={ambiguousDeepLink}
-      onPickAmbiguousHost={controls.pickAmbiguousHost}
-      onSwitchHost={controls.switchHost}
-      onRemoveHost={controls.removeHost}
+      onPickAmbiguousHost={(entryId) => void controls.pickAmbiguousHost(entryId)}
+      onSwitchHost={(entryId) => void controls.switchHost(entryId)}
+      onRemoveHost={(entryId) => void controls.removeHost(entryId)}
       onAddHost={actions.addHostDraft}
     />
   );
