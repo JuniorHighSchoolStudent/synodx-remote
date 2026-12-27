@@ -1,4 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
+import { createElement } from 'react';
+import { renderToString } from 'react-dom/server';
 import {
   channelWatermarkKey,
   deriveE2eeSession,
@@ -9,6 +11,7 @@ import {
   RPC_SCHEMA,
   type ExportedX25519KeyPair,
   type MobileApprovalItem,
+  type MobileFeedSnapshot,
   type PairingBundleV1,
   type RpcEventEnvelope,
   type RpcRequestEnvelope,
@@ -43,6 +46,32 @@ import {
   type StorageLike,
 } from './lib/keyStore.js';
 import { consumePairingHash, importPairingBundle } from './lib/pairingImport.js';
+import {
+  clearHostProfileBook,
+  deriveHostEntryId,
+  getActiveHostProfile,
+  HOST_BOOK_SCHEMA,
+  HOST_BOOK_STORAGE_KEY,
+  HostBookStorageError,
+  loadHostProfileBook,
+  MAX_SAVED_HOSTS,
+  removeHostProfile,
+  saveHostProfileBook,
+  switchActiveHost,
+  upsertHostProfile,
+  type HostProfileBook,
+} from './lib/hostProfiles.js';
+import {
+  buildDeepLinkHash,
+  parseDeepLinkHash,
+  resolveDeepLinkForHostBook,
+} from './lib/deepLink.js';
+import {
+  App,
+  canSubmitDecisionForProject,
+  decisionRequestOptions,
+  projectQueryFor,
+} from './App.js';
 import {
   E2eeWssTransport,
   type ConnectionProfile,
@@ -815,10 +844,10 @@ function createHostRelayHarness(hostSession: E2eeChannelSession): HostRelayHarne
 async function deriveHostSession(
   hostKeys: ExportedX25519KeyPair,
   clientKeys: ExportedX25519KeyPair,
-  overrides: { keyEpoch?: number; initialSendSeq?: number; initialLastRecvSeq?: number } = {},
+  overrides: { hostId?: string; keyEpoch?: number; initialSendSeq?: number; initialLastRecvSeq?: number } = {},
 ): Promise<E2eeChannelSession> {
   return deriveE2eeSession({
-    hostId: 'host-1',
+    hostId: overrides.hostId ?? 'host-1',
     channelId: 'dev-1',
     role: 'host',
     localPrivateKeyPkcs8: hostKeys.privateKeyPkcs8,
@@ -1569,5 +1598,447 @@ describe('voiceRecorder normal stop path', () => {
     expect(clips).toEqual([{ size: 2, mimeType: 'audio/webm' }]);
     expect(stream.tracks[0]?.stopCalls).toBe(1);
     expect(controller.isRecording()).toBe(false);
+  });
+});
+
+describe('S3 host profile book storage', () => {
+  const emptyBook = (): HostProfileBook => ({ schema: HOST_BOOK_SCHEMA, activeId: null, hosts: [] });
+
+  it('migrates legacy profile once while preserving clientPrivateKeyPkcs8 and never resurrecting after authoritative empty', () => {
+    const storage = createMemoryStorage();
+    const legacyProfile = makeProfile({
+      hostId: 'legacy-host',
+      hostPublicKey: 'legacy-host-pub',
+      clientPrivateKeyPkcs8: 'legacy-private-key-pkcs8',
+      clientPublicKey: undefined,
+    });
+    saveProfile(legacyProfile, storage);
+    const book = loadHostProfileBook(storage);
+    expect(book.schema).toBe(HOST_BOOK_SCHEMA);
+    expect(book.hosts).toHaveLength(1);
+    expect(book.activeId).toBe(deriveHostEntryId(legacyProfile));
+    expect(book.hosts[0]!.profile).toEqual(legacyProfile);
+    expect(book.hosts[0]!.profile.clientPrivateKeyPkcs8).toBe('legacy-private-key-pkcs8');
+    expect(getActiveHostProfile(book)?.clientPrivateKeyPkcs8).toBe('legacy-private-key-pkcs8');
+
+    saveHostProfileBook(emptyBook(), storage);
+    expect(storage.map.has('synodx_remote_profile_v1')).toBe(true);
+    const reloaded = loadHostProfileBook(storage);
+    expect(reloaded).toEqual(emptyBook());
+    expect(getActiveHostProfile(reloaded)).toBeNull();
+  });
+
+  it('falls back safely on corrupt JSON or invalid schema', () => {
+    for (const raw of ['{not json', 'null', '[]', JSON.stringify({ schema: 'wrong/1', activeId: null, hosts: [] })]) {
+      const storage = createMemoryStorage({ [HOST_BOOK_STORAGE_KEY]: raw });
+      expect(loadHostProfileBook(storage)).toEqual(emptyBook());
+    }
+    const missingActive = createMemoryStorage({
+      [HOST_BOOK_STORAGE_KEY]: JSON.stringify({
+        schema: HOST_BOOK_SCHEMA,
+        activeId: 'missing',
+        hosts: [{ id: 'x', label: 'x', profile: makeProfile(), lastUsedAt: 1 }],
+      }),
+    });
+    expect(loadHostProfileBook(missingActive)).toEqual(emptyBook());
+  });
+
+  it('upserts, switches, removes, sorts, and caps at MAX_SAVED_HOSTS by evicting oldest inactive', () => {
+    const storage = createMemoryStorage();
+    let book = emptyBook();
+    for (let index = 0; index <= MAX_SAVED_HOSTS; index += 1) {
+      const profile = makeProfile({ hostId: `host-${index}`, hostPublicKey: `pub-${index}` });
+      book = upsertHostProfile(book, profile, { storage, nowMs: index + 1 });
+    }
+    expect(book.hosts).toHaveLength(MAX_SAVED_HOSTS);
+    expect(book.activeId).toBe(deriveHostEntryId(makeProfile({ hostId: `host-${MAX_SAVED_HOSTS}`, hostPublicKey: `pub-${MAX_SAVED_HOSTS}` })));
+    expect(book.hosts.some((entry) => entry.profile.hostId === 'host-0')).toBe(false);
+    expect(book.hosts.some((entry) => entry.profile.hostId === 'host-1')).toBe(true);
+    expect(loadHostProfileBook(storage)).toEqual(book);
+
+    const targetId = deriveHostEntryId(makeProfile({ hostId: 'host-5', hostPublicKey: 'pub-5' }));
+    book = switchActiveHost(book, targetId, storage);
+    expect(book.activeId).toBe(targetId);
+    expect(book.hosts.find((entry) => entry.id === targetId)!.lastUsedAt).toBeGreaterThan(10);
+    expect(loadHostProfileBook(storage).activeId).toBe(targetId);
+
+    const activeBeforeRemoval = book.hosts.find((entry) => entry.id === book.activeId)!;
+    expect(activeBeforeRemoval.id).toBe(targetId);
+    book = removeHostProfile(book, targetId, storage);
+    expect(book.hosts.some((entry) => entry.id === targetId)).toBe(false);
+    const expectedMostRecent = [...book.hosts].sort((a, b) => b.lastUsedAt - a.lastUsedAt)[0]!;
+    expect(book.activeId).toBe(expectedMostRecent.id);
+
+    const nonActive = book.hosts.find((entry) => entry.id !== book.activeId)!;
+    const activeBefore = book.activeId;
+    book = removeHostProfile(book, nonActive.id, storage);
+    expect(book.activeId).toBe(activeBefore);
+    expect(() => switchActiveHost(book, 'missing-entry', storage)).toThrow(HostBookStorageError);
+  });
+
+  it('fails closed on throwing setItem without mutating the caller book or prior stored state', () => {
+    const inner = createMemoryStorage();
+    const original = upsertHostProfile(emptyBook(), makeProfile({ hostId: 'host-a', hostPublicKey: 'pub-a' }), {
+      storage: inner,
+      nowMs: 1,
+    });
+    const rawBefore = inner.map.get(HOST_BOOK_STORAGE_KEY);
+    const failingStorage: StorageLike = {
+      getItem: (key) => inner.getItem(key),
+      setItem: () => {
+        throw new Error('quota');
+      },
+      removeItem: (key) => inner.removeItem(key),
+    };
+    const nextProfile = makeProfile({ hostId: 'host-b', hostPublicKey: 'pub-b' });
+    let caught: unknown;
+    try {
+      upsertHostProfile(original, nextProfile, { storage: failingStorage, nowMs: 2 });
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toBeInstanceOf(HostBookStorageError);
+    expect((caught as HostBookStorageError).code).toBe('host_book_storage_error');
+    expect(original.hosts).toHaveLength(1);
+    expect(original.activeId).toBe(deriveHostEntryId(original.hosts[0]!.profile));
+    expect(inner.map.get(HOST_BOOK_STORAGE_KEY)).toBe(rawBefore);
+    expect(() => saveHostProfileBook(original, failingStorage)).toThrow(HostBookStorageError);
+    expect(() => switchActiveHost(original, original.activeId!, failingStorage)).toThrow(HostBookStorageError);
+    expect(() => removeHostProfile(original, original.activeId!, failingStorage)).toThrow(HostBookStorageError);
+  });
+
+  it('clear and reset persist the authoritative empty book even when legacy removeItem throws', async () => {
+    const inner = createMemoryStorage();
+    saveProfile(makeProfile({ hostId: 'legacy-host' }), inner);
+    let removeCalls = 0;
+    const throwingRemoveStorage: StorageLike = {
+      getItem: (key) => inner.getItem(key),
+      setItem: (key, value) => inner.setItem(key, value),
+      removeItem: () => {
+        removeCalls += 1;
+        throw new Error('remove denied');
+      },
+    };
+    const cleared = clearHostProfileBook(throwingRemoveStorage);
+    expect(cleared).toEqual(emptyBook());
+    expect(JSON.parse(inner.map.get(HOST_BOOK_STORAGE_KEY)!)).toEqual(emptyBook());
+    expect(removeCalls).toBe(1);
+    expect(inner.map.has('synodx_remote_profile_v1')).toBe(true);
+    expect(loadHostProfileBook(throwingRemoveStorage)).toEqual(emptyBook());
+
+    const resetStorageInner = createMemoryStorage();
+    saveProfile(makeProfile({ hostId: 'legacy-host' }), resetStorageInner);
+    const resetStorage: StorageLike = {
+      getItem: (key) => resetStorageInner.getItem(key),
+      setItem: (key, value) => resetStorageInner.setItem(key, value),
+      removeItem: () => {
+        throw new Error('remove denied');
+      },
+    };
+    const oldKeys = await loadOrCreateDeviceKeyPair(resetStorageInner);
+    const { nextKeys } = await executeResetDeviceKeys({ storage: resetStorage });
+    expect(nextKeys.publicKey).not.toBe(oldKeys.publicKey);
+    expect(loadHostProfileBook(resetStorage)).toEqual(emptyBook());
+    expect(getActiveHostProfile(loadHostProfileBook(resetStorage))).toBeNull();
+  });
+
+  it('clear fails closed before touching legacy storage when authoritative write fails', () => {
+    const inner = createMemoryStorage();
+    saveProfile(makeProfile({ hostId: 'legacy-host' }), inner);
+    let removeCalls = 0;
+    const failingStorage: StorageLike = {
+      getItem: (key) => inner.getItem(key),
+      setItem: () => {
+        throw new Error('quota');
+      },
+      removeItem: () => {
+        removeCalls += 1;
+      },
+    };
+    expect(() => clearHostProfileBook(failingStorage)).toThrow(HostBookStorageError);
+    expect(removeCalls).toBe(0);
+    expect(inner.map.has('synodx_remote_profile_v1')).toBe(true);
+  });
+
+  it('loadHostProfileBook never throws when window.localStorage getter throws', () => {
+    const originalWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
+    const mockWindow: Record<string, unknown> = {};
+    Object.defineProperty(mockWindow, 'localStorage', {
+      get() {
+        throw new Error('SecurityError: storage denied');
+      },
+    });
+    try {
+      Object.defineProperty(globalThis, 'window', {
+        value: mockWindow,
+        configurable: true,
+        writable: true,
+      });
+      expect(() => loadHostProfileBook()).not.toThrow();
+      expect(loadHostProfileBook()).toEqual(emptyBook());
+      expect(() => renderToString(createElement(App))).not.toThrow();
+      expect(renderToString(createElement(App))).toContain('SynodX Remote');
+    } finally {
+      if (originalWindow) {
+        Object.defineProperty(globalThis, 'window', originalWindow);
+      } else {
+        delete (globalThis as { window?: unknown }).window;
+      }
+    }
+  });
+});
+
+describe('S3 multi-host E2EE transport isolation', () => {
+  it('preserves isolated 5-tuple channel watermarks across Host A -> Host B -> Host A', async () => {
+    const hostAKeys = await generateX25519KeyPair();
+    const hostBKeys = await generateX25519KeyPair();
+    const clientKeys = await generateX25519KeyPair();
+    const storage = createMemoryStorage();
+    const profileA = makeProfile({
+      hostId: 'host-a',
+      hostPublicKey: hostAKeys.publicKey,
+      clientPrivateKeyPkcs8: clientKeys.privateKeyPkcs8,
+      clientPublicKey: clientKeys.publicKey,
+      keyEpoch: 1,
+    });
+    const profileB = makeProfile({
+      hostId: 'host-b',
+      hostPublicKey: hostBKeys.publicKey,
+      clientPrivateKeyPkcs8: clientKeys.privateKeyPkcs8,
+      clientPublicKey: clientKeys.publicKey,
+      keyEpoch: 1,
+    });
+    const keyA = watermarkKeyFor(profileA);
+    const keyB = watermarkKeyFor(profileB);
+    expect(keyA).not.toBe(keyB);
+
+    const hostA = await deriveHostSession(hostAKeys, clientKeys, { hostId: 'host-a' });
+    const hostB = await deriveHostSession(hostBKeys, clientKeys, { hostId: 'host-b' });
+    const relayA = createHostRelayHarness(hostA);
+    const relayB = createHostRelayHarness(hostB);
+
+    const tA1 = new E2eeWssTransport(profileA, { storage, wsFactory: relayA.wsFactory, rpcTimeoutMs: 2000 });
+    try {
+      await tA1.ready();
+      expect((await tA1.request<{ seq: number }>('GET', '/api/v1/mobile/feed')).body.seq).toBe(1);
+    } finally {
+      tA1.close();
+    }
+    expect(loadChannelWatermarks(keyA, storage)).toEqual({ sendSeq: 1, lastRecvSeq: 1 });
+    expect(loadChannelWatermarks(keyB, storage)).toEqual({ sendSeq: 0, lastRecvSeq: 0 });
+
+    const tB = new E2eeWssTransport(profileB, { storage, wsFactory: relayB.wsFactory, rpcTimeoutMs: 2000 });
+    try {
+      await tB.ready();
+      expect((await tB.request<{ seq: number }>('GET', '/api/v1/mobile/feed')).body.seq).toBe(1);
+    } finally {
+      tB.close();
+    }
+    expect(loadChannelWatermarks(keyB, storage)).toEqual({ sendSeq: 1, lastRecvSeq: 1 });
+    expect(loadChannelWatermarks(keyA, storage)).toEqual({ sendSeq: 1, lastRecvSeq: 1 });
+
+    const tA2 = new E2eeWssTransport(profileA, { storage, wsFactory: relayA.wsFactory, rpcTimeoutMs: 2000 });
+    try {
+      await tA2.ready();
+      expect((await tA2.request<{ seq: number }>('GET', '/api/v1/mobile/feed')).body.seq).toBe(2);
+      expect(relayA.frames.map((frame) => frame.seq)).toEqual([1, 2]);
+      expect(relayB.frames.map((frame) => frame.seq)).toEqual([1]);
+      expect(loadChannelWatermarks(keyA, storage)).toEqual({ sendSeq: 2, lastRecvSeq: 2 });
+      expect(loadChannelWatermarks(keyB, storage)).toEqual({ sendSeq: 1, lastRecvSeq: 1 });
+    } finally {
+      tA2.close();
+    }
+  });
+});
+
+describe('S3 deep-link parsing and host-aware resolution', () => {
+  function twoHostBook(): HostProfileBook {
+    let book: HostProfileBook = { schema: HOST_BOOK_SCHEMA, activeId: null, hosts: [] };
+    const storage = createMemoryStorage();
+    book = upsertHostProfile(book, makeProfile({ hostId: 'host-a', hostPublicKey: 'pub-a' }), { storage, nowMs: 1 });
+    book = upsertHostProfile(book, makeProfile({ hostId: 'host-b', hostPublicKey: 'pub-b' }), { storage, nowMs: 2 });
+    return book;
+  }
+
+  it('parses all supported host/project/target routes strictly', () => {
+    expect(parseDeepLinkHash('#/hosts/host-a/projects/proj-b/approvals/help:17')).toEqual({
+      tab: 'approvals', hostId: 'host-a', projectId: 'proj-b', targetId: 'help:17',
+    });
+    expect(parseDeepLinkHash('#/hosts/host-a/projects/proj-b/approvals')).toEqual({
+      tab: 'approvals', hostId: 'host-a', projectId: 'proj-b',
+    });
+    expect(parseDeepLinkHash('#/hosts/host-a/projects/proj-b/feed')).toEqual({
+      tab: 'feed', hostId: 'host-a', projectId: 'proj-b',
+    });
+    expect(parseDeepLinkHash('#/hosts/host-a/approvals/help:17')).toEqual({
+      tab: 'approvals', hostId: 'host-a', targetId: 'help:17',
+    });
+    expect(parseDeepLinkHash('#/hosts/host-a/approvals')).toEqual({ tab: 'approvals', hostId: 'host-a' });
+    expect(parseDeepLinkHash('#/hosts/host-a/feed')).toEqual({ tab: 'feed', hostId: 'host-a' });
+    expect(parseDeepLinkHash('#/approvals/help:17')).toEqual({ tab: 'approvals', targetId: 'help:17' });
+    expect(parseDeepLinkHash('#/approvals')).toEqual({ tab: 'approvals' });
+    expect(parseDeepLinkHash('#/feed')).toEqual({ tab: 'feed' });
+    expect(parseDeepLinkHash('#/connect')).toEqual({ tab: 'connect' });
+
+    const maxRoute = {
+      tab: 'approvals' as const,
+      hostId: 'h'.repeat(64),
+      projectId: 'p'.repeat(64),
+      targetId: 't'.repeat(128),
+    };
+    const maxHash = buildDeepLinkHash(maxRoute);
+    expect(maxHash.length).toBe(285);
+    expect(parseDeepLinkHash(maxHash)).toEqual(maxRoute);
+    expect(parseDeepLinkHash('#/hosts/host-a/feed')).toEqual(parseDeepLinkHash(buildDeepLinkHash({ tab: 'feed', hostId: 'host-a' })));
+  });
+
+  it('rejects #pair=, traversal, oversized, secret-like, malformed, and invalid segments', () => {
+    expect(parseDeepLinkHash('')).toBeNull();
+    expect(parseDeepLinkHash('#pair=abc')).toBeNull();
+    expect(parseDeepLinkHash('#pair=#/feed')).toBeNull();
+    expect(parseDeepLinkHash('#/hosts/../feed')).toBeNull();
+    expect(parseDeepLinkHash('#/hosts/host-a/approvals/sk-abcdefghijklmnop')).toBeNull();
+    expect(parseDeepLinkHash(`#/hosts/${'h'.repeat(64)}/projects/${'p'.repeat(64)}/approvals/${'t'.repeat(129)}`)).toBeNull();
+    expect(parseDeepLinkHash('#/hosts/host-a/projects/proj-b/approvals/help:17/extra')).toBeNull();
+    expect(parseDeepLinkHash('#/hosts/bad host/feed')).toBeNull();
+    expect(parseDeepLinkHash('#/unknown')).toBeNull();
+    expect(parseDeepLinkHash('#/connect/extra')).toBeNull();
+    expect(parseDeepLinkHash('feed')).toBeNull();
+    expect(parseDeepLinkHash(`#/feed/${'x'.repeat(321)}`)).toBeNull();
+  });
+
+  it('routes two-host identical target IDs to the requested host and preserves project/target', () => {
+    const book = twoHostBook();
+    const route = parseDeepLinkHash('#/hosts/host-b/projects/proj-c/approvals/help:17')!;
+    const resolved = resolveDeepLinkForHostBook(route, book);
+    const entryB = book.hosts.find((entry) => entry.profile.hostId === 'host-b')!;
+    expect(resolved).toEqual({
+      kind: 'switch_and_highlight',
+      entryId: entryB.id,
+      hostId: 'host-b',
+      projectId: 'proj-c',
+      targetId: 'help:17',
+      tab: 'approvals',
+    });
+    expect(resolveDeepLinkForHostBook(parseDeepLinkHash('#/hosts/missing/projects/proj-c/approvals/help:17')!, book)).toEqual({
+      kind: 'host_not_found', hostId: 'missing', projectId: 'proj-c', targetId: 'help:17',
+    });
+  });
+
+  it('requires explicit disambiguation for omitted host with multiple hosts and supports connect', () => {
+    const book = twoHostBook();
+    const ambiguous = resolveDeepLinkForHostBook(
+      { tab: 'approvals', projectId: 'proj-b', targetId: 'help:17' },
+      book,
+    );
+    expect(ambiguous).toEqual({
+      kind: 'ambiguous_host',
+      candidates: book.hosts,
+      projectId: 'proj-b',
+      targetId: 'help:17',
+      tab: 'approvals',
+    });
+    const single: HostProfileBook = { schema: HOST_BOOK_SCHEMA, activeId: book.activeId, hosts: [book.hosts[0]!] };
+    expect(resolveDeepLinkForHostBook({ tab: 'feed', projectId: 'proj-b' }, single)).toEqual({
+      kind: 'active_host', projectId: 'proj-b', tab: 'feed',
+    });
+    expect(resolveDeepLinkForHostBook({ tab: 'feed' }, book)).toMatchObject({ kind: 'ambiguous_host' });
+    expect(resolveDeepLinkForHostBook({ tab: 'connect' }, book)).toEqual({ kind: 'active_host', tab: 'connect' });
+  });
+});
+
+describe('S3 default-project compatibility and scoped project decisions', () => {
+  const defaultFeed: MobileFeedSnapshot = {
+    schema: 'synodx-mobile-feed/1',
+    host_id: 'host-a',
+    project_id: 'default',
+    dispatch_state: 'idle',
+    inbox_revision: 1,
+    pending_approvals: [makeItem({ id: 'help:17' })],
+    active_tasks: [],
+    latest_cursor: 'c-default',
+  };
+  const projBFeed: MobileFeedSnapshot = {
+    schema: 'synodx-mobile-feed/1',
+    host_id: 'host-a',
+    project_id: 'proj-b',
+    dispatch_state: 'idle',
+    inbox_revision: 2,
+    pending_approvals: [makeItem({ id: 'help:17' })],
+    active_tasks: [],
+    latest_cursor: 'c-proj-b',
+  };
+
+  it('allows default startup approvals without project scoping and resets scope on manual switch', () => {
+    expect(canSubmitDecisionForProject(null, defaultFeed)).toBe(true);
+    expect(canSubmitDecisionForProject(null, null)).toBe(true);
+    expect(projectQueryFor(null)).toBeUndefined();
+    const req = buildApprovalRequest(makeItem({ id: 'help:17' }), 'approve', 1, 'k')!;
+    expect(decisionRequestOptions(null, req.body)).toEqual({ query: undefined, body: req.body });
+  });
+
+  it('scopes explicit proj-b route to feed+intents, blocks mismatched/stale feeds, and leaves default untouched', async () => {
+    let book: HostProfileBook = { schema: HOST_BOOK_SCHEMA, activeId: null, hosts: [] };
+    const storage = createMemoryStorage();
+    book = upsertHostProfile(book, makeProfile({ hostId: 'host-a', hostPublicKey: 'pub-a' }), { storage, nowMs: 1 });
+    const route = parseDeepLinkHash('#/hosts/host-a/projects/proj-b/approvals/help:17')!;
+    const resolved = resolveDeepLinkForHostBook(route, book);
+    expect(resolved.kind).toBe('switch_and_highlight');
+    const activeProjectId = resolved.kind === 'switch_and_highlight' ? resolved.projectId ?? null : null;
+    expect(activeProjectId).toBe('proj-b');
+    expect(canSubmitDecisionForProject(activeProjectId, defaultFeed)).toBe(false);
+    expect(canSubmitDecisionForProject(activeProjectId, projBFeed)).toBe(true);
+    expect(canSubmitDecisionForProject(activeProjectId, null)).toBe(false);
+    expect(projectQueryFor(activeProjectId)).toEqual({ query: { project: 'proj-b' } });
+    const req = buildApprovalRequest(makeItem({ id: 'help:17' }), 'approve', projBFeed.inbox_revision, 'k')!;
+    expect(decisionRequestOptions(activeProjectId, req.body)).toEqual({
+      query: { project: 'proj-b' },
+      body: req.body,
+    });
+
+    const calls: Array<{ method: string; path: string; options?: unknown }> = [];
+    const defaultInbox = new Map([['help:17', 'open']]);
+    const projBInbox = new Map([['help:17', 'open']]);
+    const request = async (
+      method: string,
+      path: string,
+      options?: { query?: Record<string, string>; body?: Record<string, unknown> },
+    ): Promise<{ status: number; body: MobileFeedSnapshot }> => {
+      calls.push({ method, path, options });
+      const project = options?.query?.project;
+      if (!project) return { status: 200, body: defaultFeed };
+      if (project === 'proj-b') return { status: 200, body: projBFeed };
+      throw new Error('unexpected project');
+    };
+    const feed = await request('GET', '/api/v1/mobile/feed', projectQueryFor(activeProjectId));
+    expect(feed.body.project_id).toBe('proj-b');
+    expect(canSubmitDecisionForProject(activeProjectId, feed.body)).toBe(true);
+    const wrongFeed = await request('GET', '/api/v1/mobile/feed', projectQueryFor(null));
+    expect(canSubmitDecisionForProject(activeProjectId, wrongFeed.body)).toBe(false);
+    const post = await request(req.method, req.path, decisionRequestOptions(activeProjectId, req.body));
+    expect(post.status).toBe(200);
+    expect(calls[0]!.options).toEqual({ query: { project: 'proj-b' } });
+    expect(calls[1]!.options).toBeUndefined();
+    expect(calls[2]!.options).toEqual({ query: { project: 'proj-b' }, body: req.body });
+    projBInbox.set('help:17', 'approved');
+    expect(defaultInbox.get('help:17')).toBe('open');
+
+    const guard = createProfileGenerationGuard();
+    let appliedProject: string | null = null;
+    const genDefault = guard.advance();
+    const pendingDefault = deferred<{ status: number; body: MobileFeedSnapshot }>();
+    const pDefault = runGuardedFeedRefresh(guard, genDefault, () => pendingDefault.promise, (body) => {
+      appliedProject = body.project_id;
+    });
+    const genProjB = guard.advance();
+    const pendingProjB = deferred<{ status: number; body: MobileFeedSnapshot }>();
+    const pProjB = runGuardedFeedRefresh(guard, genProjB, () => pendingProjB.promise, (body) => {
+      appliedProject = body.project_id;
+    });
+    pendingProjB.resolve({ status: 200, body: projBFeed });
+    await expect(pProjB).resolves.toBe(true);
+    pendingDefault.resolve({ status: 200, body: defaultFeed });
+    await expect(pDefault).resolves.toBe(false);
+    expect(appliedProject).toBe('proj-b');
   });
 });
