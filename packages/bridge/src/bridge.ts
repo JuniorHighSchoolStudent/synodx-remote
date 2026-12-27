@@ -4,13 +4,15 @@ import {
   RPC_SCHEMA,
   sanitizeNotifySummary,
   type E2eeChannelSession,
+  type E2eeWireFrame,
   type NotifySummary,
   type RpcEventEnvelope,
   type RpcRequestEnvelope,
+  type RpcResponseEnvelope,
 } from '@synodx/protocol';
 import type { NotificationDispatcher } from '@synodx/notifier';
 import { WebSocket } from 'ws';
-import type { HostBridgeStore } from './hostStore.js';
+import type { HostBridgeStore, PairedRemoteDevice } from './hostStore.js';
 import { LoopbackSynodxClient } from './localClient.js';
 import { LoopbackSseSubscriber } from './sseSubscriber.js';
 
@@ -30,13 +32,35 @@ export interface HostOutboundBridgeOptions {
   sseProjectId?: string;
   sseTelemetryThrottleMs?: number;
   sseMaxEventBytes?: number;
+  beforeSessionDeriveHook?: (device: PairedRemoteDevice) => Promise<void> | void;
+  beforeBroadcastQueueHook?: (deviceId: string) => Promise<void> | void;
+}
+
+interface CachedSession {
+  session: E2eeChannelSession;
+  keyEpoch: number;
+  clientPublicKey: string;
+}
+
+interface RpcOrigin {
+  deviceId: string;
+  keyEpoch: number;
+  clientPublicKey: string;
+  deviceToken: string;
+}
+
+interface InboundRpc {
+  rpc: RpcRequestEnvelope;
+  origin: RpcOrigin;
 }
 
 export class HostOutboundBridge {
   private readonly options: HostOutboundBridgeOptions;
   private readonly localClient: LoopbackSynodxClient;
   private readonly sseSubscriber: LoopbackSseSubscriber | null;
-  private readonly sessions = new Map<string, E2eeChannelSession>();
+  private readonly sessions = new Map<string, CachedSession>();
+  private readonly pendingSessions = new Map<string, Promise<E2eeChannelSession>>();
+  private readonly deviceQueues = new Map<string, Promise<void>>();
   private ws: WebSocket | null = null;
   private stopped = false;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
@@ -116,7 +140,7 @@ export class HostOutboundBridge {
     });
 
     ws.on('message', (data) => {
-      void this.handleMessage(data.toString('utf-8'));
+      void this.handleMessage(data.toString('utf-8')).catch(() => undefined);
     });
 
     ws.on('close', () => {
@@ -148,21 +172,108 @@ export class HostOutboundBridge {
     this.reconnectTimer = setTimeout(() => this.connect(), delay);
   }
 
-  private async getOrCreateSession(deviceId: string): Promise<E2eeChannelSession | null> {
-    const device = this.options.store.getDevice(deviceId);
-    if (!device || device.revoked) return null;
-    const existing = this.sessions.get(deviceId);
-    if (existing && existing.keyEpoch === device.keyEpoch) return existing;
-    const created = await deriveE2eeSession({
-      hostId: this.options.store.hostId,
-      channelId: deviceId,
-      role: 'host',
-      localPrivateKeyPkcs8: this.options.store.hostPrivateKeyPkcs8,
-      peerPublicKey: device.clientPublicKey,
-      keyEpoch: device.keyEpoch,
+  private enqueueDeviceWork<T>(deviceId: string, fn: () => Promise<T>): Promise<T> {
+    const prev = this.deviceQueues.get(deviceId) ?? Promise.resolve();
+    const result = prev.catch(() => undefined).then(fn);
+    const tail = result.then(
+      () => undefined,
+      () => undefined,
+    );
+    this.deviceQueues.set(deviceId, tail);
+    void tail.then(() => {
+      if (this.deviceQueues.get(deviceId) === tail) this.deviceQueues.delete(deviceId);
     });
-    this.sessions.set(deviceId, created);
-    return created;
+    return result;
+  }
+
+  private getOrCreateSessionForDevice(device: PairedRemoteDevice): Promise<E2eeChannelSession> {
+    const cached = this.sessions.get(device.deviceId);
+    if (cached && cached.keyEpoch === device.keyEpoch && cached.clientPublicKey === device.clientPublicKey) {
+      return Promise.resolve(cached.session);
+    }
+    const pendingKey = `${device.deviceId}:${device.keyEpoch}:${device.clientPublicKey}`;
+    const pending = this.pendingSessions.get(pendingKey);
+    if (pending) return pending;
+    let derivation!: Promise<E2eeChannelSession>;
+    derivation = (async () => {
+      await this.options.beforeSessionDeriveHook?.(device);
+      const watermarks = this.options.store.loadChannelWatermarks(
+        device.deviceId,
+        device.clientPublicKey,
+        device.keyEpoch,
+      );
+      const session = await deriveE2eeSession({
+        hostId: this.options.store.hostId,
+        channelId: device.deviceId,
+        role: 'host',
+        localPrivateKeyPkcs8: this.options.store.hostPrivateKeyPkcs8,
+        peerPublicKey: device.clientPublicKey,
+        keyEpoch: device.keyEpoch,
+        initialSendSeq: watermarks.sendSeq,
+        initialLastRecvSeq: watermarks.lastRecvSeq,
+      });
+      this.sessions.set(device.deviceId, {
+        session,
+        keyEpoch: device.keyEpoch,
+        clientPublicKey: device.clientPublicKey,
+      });
+      return session;
+    })().finally(() => {
+      if (this.pendingSessions.get(pendingKey) === derivation) this.pendingSessions.delete(pendingKey);
+    });
+    this.pendingSessions.set(pendingKey, derivation);
+    return derivation;
+  }
+
+  private async handlePhaseA(parsed: E2eeWireFrame, deviceId: string): Promise<InboundRpc | null> {
+    const device = this.options.store.getDevice(deviceId);
+    if (!device || device.revoked) {
+      this.sessions.delete(deviceId);
+      this.sendRevoke(deviceId);
+      return null;
+    }
+    const session = await this.getOrCreateSessionForDevice(device);
+    let rpc: RpcRequestEnvelope;
+    try {
+      rpc = await session.open<RpcRequestEnvelope>(parsed);
+    } catch {
+      return null;
+    }
+    if (rpc.schema !== RPC_SCHEMA || rpc.kind !== 'req' || typeof rpc.req_id !== 'string') return null;
+    await this.options.store.saveChannelWatermarks(device.deviceId, device.clientPublicKey, device.keyEpoch, {
+      lastRecvSeq: parsed.seq,
+    });
+    return {
+      rpc,
+      origin: {
+        deviceId: device.deviceId,
+        keyEpoch: device.keyEpoch,
+        clientPublicKey: device.clientPublicKey,
+        deviceToken: device.deviceToken,
+      },
+    };
+  }
+
+  private async handlePhaseC(response: RpcResponseEnvelope, origin: RpcOrigin): Promise<void> {
+    const currentDevice = this.options.store.getDevice(origin.deviceId);
+    if (!currentDevice || currentDevice.revoked) {
+      this.sessions.delete(origin.deviceId);
+      return;
+    }
+    if (currentDevice.keyEpoch !== origin.keyEpoch || currentDevice.clientPublicKey !== origin.clientPublicKey) {
+      return;
+    }
+    const session = await this.getOrCreateSessionForDevice(currentDevice);
+    const sealed = await session.seal(response);
+    await this.options.store.saveChannelWatermarks(
+      currentDevice.deviceId,
+      currentDevice.clientPublicKey,
+      currentDevice.keyEpoch,
+      { sendSeq: sealed.seq },
+    );
+    if (this.ws?.readyState === WebSocket.OPEN) {
+      this.ws.send(JSON.stringify(sealed));
+    }
   }
 
   private async handleMessage(raw: string): Promise<void> {
@@ -178,24 +289,25 @@ export class HostOutboundBridge {
       return;
     }
     if (!isValidE2eeWireFrame(parsed) || parsed.recipient !== 'host') return;
-    const device = this.options.store.getDevice(parsed.channel_id);
-    if (!device || device.revoked) {
-      this.sendRevoke(parsed.channel_id);
-      return;
-    }
-    const session = await this.getOrCreateSession(parsed.channel_id);
-    if (!session) return;
-    let rpc: RpcRequestEnvelope;
+    const frame = parsed;
+    const deviceId = frame.channel_id;
+    let inbound: InboundRpc | null;
     try {
-      rpc = await session.open<RpcRequestEnvelope>(parsed);
+      inbound = await this.enqueueDeviceWork(deviceId, () => this.handlePhaseA(frame, deviceId));
     } catch {
       return;
     }
-    if (rpc.schema !== RPC_SCHEMA || rpc.kind !== 'req' || typeof rpc.req_id !== 'string') return;
-    const response = await this.localClient.executeRpc(rpc, device.deviceToken);
-    const sealed = await session.seal(response);
-    if (this.ws?.readyState === WebSocket.OPEN) {
-      this.ws.send(JSON.stringify(sealed));
+    if (!inbound) return;
+    let response: RpcResponseEnvelope;
+    try {
+      response = await this.localClient.executeRpc(inbound.rpc, inbound.origin.deviceToken);
+    } catch {
+      return;
+    }
+    try {
+      await this.enqueueDeviceWork(inbound.origin.deviceId, () => this.handlePhaseC(response, inbound!.origin));
+    } catch {
+      // Fail closed on watermark/lock errors: never crash the daemon loop.
     }
   }
 
@@ -204,14 +316,36 @@ export class HostOutboundBridge {
     notifySummary?: NotifySummary,
   ): Promise<void> {
     const envelope: RpcEventEnvelope = { schema: RPC_SCHEMA, kind: 'event', ...event };
-    for (const device of this.options.store.listActiveDevices()) {
-      const session = await this.getOrCreateSession(device.deviceId);
-      if (!session || this.ws?.readyState !== WebSocket.OPEN) continue;
-      const sealed = await session.seal(envelope);
-      this.ws.send(JSON.stringify(sealed));
+    const devices = this.options.store.listActiveDevices();
+    const notifierPromise =
+      notifySummary && this.options.notifier
+        ? this.options.notifier.dispatch(sanitizeNotifySummary(notifySummary))
+        : Promise.resolve();
+    const deliveries = Promise.allSettled(
+      devices.map((captured) =>
+        this.enqueueDeviceWork(captured.deviceId, () => this.deliverBroadcast(captured, envelope)),
+      ),
+    );
+    await Promise.allSettled([notifierPromise, deliveries]);
+  }
+
+  private async deliverBroadcast(captured: PairedRemoteDevice, envelope: RpcEventEnvelope): Promise<void> {
+    await this.options.beforeBroadcastQueueHook?.(captured.deviceId);
+    const current = this.options.store.getDevice(captured.deviceId);
+    if (!current || current.revoked) {
+      this.sessions.delete(captured.deviceId);
+      return;
     }
-    if (notifySummary && this.options.notifier) {
-      await this.options.notifier.dispatch(sanitizeNotifySummary(notifySummary));
+    if (current.keyEpoch !== captured.keyEpoch || current.clientPublicKey !== captured.clientPublicKey) {
+      return;
+    }
+    const session = await this.getOrCreateSessionForDevice(current);
+    const sealed = await session.seal(envelope);
+    await this.options.store.saveChannelWatermarks(current.deviceId, current.clientPublicKey, current.keyEpoch, {
+      sendSeq: sealed.seq,
+    });
+    if (this.ws?.readyState === WebSocket.OPEN) {
+      this.ws.send(JSON.stringify(sealed));
     }
   }
 
