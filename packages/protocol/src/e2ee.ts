@@ -45,6 +45,8 @@ export interface ChannelDerivationParams {
   localPrivateKeyPkcs8: string;
   peerPublicKey: string;
   keyEpoch?: number;
+  initialSendSeq?: number;
+  initialLastRecvSeq?: number;
 }
 
 export class E2eeChannelSession {
@@ -55,8 +57,8 @@ export class E2eeChannelSession {
   readonly keyEpoch: number;
   private readonly sendKey: CryptoKey;
   private readonly recvKey: CryptoKey;
-  private sendSeq = 0;
-  private lastRecvSeq = 0;
+  private sendSeq: number;
+  private lastRecvSeq: number;
 
   constructor(params: {
     hostId: string;
@@ -65,6 +67,8 @@ export class E2eeChannelSession {
     keyEpoch: number;
     sendKey: CryptoKey;
     recvKey: CryptoKey;
+    initialSendSeq?: number;
+    initialLastRecvSeq?: number;
   }) {
     this.hostId = params.hostId;
     this.channelId = params.channelId;
@@ -73,6 +77,8 @@ export class E2eeChannelSession {
     this.keyEpoch = params.keyEpoch;
     this.sendKey = params.sendKey;
     this.recvKey = params.recvKey;
+    this.sendSeq = params.initialSendSeq ?? 0;
+    this.lastRecvSeq = params.initialLastRecvSeq ?? 0;
   }
 
   get currentSendSeq(): number {
@@ -81,6 +87,21 @@ export class E2eeChannelSession {
 
   get currentLastRecvSeq(): number {
     return this.lastRecvSeq;
+  }
+
+  syncWatermarks(minSendSeq?: number, minRecvSeq?: number): void {
+    if (minSendSeq !== undefined) {
+      if (!Number.isSafeInteger(minSendSeq) || minSendSeq < 0) {
+        throw new E2eeSecurityError('invalid_channel_params');
+      }
+      this.sendSeq = Math.max(this.sendSeq, minSendSeq);
+    }
+    if (minRecvSeq !== undefined) {
+      if (!Number.isSafeInteger(minRecvSeq) || minRecvSeq < 0) {
+        throw new E2eeSecurityError('invalid_channel_params');
+      }
+      this.lastRecvSeq = Math.max(this.lastRecvSeq, minRecvSeq);
+    }
   }
 
   private buildAad(sender: PeerSide, recipient: PeerSide, seq: number): ArrayBuffer {
@@ -165,15 +186,22 @@ export async function deriveE2eeSession(params: ChannelDerivationParams): Promis
   if (!params.hostId || !params.channelId || !Number.isInteger(keyEpoch) || keyEpoch < 1) {
     throw new E2eeSecurityError('invalid_channel_params');
   }
+  if (params.initialSendSeq !== undefined && (!Number.isSafeInteger(params.initialSendSeq) || params.initialSendSeq < 0)) {
+    throw new E2eeSecurityError('invalid_channel_params');
+  }
+  if (params.initialLastRecvSeq !== undefined && (!Number.isSafeInteger(params.initialLastRecvSeq) || params.initialLastRecvSeq < 0)) {
+    throw new E2eeSecurityError('invalid_channel_params');
+  }
   let localPriv: CryptoKey;
   let peerPub: CryptoKey;
+  let sharedBits: ArrayBuffer;
   try {
     localPriv = await subtle().importKey('pkcs8', toArrayBuffer(fromBase64Url(params.localPrivateKeyPkcs8)), { name: 'X25519' }, false, ['deriveBits']);
     peerPub = await subtle().importKey('raw', toArrayBuffer(fromBase64Url(params.peerPublicKey)), { name: 'X25519' }, false, []);
+    sharedBits = await subtle().deriveBits({ name: 'X25519', public: peerPub }, localPriv, 256);
   } catch {
     throw new E2eeSecurityError('invalid_channel_key');
   }
-  const sharedBits = await subtle().deriveBits({ name: 'X25519', public: peerPub }, localPriv, 256);
   const hkdfKey = await subtle().importKey('raw', sharedBits, 'HKDF', false, ['deriveBits']);
   const salt = toArrayBuffer(utf8Encode(`${params.hostId}:${params.channelId}:${keyEpoch}`));
   const okm = new Uint8Array(
@@ -184,5 +212,43 @@ export async function deriveE2eeSession(params: ChannelDerivationParams): Promis
   const [rawSend, rawRecv] = params.role === 'host' ? [hostToClient, clientToHost] : [clientToHost, hostToClient];
   const sendKey = await subtle().importKey('raw', toArrayBuffer(rawSend), { name: 'AES-GCM' }, false, ['encrypt']);
   const recvKey = await subtle().importKey('raw', toArrayBuffer(rawRecv), { name: 'AES-GCM' }, false, ['decrypt']);
-  return new E2eeChannelSession({ hostId: params.hostId, channelId: params.channelId, role: params.role, keyEpoch, sendKey, recvKey });
+  return new E2eeChannelSession({
+    hostId: params.hostId,
+    channelId: params.channelId,
+    role: params.role,
+    keyEpoch,
+    sendKey,
+    recvKey,
+    initialSendSeq: params.initialSendSeq ?? 0,
+    initialLastRecvSeq: params.initialLastRecvSeq ?? 0,
+  });
+}
+
+export function channelWatermarkKey(params: {
+  hostId: string;
+  hostPublicKey: string;
+  deviceId: string;
+  clientPublicKey: string;
+  keyEpoch: number;
+}): string {
+  return `${params.hostId}:${params.hostPublicKey}:${params.deviceId}:${params.clientPublicKey}:${params.keyEpoch}`;
+}
+
+export async function assertUsableX25519PublicKey(localPrivateKeyPkcs8: string, peerPublicKey: string): Promise<void> {
+  let peerPubBytes: Uint8Array;
+  try {
+    peerPubBytes = fromBase64Url(peerPublicKey);
+  } catch {
+    throw new E2eeSecurityError('invalid_channel_key');
+  }
+  if (peerPubBytes.byteLength !== 32) {
+    throw new E2eeSecurityError('invalid_channel_key');
+  }
+  try {
+    const localPriv = await subtle().importKey('pkcs8', toArrayBuffer(fromBase64Url(localPrivateKeyPkcs8)), { name: 'X25519' }, false, ['deriveBits']);
+    const peerPub = await subtle().importKey('raw', toArrayBuffer(peerPubBytes), { name: 'X25519' }, false, []);
+    await subtle().deriveBits({ name: 'X25519', public: peerPub }, localPriv, 256);
+  } catch {
+    throw new E2eeSecurityError('invalid_channel_key');
+  }
 }

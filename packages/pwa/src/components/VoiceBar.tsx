@@ -1,20 +1,115 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { buildVoiceTranscribePayload } from '../lib/voicePayload.js';
 import type { RemoteTransport } from '../lib/transport.js';
+import {
+  createSpeechRecognitionController,
+  isBrowserSpeechSupported,
+  type SpeechRecognitionController,
+} from '../lib/speechRecognition.js';
+import {
+  createVoiceRecorderController,
+  type MediaRecorderLike,
+  type VoiceRecorderController,
+} from '../lib/voiceRecorder.js';
+
+type VoiceSource = 'keyboard_dictation' | 'browser_speech_recognition' | 'local_stt';
 
 async function transcribeClip(
   transport: RemoteTransport,
   bytes: Uint8Array,
-  onResult: (transcript: string, notice: string) => void,
-): Promise<void> {
+): Promise<{ transcript: string; notice: string }> {
   const res = await transport.request<{ transcript?: string }>('POST', '/api/v1/voice/transcribe', {
     body: buildVoiceTranscribePayload(bytes, { filename: 'clip.webm', locale: 'zh-CN' }),
   });
   if (res.status === 200 && res.body?.transcript) {
-    onResult(res.body.transcript, '本机离线 STT 转写完成，请确认发送');
-  } else {
-    onResult('', `离线 STT 不可用 (${res.status})，请使用输入法语音`);
+    return { transcript: res.body.transcript, notice: '本机离线 STT 转写完成，请确认发送' };
   }
+  return { transcript: '', notice: `离线 STT 不可用 (${res.status})，请使用输入法语音` };
+}
+
+function useVoiceRuntime(
+  transport: RemoteTransport | null,
+  setText: (text: string) => void,
+  setSource: (source: VoiceSource) => void,
+  setBusy: (busy: boolean) => void,
+  onNotice: (notice: string) => void,
+) {
+  const generationRef = useRef(0);
+  const recorderRef = useRef<VoiceRecorderController | null>(null);
+  const speechRef = useRef<SpeechRecognitionController | null>(null);
+  const noticeRef = useRef(onNotice);
+  const [recording, setRecording] = useState(false);
+  const [speechListening, setSpeechListening] = useState(false);
+  noticeRef.current = onNotice;
+
+  useEffect(() => {
+    const gen = ++generationRef.current;
+    const isCurrent = () => generationRef.current === gen;
+    const handleClipReady = async (bytes: Uint8Array) => {
+      if (!transport || !isCurrent()) return;
+      setBusy(true);
+      try {
+        const result = await transcribeClip(transport, bytes);
+        if (!isCurrent()) return;
+        if (result.transcript) {
+          setText(result.transcript);
+          setSource('local_stt');
+        }
+        noticeRef.current(result.notice);
+      } catch (err) {
+        if (!isCurrent()) return;
+        noticeRef.current(err instanceof Error ? err.message : '离线 STT 转写失败');
+      } finally {
+        if (isCurrent()) setBusy(false);
+      }
+    };
+    const recorder = createVoiceRecorderController({
+      getUserMedia: () => {
+        if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
+          return Promise.reject(new Error('media_devices_unavailable'));
+        }
+        return navigator.mediaDevices.getUserMedia({ audio: true });
+      },
+      createRecorder: (stream) => new MediaRecorder(stream as MediaStream) as unknown as MediaRecorderLike,
+      onClipReady: (bytes) => handleClipReady(bytes),
+      onStateChange: (next) => {
+        if (isCurrent()) setRecording(next);
+      },
+      onError: (message) => {
+        if (isCurrent()) noticeRef.current(message);
+      },
+    });
+    const speech = createSpeechRecognitionController({
+      locale: 'zh-CN',
+      onTranscript: (transcript) => {
+        if (!isCurrent() || !transcript) return;
+        setText(transcript);
+        setSource('browser_speech_recognition');
+      },
+      onStateChange: (next) => {
+        if (isCurrent()) setSpeechListening(next);
+      },
+      onError: (message) => {
+        if (isCurrent()) noticeRef.current(message);
+      },
+    });
+    recorderRef.current = recorder;
+    speechRef.current = speech;
+    return () => {
+      generationRef.current += 1;
+      recorder.dispose();
+      speech.dispose();
+      if (recorderRef.current === recorder) recorderRef.current = null;
+      if (speechRef.current === speech) speechRef.current = null;
+      setRecording(false);
+      setSpeechListening(false);
+      setBusy(false);
+    };
+    // Setters are stable React state setters; only transport should rebuild controllers.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [transport]);
+
+  return { generationRef, recorderRef, speechRef, recording, speechListening };
 }
 
 export function VoiceBar({
@@ -28,20 +123,28 @@ export function VoiceBar({
 }) {
   const [text, setText] = useState('');
   const [busy, setBusy] = useState(false);
-  const [recording, setRecording] = useState(false);
-  const [recorder, setRecorder] = useState<MediaRecorder | null>(null);
+  const [source, setSource] = useState<VoiceSource>('keyboard_dictation');
+  const speechSupported = isBrowserSpeechSupported();
+  const runtime = useVoiceRuntime(transport, setText, setSource, setBusy, onDispatched);
 
   const sendText = async () => {
     const prompt = text.trim();
     if (!prompt || !transport || busy) return;
+    const gen = runtime.generationRef.current;
     setBusy(true);
     try {
       const res = await transport.request('POST', '/api/v1/voice/intake', {
         body: {
-          project_id: projectId, raw_transcript: prompt, source: 'keyboard_dictation', locale: 'zh-CN',
-          submit_as_help_request: true, dispatch_turn: true, mode: 'ask',
+          project_id: projectId,
+          raw_transcript: prompt,
+          source,
+          locale: 'zh-CN',
+          submit_as_help_request: true,
+          dispatch_turn: true,
+          mode: 'ask',
         },
       });
+      if (runtime.generationRef.current !== gen) return;
       if (res.status >= 200 && res.status < 300) {
         setText('');
         onDispatched('已加密下发指令');
@@ -49,60 +152,48 @@ export function VoiceBar({
         onDispatched(`下发失败 (${res.status})`);
       }
     } catch (err) {
-      onDispatched(err instanceof Error ? err.message : '发送失败');
+      if (runtime.generationRef.current === gen) {
+        onDispatched(err instanceof Error ? err.message : '发送失败');
+      }
     } finally {
-      setBusy(false);
+      if (runtime.generationRef.current === gen) setBusy(false);
     }
   };
 
-  const toggleAudioCapture = async () => {
-    if (!transport) return;
-    if (recording && recorder) {
-      recorder.stop();
-      setRecording(false);
-      return;
-    }
-    try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      const chunks: BlobPart[] = [];
-      const mr = new MediaRecorder(stream);
-      mr.ondataavailable = (e) => {
-        if (e.data.size > 0) chunks.push(e.data);
-      };
-      mr.onstop = async () => {
-        stream.getTracks().forEach((t) => t.stop());
-        const blob = new Blob(chunks, { type: mr.mimeType || 'audio/webm' });
-        const bytes = new Uint8Array(await blob.arrayBuffer());
-        setBusy(true);
-        try {
-          await transcribeClip(transport, bytes, (transcript, notice) => {
-            if (transcript) setText(transcript);
-            onDispatched(notice);
-          });
-        } finally {
-          setBusy(false);
-        }
-      };
-      mr.start();
-      setRecorder(mr);
-      setRecording(true);
-    } catch {
-      onDispatched('麦克风不可用，请直接使用输入法语音键盘');
-    }
+  const toggleRecording = () => {
+    const controller = runtime.recorderRef.current;
+    if (!controller || !transport) return;
+    if (runtime.recording) controller.stop();
+    else void controller.start();
+  };
+
+  const toggleSpeech = () => {
+    const controller = runtime.speechRef.current;
+    if (!controller) return;
+    if (controller.isListening()) controller.stop();
+    else controller.start();
   };
 
   return (
     <div className="voice-dock">
       <div className="voice-dock-inner">
-        <button className="btn" disabled={!transport || busy} onClick={() => void toggleAudioCapture()}>
-          {recording ? '停止' : '录音'}
+        {speechSupported && (
+          <button className="btn" disabled={!transport || busy} onClick={toggleSpeech}>
+            {runtime.speechListening ? '停止口述' : '口述'}
+          </button>
+        )}
+        <button className="btn" disabled={!transport || busy} onClick={toggleRecording}>
+          {runtime.recording ? '停止' : '录音'}
         </button>
         <input
           className="input"
           placeholder="输入法语音口述或输入指令…"
           value={text}
           disabled={!transport || busy}
-          onChange={(e) => setText(e.target.value)}
+          onChange={(e) => {
+            setText(e.target.value);
+            setSource('keyboard_dictation');
+          }}
           onKeyDown={(e) => {
             if (e.key === 'Enter') void sendText();
           }}
