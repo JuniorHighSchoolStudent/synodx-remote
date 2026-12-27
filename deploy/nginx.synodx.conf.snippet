@@ -1,0 +1,46 @@
+# Mount synodx-relay + Mobile-First PWA under an existing HTTPS :443 server block.
+# Note: Only expose on HTTPS (443) so WebCrypto, WebPush, and browser microphone work safely.
+
+location /synodx-relay/ {
+    proxy_pass http://synodx_relay:8790/;
+    proxy_http_version 1.1;
+    proxy_set_header Upgrade $http_upgrade;
+    proxy_set_header Connection "upgrade";
+    proxy_set_header Host $host;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-For $remote_addr;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_read_timeout 3600s;
+    proxy_send_timeout 3600s;
+    proxy_buffering off;
+    proxy_request_buffering off;
+}
+
+location = /synodx {
+    return 301 /synodx/;
+}
+
+location /synodx/assets/ {
+    proxy_pass http://synodx_relay:8790/pwa/assets/;
+    proxy_http_version 1.1;
+    proxy_set_header Host $host;
+    add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
+    add_header X-Frame-Options "SAMEORIGIN" always;
+    add_header X-Content-Type-Options "nosniff" always;
+    add_header X-XSS-Protection "1; mode=block" always;
+    add_header Cache-Control "public, max-age=31536000, immutable" always;
+}
+
+location /synodx/ {
+    proxy_pass http://synodx_relay:8790/pwa/;
+    proxy_http_version 1.1;
+    proxy_set_header Host $host;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-For $remote_addr;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
+    add_header X-Frame-Options "SAMEORIGIN" always;
+    add_header X-Content-Type-Options "nosniff" always;
+    add_header X-XSS-Protection "1; mode=block" always;
+    add_header Cache-Control "no-cache, no-store, must-revalidate" always;
+}

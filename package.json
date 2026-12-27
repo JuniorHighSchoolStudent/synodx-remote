@@ -1,0 +1,26 @@
+{
+  "name": "synodx-remote",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Zero-knowledge E2EE remote control suite (WSS blind relay, outbound bridge, Feishu/WeCom notifier, and Mobile-First PWA) for SynodX.",
+  "license": "LicenseRef-MITNC-1.1",
+  "type": "module",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "workspaces": [
+    "packages/*"
+  ],
+  "scripts": {
+    "build": "npm run build -w @synodx/protocol && npm run build -w @synodx/notifier && npm run build -w @synodx/relay && npm run build -w @synodx/bridge && npm run build -w @synodx/pwa",
+    "typecheck": "npm run typecheck -w @synodx/protocol && npm run typecheck -w @synodx/notifier && npm run typecheck -w @synodx/relay && npm run typecheck -w @synodx/bridge && npm run typecheck -w @synodx/pwa",
+    "test": "vitest run",
+    "relay": "node packages/relay/dist/cli.js",
+    "bridge": "node packages/bridge/dist/cli.js"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "typescript": "^5.8.2",
+    "vitest": "^3.1.1"
+  }
+}

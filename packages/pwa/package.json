@@ -1,0 +1,23 @@
+{
+  "name": "@synodx/pwa",
+  "version": "0.1.0",
+  "type": "module",
+  "private": true,
+  "license": "LicenseRef-MITNC-1.1",
+  "dependencies": {
+    "@synodx/protocol": "0.1.0",
+    "react": "^19.1.0",
+    "react-dom": "^19.1.0"
+  },
+  "devDependencies": {
+    "@types/react": "^19.1.2",
+    "@types/react-dom": "^19.1.2",
+    "@vitejs/plugin-react": "^4.4.1",
+    "vite": "^6.3.2"
+  },
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "typecheck": "tsc -p tsconfig.json --noEmit"
+  }
+}

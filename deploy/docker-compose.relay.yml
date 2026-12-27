@@ -1,0 +1,28 @@
+services:
+  synodx_relay:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+      args:
+        NODE_IMAGE: ${SYNODX_NODE_IMAGE:-node:24-alpine}
+        NPM_REGISTRY: ${SYNODX_NPM_REGISTRY:-https://registry.npmmirror.com}
+        VITE_BASE_PATH: ${PWA_BASE_PATH:-/synodx/}
+    container_name: synodx_relay
+    restart: unless-stopped
+    read_only: true
+    mem_limit: 128m
+    cpus: 0.25
+    environment:
+      RELAY_HOST: "0.0.0.0"
+      RELAY_PORT: "8790"
+      RELAY_HOST_SECRET: ${RELAY_HOST_SECRET:?RELAY_HOST_SECRET is required}
+      RELAY_TICKET_SECRET: ${RELAY_TICKET_SECRET:?RELAY_TICKET_SECRET is required}
+      ENABLE_WECOM_EGRESS: ${ENABLE_WECOM_EGRESS:-true}
+      PWA_DIST_DIR: "/app/pwa-dist"
+    networks:
+      - proxy_network
+
+networks:
+  proxy_network:
+    external: true
+    name: ${DOCKER_PROXY_NETWORK:-md_server_network}

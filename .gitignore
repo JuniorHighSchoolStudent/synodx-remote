@@ -1,0 +1,28 @@
+# Dependencies & builds
+node_modules/
+dist/
+coverage/
+*.tsbuildinfo
+
+# Local secrets & runtime state
+.env
+.env.*
+!.env.example
+*.local.json
+.synodx-bridge/
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Local AI / spec-kit tooling (kept local, excluded from public repo)
+.agents/
+.claude/
+.cursor/
+.spec-packs/
+.spec-kit.json
+.spec-kit-pre-commit.json
+spec-kit.lock.json
+AGENTS.md
