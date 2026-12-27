@@ -54,10 +54,13 @@ function readJsonObject(text: string): Record<string, unknown> | null {
 }
 
 /** Bounded W3C SSE frame parser: handles chunk splits, \r\n/\n, multi-line data, comments. */
-class SseFrameParser {
+export class SseFrameParser {
   private lineBuffer = '';
   private current = { id: '', event: '', data: [] as string[], bytes: 0 };
-  private oversized = false;
+  // True while an unterminated line exceeded maxEventBytes, until its '\n' arrives.
+  private discardingLine = false;
+  // True for the entire oversized event, until a genuine empty line separator arrives.
+  private discardingEvent = false;
 
   constructor(private readonly maxEventBytes: number) {}
 
@@ -71,29 +74,41 @@ class SseFrameParser {
       const frame = this.processLine(raw.endsWith('\r') ? raw.slice(0, -1) : raw);
       if (frame) frames.push(frame);
     }
-    if (this.lineBuffer.length > this.maxEventBytes) {
-      this.lineBuffer = '';
-      this.oversized = true;
+    // Hold back a trailing '\r' so a CRLF split across chunks is not measured prematurely.
+    if (!this.discardingLine) {
+      const pending = this.lineBuffer.endsWith('\r') ? this.lineBuffer.slice(0, -1) : this.lineBuffer;
+      if (utf8Bytes(pending) > this.maxEventBytes) {
+        this.discardingLine = true;
+        this.discardingEvent = true;
+        this.lineBuffer = '';
+        this.reset();
+      }
     }
     return frames;
   }
 
   private processLine(line: string): SseFrame | null {
-    if (this.oversized) {
+    if (this.discardingLine) {
+      // Consume the oversized line's terminator; never treat it as an event separator.
+      this.discardingLine = false;
+      return null;
+    }
+    if (this.discardingEvent) {
       if (line === '') {
-        this.oversized = false;
+        this.discardingEvent = false;
         this.reset();
       }
       return null;
     }
     if (line === '') return this.flush();
     if (line.startsWith(':')) return null;
-    if (this.current.bytes + line.length + 1 > this.maxEventBytes) {
-      this.oversized = true;
+    const lineBytes = utf8Bytes(line) + 1;
+    if (this.current.bytes + lineBytes > this.maxEventBytes) {
+      this.discardingEvent = true;
       this.reset();
       return null;
     }
-    this.current.bytes += line.length + 1;
+    this.current.bytes += lineBytes;
     const colon = line.indexOf(':');
     const field = colon < 0 ? line : line.slice(0, colon);
     let value = colon < 0 ? '' : line.slice(colon + 1);
@@ -105,8 +120,10 @@ class SseFrameParser {
   }
 
   flush(): SseFrame | null {
-    if (this.oversized) {
-      this.oversized = false;
+    if (this.discardingLine || this.discardingEvent) {
+      this.discardingLine = false;
+      this.discardingEvent = false;
+      this.lineBuffer = '';
       this.reset();
       return null;
     }
@@ -118,6 +135,10 @@ class SseFrameParser {
   private reset(): void {
     this.current = { id: '', event: '', data: [], bytes: 0 };
   }
+}
+
+function utf8Bytes(value: string): number {
+  return Buffer.byteLength(value, 'utf8');
 }
 
 export class LoopbackSseSubscriber {
@@ -249,6 +270,7 @@ export class LoopbackSseSubscriber {
       return controller.signal.aborted ? 'ok' : 'error';
     }
     if (res.status === 401 || res.status === 403) {
+      await res.body?.cancel().catch(() => undefined);
       if (!this.authErrorNotified) {
         this.authErrorNotified = true;
         this.options.onAuthError?.(res.status);
@@ -256,8 +278,14 @@ export class LoopbackSseSubscriber {
       return 'auth';
     }
     this.authErrorNotified = false;
-    if (res.status >= 300 && res.status < 400) return 'error';
-    if (!res.ok || !res.body) return 'error';
+    if (res.status >= 300 && res.status < 400) {
+      await res.body?.cancel().catch(() => undefined);
+      return 'error';
+    }
+    if (!res.ok || !res.body) {
+      await res.body?.cancel().catch(() => undefined);
+      return 'error';
+    }
     const head = res.headers.get('X-Coop-Event-Cursor');
     if (head && head.trim()) this.advertisedHeadCursor = head.trim();
     await this.consumeStream(res.body, controller.signal);

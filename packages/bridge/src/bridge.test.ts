@@ -30,6 +30,7 @@ import {
   LoopbackSseSubscriber,
   assertLoopbackBaseUrl,
 } from './index.js';
+import { SseFrameParser } from './sseSubscriber.js';
 
 const HOST_SECRET = 'e2e-host-secret-minimum-16-chars';
 const TICKET_SECRET = 'e2e-ticket-secret-minimum-16-chars';
@@ -60,6 +61,26 @@ async function waitFor(cond: () => boolean, timeoutMs = 5000): Promise<void> {
     if (Date.now() - start > timeoutMs) throw new Error('wait_for_timeout');
     await new Promise((r) => setTimeout(r, 10));
   }
+}
+
+/** Response with an observable ReadableStream.cancel() spy for rejected SSE requests. */
+function makeRejectResponse(status: number): {
+  res: Response;
+  cancelCalls: () => number;
+} {
+  let cancelCalls = 0;
+  const body = new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(new TextEncoder().encode('denied'));
+    },
+    cancel() {
+      cancelCalls += 1;
+    },
+  });
+  return {
+    res: new Response(body, { status, headers: { 'Content-Type': 'text/plain' } }),
+    cancelCalls: () => cancelCalls,
+  };
 }
 
 function writeChunked(res: ServerResponse, frame: string): void {
@@ -620,5 +641,127 @@ describe('@synodx/bridge end-to-end', () => {
     const requestsAfterStop = sseServer!.requests.length;
     await new Promise((r) => setTimeout(r, 150));
     expect(sseServer!.requests.length).toBe(requestsAfterStop);
+  });
+
+  it('SseFrameParser measures UTF-8 bytes (not UTF-16 length) and discards oversized multibyte events', () => {
+    const parser = new SseFrameParser(100);
+    const hugeValue = '中'.repeat(40); // UTF-16 length 46 < 100, UTF-8 bytes 120 > 100
+    expect(('data: ' + hugeValue).length).toBeLessThan(100);
+    expect(Buffer.byteLength('data: ' + hugeValue, 'utf8')).toBeGreaterThan(100);
+    const frames = parser.push(
+      `id: ep-1:1\nevent: delta\ndata: ${hugeValue}\n\n`
+      + 'id: ep-1:2\nevent: delta\ndata: {"event_type":"ok"}\n\n',
+    );
+    expect(frames).toHaveLength(1);
+    expect(frames[0]).toMatchObject({ id: 'ep-1:2', event: 'delta', data: '{"event_type":"ok"}' });
+  });
+
+  it('SseFrameParser discards whole oversized event split across chunks with \\n followed by more fields', () => {
+    const parser = new SseFrameParser(60);
+    const hugeValue = '中'.repeat(40); // 120 UTF-8 bytes > 60
+    const chunk1 = `id: ep-1:1\nevent: delta\ndata: ${hugeValue}`; // unterminated oversized line
+    const chunk2 = '\ndata: extra-field\n\n'
+      + 'id: ep-1:2\nevent: delta\ndata: {"event_type":"valid"}\n\n';
+    expect(parser.push(chunk1)).toEqual([]);
+    const frames = parser.push(chunk2);
+    expect(frames).toHaveLength(1);
+    expect(frames[0]).toMatchObject({ id: 'ep-1:2', event: 'delta', data: '{"event_type":"valid"}' });
+  });
+
+  it('SseFrameParser handles CRLF split across chunks', () => {
+    const parser = new SseFrameParser(200);
+    expect(parser.push('id: ep-1:1\r\nevent: delta\r\ndata: {"ok":tr')).toEqual([]);
+    expect(parser.push('ue}\r\n\r')).toEqual([]);
+    const frames = parser.push('\nid: ep-1:2\r\nevent: delta\r\ndata: {"ok":true}\r\n\r\n');
+    expect(frames).toEqual([
+      { id: 'ep-1:1', event: 'delta', data: '{"ok":true}' },
+      { id: 'ep-1:2', event: 'delta', data: '{"ok":true}' },
+    ]);
+  });
+
+  it('LoopbackSseSubscriber cancels response body on every 401, 403 and 500 rejection', async () => {
+    const statuses = [401, 403, 500];
+    const spies: Array<() => number> = [];
+    let calls = 0;
+    const fetchFn: typeof fetch = async () => {
+      const reject = makeRejectResponse(statuses[calls % statuses.length] ?? 500);
+      spies.push(reject.cancelCalls);
+      calls += 1;
+      return reject.res;
+    };
+    const subscriber = new LoopbackSseSubscriber({
+      localSynodxUrl: 'http://127.0.0.1:8765',
+      fetchFn,
+      initialBackoffMs: 5,
+      maxBackoffMs: 8,
+      onEvent: () => {},
+    });
+    subscriber.start();
+    await waitFor(() => calls >= 3);
+    await subscriber.stop();
+    expect(spies.slice(0, 3).every((get) => get() >= 1)).toBe(true);
+  });
+
+  for (const status of [401, 403]) {
+    it(`LoopbackSseSubscriber backs off to maxBackoffMs on ${status} and stops cleanly`, async () => {
+      const requestAt: number[] = [];
+      const spies: Array<() => number> = [];
+      const fetchFn: typeof fetch = async () => {
+        requestAt.push(Date.now());
+        const reject = makeRejectResponse(status);
+        spies.push(reject.cancelCalls);
+        return reject.res;
+      };
+      const subscriber = new LoopbackSseSubscriber({
+        localSynodxUrl: 'http://127.0.0.1:8765',
+        fetchFn,
+        initialBackoffMs: 10,
+        maxBackoffMs: 120,
+        onEvent: () => {},
+      });
+      subscriber.start();
+      await waitFor(() => requestAt.length >= 2);
+      await subscriber.stop();
+      expect(requestAt[1]! - requestAt[0]!).toBeGreaterThanOrEqual(95);
+      expect(spies.every((get) => get() >= 1)).toBe(true);
+      const requestsAfterStop = requestAt.length;
+      await new Promise((r) => setTimeout(r, 160));
+      expect(requestAt.length).toBe(requestsAfterStop);
+    });
+  }
+
+  it('propagates inbox 401 and turns 403 fail-closed on /api/v1/mobile/feed 404 fallback', async () => {
+    let inboxOk = false;
+    const core = await startMockCore((req, res) => {
+      if (req.url?.startsWith('/api/v1/inbox')) {
+        if (inboxOk) {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify(LIVE_INBOX));
+        } else {
+          res.writeHead(401, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'inbox_unauthorized' }));
+        }
+        return true;
+      }
+      if (req.url?.startsWith('/api/v1/turns')) {
+        res.writeHead(403, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'turns_forbidden' }));
+        return true;
+      }
+      return false;
+    });
+    mockCore = core.server;
+    const client = new LoopbackSynodxClient(core.url);
+    const req = {
+      schema: RPC_SCHEMA, kind: 'req' as const, req_id: 'fb1', method: 'GET' as const,
+      path: '/api/v1/mobile/feed',
+    };
+    expect(await client.executeRpc(req, 'tok-owner')).toMatchObject({
+      status: 401, body: { error: 'inbox_unauthorized' },
+    });
+    inboxOk = true;
+    expect(await client.executeRpc(req, 'tok-owner')).toMatchObject({
+      status: 403, body: { error: 'turns_forbidden' },
+    });
   });
 });

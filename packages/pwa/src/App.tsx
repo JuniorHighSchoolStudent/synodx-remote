@@ -273,7 +273,7 @@ export function App() {
       connState={connState}
       notice={notice}
       feed={feed}
-      approvalsCount={feed?.pending_approvals.length ?? 0}
+      approvalsCount={feed?.pending_approvals?.length ?? 0}
       onRefresh={() => void refreshFeed()}
       onDecision={(item, decision) => void handleDecision(item, decision)}
       draft={draft}
