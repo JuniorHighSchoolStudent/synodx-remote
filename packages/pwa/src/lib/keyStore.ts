@@ -270,7 +270,8 @@ export async function executeResetDeviceKeys(
   await clearHostProfileBookLocked({
     storage: options.storage,
     locks: options.locks,
-    shouldCommit: () => readPersistedDeviceKeyPair(options.storage)?.publicKey === keys.publicKey,
+    shouldCommit: () => readPersistedDeviceKeyPair(options.storage)?.publicKey === keys.publicKey
+      && isHostBookClearPending(options.storage),
   });
   const completed = await markHostBookClearComplete(keys.publicKey, options.storage, options.locks);
   if (!completed) throw new DeviceIdentityStorageError('device_identity_superseded');
