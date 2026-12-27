@@ -8,14 +8,27 @@ import {
 import { VoiceBar } from './components/VoiceBar.js';
 import {
   bindProfileToDeviceKeys,
+  buildDefaultProfileForKeys,
   createDefaultProfile,
   executeResetDeviceKeys,
   loadOrCreateDeviceKeyPair,
-  loadSavedProfile,
   prepareProfileForSave,
   reconcileProfileWithDeviceKeys,
-  saveProfile,
 } from './lib/keyStore.js';
+import {
+  getActiveHostProfile,
+  loadHostProfileBook,
+  removeHostProfile,
+  switchActiveHost,
+  upsertHostProfile,
+  type HostProfileBook,
+  type SavedHostEntry,
+} from './lib/hostProfiles.js';
+import {
+  parseDeepLinkHash,
+  resolveDeepLinkForHostBook,
+  type ResolvedDeepLink,
+} from './lib/deepLink.js';
 import {
   consumePairingHash,
   importPairingBundle,
@@ -38,7 +51,51 @@ import {
 
 type Tab = 'feed' | 'approvals' | 'connect';
 
+export type AmbiguousDeepLink = Extract<ResolvedDeepLink, { kind: 'ambiguous_host' }>;
+
 const INITIAL_CONN_STATE: ConnectionStatus = { connected: false, hostOnline: false, note: '未配对' };
+
+export function projectQueryFor(projectId: string | null): { query: { project: string } } | undefined {
+  return projectId ? { query: { project: projectId } } : undefined;
+}
+
+export function canSubmitDecisionForProject(
+  activeProjectId: string | null,
+  feed: Pick<MobileFeedSnapshot, 'project_id'> | null,
+): boolean;
+export function canSubmitDecisionForProject(
+  feed: Pick<MobileFeedSnapshot, 'project_id'> | null,
+  activeProjectId: string | null,
+): boolean;
+export function canSubmitDecisionForProject(
+  first: string | null | Pick<MobileFeedSnapshot, 'project_id'>,
+  second: string | null | Pick<MobileFeedSnapshot, 'project_id'>,
+): boolean {
+  let activeProjectId: string | null;
+  let feedArg: Pick<MobileFeedSnapshot, 'project_id'> | null;
+  if (first !== null && typeof first === 'object') {
+    activeProjectId = second as string | null;
+    feedArg = first;
+  } else if (second !== null && typeof second === 'object') {
+    activeProjectId = first as string | null;
+    feedArg = second;
+  } else if (typeof second === 'string') {
+    activeProjectId = second;
+    feedArg = null;
+  } else {
+    activeProjectId = first as string | null;
+    feedArg = null;
+  }
+  if (activeProjectId === null) return true;
+  return feedArg !== null && feedArg.project_id === activeProjectId;
+}
+
+export function decisionRequestOptions(
+  activeProjectId: string | null,
+  body: Record<string, unknown>,
+): { query: { project: string } | undefined; body: Record<string, unknown> } {
+  return { query: projectQueryFor(activeProjectId)?.query, body };
+}
 
 function FeedPanel({ feed, approvalsCount, onRefresh }: {
   feed: MobileFeedSnapshot | null;
@@ -69,8 +126,9 @@ function FeedPanel({ feed, approvalsCount, onRefresh }: {
   );
 }
 
-function ApprovalsPanel({ approvals, onDecision }: {
+function ApprovalsPanel({ approvals, highlightedApprovalId, onDecision }: {
   approvals: MobileApprovalItem[];
+  highlightedApprovalId?: string | null;
   onDecision: (item: MobileApprovalItem, decision: 'approve' | 'reject') => void;
 }) {
   return (
@@ -80,7 +138,18 @@ function ApprovalsPanel({ approvals, onDecision }: {
         <div style={{ fontSize: 13, color: 'var(--muted)' }}>当前无待审批事项。</div>
       ) : (
         approvals.map((item) => (
-          <div key={item.id} style={{ padding: 12, borderRadius: 10, background: 'var(--surface-alt)', display: 'flex', flexDirection: 'column', gap: 8 }}>
+          <div
+            key={item.id}
+            style={{
+              padding: 12,
+              borderRadius: 10,
+              background: 'var(--surface-alt)',
+              border: item.id === highlightedApprovalId ? '1px solid var(--accent)' : '1px solid transparent',
+              display: 'flex',
+              flexDirection: 'column',
+              gap: 8,
+            }}
+          >
             <div style={{ fontWeight: 600 }}>{item.title}</div>
             <div style={{ fontSize: 13, color: 'var(--muted)' }}>{item.summary}</div>
             {item.kind === 'help_request' && (
@@ -139,18 +208,61 @@ function PairingImportBox({ onImport }: { onImport: (raw: string) => Promise<voi
   );
 }
 
-function ConnectPanel({ draft, deviceKey, onDraftChange, onApply, onImportPairing, onCopyPublicKey, onResetKeys }: {
+function SavedHostsPanel({ hosts, activeId, onSwitch, onRemove, onAddHost }: {
+  hosts: SavedHostEntry[];
+  activeId: string | null;
+  onSwitch: (entryId: string) => void;
+  onRemove: (entryId: string) => void;
+  onAddHost: () => void;
+}) {
+  return (
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+        <strong style={{ fontSize: 13 }}>已保存主机（{hosts.length}）</strong>
+        <button className="btn" onClick={onAddHost}>添加主机</button>
+      </div>
+      {hosts.length === 0 ? (
+        <div style={{ fontSize: 13, color: 'var(--muted)' }}>暂无已保存主机。</div>
+      ) : (
+        hosts.map((host) => (
+          <div key={host.id} style={{ display: 'flex', gap: 8, alignItems: 'center', padding: 8, borderRadius: 10, background: 'var(--surface-alt)' }}>
+            <div style={{ flex: 1, minWidth: 0 }}>
+              <div style={{ fontWeight: 600, fontSize: 13 }}>{host.label}{host.id === activeId ? '（当前）' : ''}</div>
+              <div style={{ fontSize: 11, color: 'var(--muted)' }}>{host.profile.mode} · {host.profile.hostId}</div>
+            </div>
+            <button className="btn" disabled={host.id === activeId} onClick={() => onSwitch(host.id)}>切换</button>
+            <button className="btn btn-danger" onClick={() => onRemove(host.id)}>移除</button>
+          </div>
+        ))
+      )}
+    </div>
+  );
+}
+
+function ConnectPanel({ draft, deviceKey, savedHosts, activeHostId, onDraftChange, onApply, onImportPairing, onCopyPublicKey, onResetKeys, onSwitchHost, onRemoveHost, onAddHost }: {
   draft: ConnectionProfile;
   deviceKey: string;
+  savedHosts: SavedHostEntry[];
+  activeHostId: string | null;
   onDraftChange: (next: ConnectionProfile) => void;
   onApply: () => void;
   onImportPairing: (raw: string) => Promise<void>;
   onCopyPublicKey: () => void;
   onResetKeys: () => void;
+  onSwitchHost: (entryId: string) => void;
+  onRemoveHost: (entryId: string) => void;
+  onAddHost: () => void;
 }) {
   return (
     <div className="card">
       <strong>连接与 E2EE 配对</strong>
+      <SavedHostsPanel
+        hosts={savedHosts}
+        activeId={activeHostId}
+        onSwitch={onSwitchHost}
+        onRemove={onRemoveHost}
+        onAddHost={onAddHost}
+      />
       <DeviceKeyRow deviceKey={deviceKey} onCopy={onCopyPublicKey} />
       <PairingImportBox onImport={onImportPairing} />
       <select
@@ -183,7 +295,46 @@ function ConnectPanel({ draft, deviceKey, onDraftChange, onApply, onImportPairin
   );
 }
 
-function AppView(props: {
+function TopbarHostSwitcher({ hosts, activeId, onSwitch }: {
+  hosts: SavedHostEntry[];
+  activeId: string | null;
+  onSwitch: (entryId: string) => void;
+}) {
+  if (hosts.length <= 1) return null;
+  return (
+    <select
+      className="input"
+      aria-label="切换主机"
+      value={activeId ?? ''}
+      style={{ maxWidth: 150, fontSize: 12 }}
+      onChange={(e) => onSwitch(e.target.value)}
+    >
+      {hosts.map((host) => (
+        <option key={host.id} value={host.id}>{host.label} ({host.profile.hostId})</option>
+      ))}
+    </select>
+  );
+}
+
+function AmbiguousHostPicker({ ambiguous, onPick }: {
+  ambiguous: AmbiguousDeepLink;
+  onPick: (entryId: string) => void;
+}) {
+  return (
+    <div className="card" style={{ borderColor: 'var(--warn)', padding: '8px 12px', display: 'flex', flexDirection: 'column', gap: 8 }}>
+      <div style={{ fontSize: 13 }}>检测到多个主机，请选择要打开的主机（需手动确认，不会自动审批）</div>
+      <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+        {ambiguous.candidates.map((host) => (
+          <button key={host.id} className="btn" onClick={() => onPick(host.id)}>
+            {host.label} ({host.profile.hostId})
+          </button>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+interface AppViewProps {
   tab: Tab;
   setTab: (tab: Tab) => void;
   title: string;
@@ -202,7 +353,16 @@ function AppView(props: {
   onResetKeys: () => void;
   transport: RemoteTransport | null;
   onNotice: (notice: string) => void;
-}) {
+  hostBook: HostProfileBook;
+  highlightedApprovalId: string | null;
+  ambiguousDeepLink: AmbiguousDeepLink | null;
+  onPickAmbiguousHost: (entryId: string) => void;
+  onSwitchHost: (entryId: string) => void;
+  onRemoveHost: (entryId: string) => void;
+  onAddHost: () => void;
+}
+
+function AppView(props: AppViewProps) {
   const { tab, setTab, title, connState, notice, feed, approvalsCount } = props;
   return (
     <div className="app-shell">
@@ -211,17 +371,22 @@ function AppView(props: {
           <strong style={{ fontSize: 16 }}>SynodX Remote</strong>
           <div style={{ fontSize: 11, color: 'var(--muted)' }}>{title}</div>
         </div>
-        <span className="badge">
-          <span style={{ color: connState.connected && connState.hostOnline ? 'var(--success)' : 'var(--warn)' }}>●</span>
-          {connState.note}
-        </span>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+          <TopbarHostSwitcher hosts={props.hostBook.hosts} activeId={props.hostBook.activeId} onSwitch={props.onSwitchHost} />
+          <span className="badge">
+            <span style={{ color: connState.connected && connState.hostOnline ? 'var(--success)' : 'var(--warn)' }}>●</span>
+            {connState.note}
+          </span>
+        </div>
       </header>
-
       <main style={{ padding: 14, display: 'flex', flexDirection: 'column', gap: 12 }}>
         {notice && (
           <div className="card" style={{ borderColor: 'var(--accent)', padding: '8px 12px', fontSize: 13 }}>
             {notice}
           </div>
+        )}
+        {props.ambiguousDeepLink && (
+          <AmbiguousHostPicker ambiguous={props.ambiguousDeepLink} onPick={props.onPickAmbiguousHost} />
         )}
         {tab === 'feed' && (
           <FeedPanel feed={feed} approvalsCount={approvalsCount} onRefresh={props.onRefresh} />
@@ -229,6 +394,7 @@ function AppView(props: {
         {tab === 'approvals' && (
           <ApprovalsPanel
             approvals={feed?.pending_approvals ?? []}
+            highlightedApprovalId={props.highlightedApprovalId}
             onDecision={props.onDecision}
           />
         )}
@@ -236,17 +402,20 @@ function AppView(props: {
           <ConnectPanel
             draft={props.draft}
             deviceKey={props.deviceKey}
+            savedHosts={props.hostBook.hosts}
+            activeHostId={props.hostBook.activeId}
             onDraftChange={props.onDraftChange}
             onApply={props.onApply}
             onImportPairing={props.onImportPairing}
             onCopyPublicKey={props.onCopyPublicKey}
             onResetKeys={props.onResetKeys}
+            onSwitchHost={props.onSwitchHost}
+            onRemoveHost={props.onRemoveHost}
+            onAddHost={props.onAddHost}
           />
         )}
       </main>
-
       <VoiceBar transport={props.transport} projectId={feed?.project_id ?? 'default'} onDispatched={props.onNotice} />
-
       <nav className="bottom-nav">
         <div className="bottom-nav-inner">
           <button className={`nav-tab ${tab === 'feed' ? 'active' : ''}`} onClick={() => setTab('feed')}>进度</button>
@@ -262,6 +431,7 @@ function AppView(props: {
 
 function useConnectionSession(
   profile: ConnectionProfile | null,
+  activeProjectId: string | null,
   setTab: (tab: Tab) => void,
   setDraft: (profile: ConnectionProfile | null) => void,
 ) {
@@ -274,12 +444,13 @@ function useConnectionSession(
   const refreshFeed = async (
     active: RemoteTransport | null = transport,
     gen = generationRef.current.current(),
+    projectId: string | null = activeProjectId,
   ) => {
     if (!active) return;
     await runGuardedFeedRefresh<MobileFeedSnapshot>(
       generationRef.current,
       gen,
-      () => active.request<MobileFeedSnapshot>('GET', '/api/v1/mobile/feed'),
+      () => active.request<MobileFeedSnapshot>('GET', '/api/v1/mobile/feed', projectQueryFor(projectId)),
       (body) => setFeed(body),
       (err) => setNotice(err instanceof Error ? err.message : '拉取进度失败'),
     );
@@ -318,19 +489,23 @@ function useConnectionSession(
       setTransport(null);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [profile]);
+  }, [profile, activeProjectId]);
 
   const handleDecision = async (item: MobileApprovalItem, decision: 'approve' | 'reject') => {
     const active = transport;
     if (!active) return;
+    if (!canSubmitDecisionForProject(activeProjectId, feed)) {
+      setNotice('项目不匹配，已阻止审批');
+      return;
+    }
     const req = buildApprovalRequest(item, decision, feed?.inbox_revision ?? 1, `pwa-${item.id}-${Date.now()}`);
     if (!req) return;
     const gen = generationRef.current.current();
     try {
-      const res = await active.request(req.method, req.path, { body: req.body });
+      const res = await active.request(req.method, req.path, decisionRequestOptions(activeProjectId, req.body));
       if (!generationRef.current.isCurrent(gen)) return;
       setNotice(res.status === 200 ? `已提交：${decision === 'approve' ? '批准' : '打回'}` : `审批失败 (${res.status})`);
-      await refreshFeed(active, gen);
+      await refreshFeed(active, gen, activeProjectId);
     } catch (err) {
       if (generationRef.current.isCurrent(gen)) {
         setNotice(err instanceof Error ? err.message : '审批失败');
@@ -341,16 +516,31 @@ function useConnectionSession(
   return { transport, connState, feed, notice, setNotice, generationRef, refreshFeed, handleDecision };
 }
 
-function useDeviceBootstrap(args: {
+interface DeviceBootstrapArgs {
+  setHostBook: (book: HostProfileBook) => void;
   setProfile: (profile: ConnectionProfile | null) => void;
   setDraft: (profile: ConnectionProfile | null) => void;
   setTab: (tab: Tab) => void;
   setNotice: (notice: string | null) => void;
-}): {
+  setActiveProjectId: (projectId: string | null) => void;
+  setHighlightedApprovalId: (id: string | null) => void;
+  setAmbiguousDeepLink: (deepLink: AmbiguousDeepLink | null) => void;
+}
+
+function useDeviceBootstrap(args: DeviceBootstrapArgs): {
   deviceKeys: ExportedX25519KeyPair | null;
   setDeviceKeys: (keys: ExportedX25519KeyPair) => void;
 } {
-  const { setProfile, setDraft, setTab, setNotice } = args;
+  const {
+    setHostBook,
+    setProfile,
+    setDraft,
+    setTab,
+    setNotice,
+    setActiveProjectId,
+    setHighlightedApprovalId,
+    setAmbiguousDeepLink,
+  } = args;
   const [deviceKeys, setDeviceKeys] = useState<ExportedX25519KeyPair | null>(null);
   const pairingRef = useRef<ConsumePairingHashResult | null>(null);
   const bootGenRef = useRef(0);
@@ -359,8 +549,8 @@ function useDeviceBootstrap(args: {
     let alive = true;
     const bootGen = ++bootGenRef.current;
     if (pairingRef.current === null) {
-      pairingRef.current = typeof window !== 'undefined'
-        ? consumePairingHash(window.location, (url) => window.history.replaceState(null, '', url))
+      pairingRef.current = typeof window !== 'undefined' && window.location
+        ? consumePairingHash(window.location, (url) => window.history?.replaceState?.(null, '', url))
         : { found: false };
     }
     const pairing = pairingRef.current;
@@ -376,12 +566,18 @@ function useDeviceBootstrap(args: {
       }
       if (!alive || bootGenRef.current !== bootGen) return;
       setDeviceKeys(keys);
-      const saved = loadSavedProfile();
-      if (saved) {
-        const reconciled = reconcileProfileWithDeviceKeys(saved, keys);
-        if (reconciled !== saved) {
-          saveProfile(reconciled);
-          setProfile(reconciled);
+      const book = loadHostProfileBook();
+      const active = getActiveHostProfile(book);
+      if (active) {
+        const reconciled = reconcileProfileWithDeviceKeys(active, keys);
+        if (reconciled !== active) {
+          try {
+            const nextBook = upsertHostProfile(book, reconciled);
+            setHostBook(nextBook);
+            setProfile(reconciled);
+          } catch {
+            if (alive) setNotice('保存主机配置失败：本地存储不可用');
+          }
         }
       } else {
         const created = bindProfileToDeviceKeys(await createDefaultProfile(), keys);
@@ -389,11 +585,15 @@ function useDeviceBootstrap(args: {
       }
       if (!pendingBundle) return;
       try {
-        const imported = await importPairingBundle(pendingBundle, keys, loadSavedProfile());
+        const imported = await importPairingBundle(pendingBundle, keys, getActiveHostProfile(loadHostProfileBook()));
         if (!alive || bootGenRef.current !== bootGen) return;
-        saveProfile(imported);
+        const nextBook = upsertHostProfile(loadHostProfileBook(), imported);
+        setHostBook(nextBook);
         setProfile(imported);
         setDraft(imported);
+        setActiveProjectId(null);
+        setHighlightedApprovalId(null);
+        setAmbiguousDeepLink(null);
         setTab('feed');
         setNotice('已通过配对链接导入配置');
       } catch (err) {
@@ -406,30 +606,73 @@ function useDeviceBootstrap(args: {
       alive = false;
       bootGenRef.current += 1;
     };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   return { deviceKeys, setDeviceKeys };
 }
 
-function useProfileActions(args: {
+interface ProfileActionsArgs {
   draft: ConnectionProfile | null;
   deviceKeys: ExportedX25519KeyPair | null;
   generationRef: { current: ProfileGenerationGuard };
+  hostBook: HostProfileBook;
   setDeviceKeys: (keys: ExportedX25519KeyPair) => void;
+  setHostBook: (book: HostProfileBook) => void;
   setProfile: (profile: ConnectionProfile | null) => void;
   setDraft: (profile: ConnectionProfile | null) => void;
   setTab: (tab: Tab) => void;
   setNotice: (notice: string | null) => void;
-}) {
-  const { draft, deviceKeys, generationRef, setDeviceKeys, setProfile, setDraft, setTab, setNotice } = args;
+  setActiveProjectId: (projectId: string | null) => void;
+  setHighlightedApprovalId: (id: string | null) => void;
+  setAmbiguousDeepLink: (deepLink: AmbiguousDeepLink | null) => void;
+}
+
+function copyDevicePublicKey(deviceKeys: ExportedX25519KeyPair | null, setNotice: (notice: string | null) => void) {
+  const key = deviceKeys?.publicKey;
+  if (!key) return;
+  const clipboard = typeof navigator !== 'undefined' ? navigator.clipboard : undefined;
+  if (!clipboard) {
+    setNotice('当前环境不支持自动复制，请手动复制公钥');
+    return;
+  }
+  void clipboard.writeText(key)
+    .then(() => setNotice('设备公钥已复制'))
+    .catch(() => setNotice('复制失败，请手动复制公钥'));
+}
+
+function useProfileActions(args: ProfileActionsArgs) {
+  const {
+    draft,
+    deviceKeys,
+    generationRef,
+    hostBook,
+    setDeviceKeys,
+    setHostBook,
+    setProfile,
+    setDraft,
+    setTab,
+    setNotice,
+    setActiveProjectId,
+    setHighlightedApprovalId,
+    setAmbiguousDeepLink,
+  } = args;
+
+  const clearDeepLinkScope = () => {
+    setActiveProjectId(null);
+    setHighlightedApprovalId(null);
+    setAmbiguousDeepLink(null);
+  };
 
   const applyDraft = () => {
     if (!draft) return;
     try {
       const next = prepareProfileForSave(draft, deviceKeys);
-      saveProfile(next);
+      const nextBook = upsertHostProfile(hostBook, next);
+      setHostBook(nextBook);
       setProfile(next);
       setDraft(next);
+      clearDeepLinkScope();
       setTab('feed');
       setNotice('连接配置已保存');
     } catch {
@@ -449,11 +692,14 @@ function useProfileActions(args: {
     }
     const gen = generationRef.current.current();
     try {
-      const next = await importPairingBundle(parsed.bundle, deviceKeys, loadSavedProfile());
+      const existing = getActiveHostProfile(loadHostProfileBook());
+      const next = await importPairingBundle(parsed.bundle, deviceKeys, existing);
       if (!generationRef.current.isCurrent(gen)) return;
-      saveProfile(next);
+      const nextBook = upsertHostProfile(loadHostProfileBook(), next);
+      setHostBook(nextBook);
       setProfile(next);
       setDraft(next);
+      clearDeepLinkScope();
       setTab('feed');
       setNotice('已通过配对链接导入配置');
     } catch (err) {
@@ -469,48 +715,246 @@ function useProfileActions(args: {
       setDeviceKeys(nextKeys);
       setDraft(nextDraft);
       setProfile(null);
+      setHostBook(loadHostProfileBook());
+      clearDeepLinkScope();
       setNotice('已重置本机密钥，请重新配对');
     } catch {
       setNotice('重置密钥失败：本地存储不可用，已保留现有配置');
     }
   };
 
-  const copyDevicePublicKey = () => {
-    const key = deviceKeys?.publicKey;
-    if (!key) return;
-    const clipboard = typeof navigator !== 'undefined' ? navigator.clipboard : undefined;
-    if (!clipboard) {
-      setNotice('当前环境不支持自动复制，请手动复制公钥');
+  const addHostDraft = () => {
+    if (!deviceKeys) {
+      setNotice('设备密钥尚未就绪');
       return;
     }
-    void clipboard.writeText(key)
-      .then(() => setNotice('设备公钥已复制'))
-      .catch(() => setNotice('复制失败，请手动复制公钥'));
+    setDraft(buildDefaultProfileForKeys(deviceKeys));
+    setTab('connect');
+    setNotice('请填写新主机配置后保存');
   };
 
-  return { applyDraft, importPairingInput, resetDeviceKeys, copyDevicePublicKey };
+  return {
+    applyDraft,
+    importPairingInput,
+    resetDeviceKeys,
+    addHostDraft,
+    copyDevicePublicKey: () => copyDevicePublicKey(deviceKeys, setNotice),
+  };
+}
+
+interface HostControlsArgs {
+  hostBook: HostProfileBook;
+  ambiguousDeepLink: AmbiguousDeepLink | null;
+  deviceKeys: ExportedX25519KeyPair | null;
+  setHostBook: (book: HostProfileBook) => void;
+  setProfile: (profile: ConnectionProfile | null) => void;
+  setDraft: (profile: ConnectionProfile | null) => void;
+  setTab: (tab: Tab) => void;
+  setNotice: (notice: string | null) => void;
+  setActiveProjectId: (projectId: string | null) => void;
+  setHighlightedApprovalId: (id: string | null) => void;
+  setAmbiguousDeepLink: (deepLink: AmbiguousDeepLink | null) => void;
+}
+
+function useHostBookControls(args: HostControlsArgs) {
+  const {
+    hostBook,
+    ambiguousDeepLink,
+    deviceKeys,
+    setHostBook,
+    setProfile,
+    setDraft,
+    setTab,
+    setNotice,
+    setActiveProjectId,
+    setHighlightedApprovalId,
+    setAmbiguousDeepLink,
+  } = args;
+
+  const switchHost = (entryId: string) => {
+    try {
+      const nextBook = switchActiveHost(hostBook, entryId);
+      const nextProfile = getActiveHostProfile(nextBook);
+      setHostBook(nextBook);
+      setProfile(nextProfile);
+      setDraft(nextProfile);
+      setActiveProjectId(null);
+      setHighlightedApprovalId(null);
+      setAmbiguousDeepLink(null);
+      const entry = nextBook.hosts.find((host) => host.id === entryId);
+      setNotice(`已切换到主机：${entry?.label ?? entryId}`);
+    } catch {
+      setNotice('切换主机失败：本地存储不可用');
+    }
+  };
+
+  const removeHost = (entryId: string) => {
+    try {
+      const nextBook = removeHostProfile(hostBook, entryId);
+      const nextProfile = getActiveHostProfile(nextBook);
+      setHostBook(nextBook);
+      setProfile(nextProfile);
+      setDraft(nextProfile ?? (deviceKeys ? buildDefaultProfileForKeys(deviceKeys) : null));
+      setActiveProjectId(null);
+      setHighlightedApprovalId(null);
+      setAmbiguousDeepLink(null);
+      setNotice('已移除已保存主机');
+    } catch {
+      setNotice('移除主机失败：本地存储不可用');
+    }
+  };
+
+  const pickAmbiguousHost = (entryId: string) => {
+    try {
+      const nextBook = switchActiveHost(hostBook, entryId);
+      const nextProfile = getActiveHostProfile(nextBook);
+      setHostBook(nextBook);
+      setProfile(nextProfile);
+      setDraft(nextProfile);
+      setActiveProjectId(ambiguousDeepLink?.projectId ?? null);
+      setHighlightedApprovalId(ambiguousDeepLink?.targetId ?? null);
+      setAmbiguousDeepLink(null);
+      if (ambiguousDeepLink) setTab(ambiguousDeepLink.tab);
+      setNotice('已选择主机，请手动确认审批');
+    } catch {
+      setNotice('切换主机失败：本地存储不可用');
+    }
+  };
+
+  return { switchHost, removeHost, pickAmbiguousHost };
+}
+
+interface DeepLinkRoutingArgs {
+  hostBook: HostProfileBook;
+  setHostBook: (book: HostProfileBook) => void;
+  setProfile: (profile: ConnectionProfile | null) => void;
+  setDraft: (profile: ConnectionProfile | null) => void;
+  setTab: (tab: Tab) => void;
+  setNotice: (notice: string | null) => void;
+  setActiveProjectId: (projectId: string | null) => void;
+  setHighlightedApprovalId: (id: string | null) => void;
+  setAmbiguousDeepLink: (deepLink: AmbiguousDeepLink | null) => void;
+}
+
+function useDeepLinkRouting(args: DeepLinkRoutingArgs) {
+  const {
+    hostBook,
+    setHostBook,
+    setProfile,
+    setDraft,
+    setTab,
+    setNotice,
+    setActiveProjectId,
+    setHighlightedApprovalId,
+    setAmbiguousDeepLink,
+  } = args;
+  const processedRef = useRef(false);
+
+  useEffect(() => {
+    if (processedRef.current) return;
+    processedRef.current = true;
+    if (typeof window === 'undefined' || !window.location) return;
+    const rawHash = window.location.hash ?? '';
+    if (rawHash.trim().startsWith('#pair=')) return;
+    const route = parseDeepLinkHash(rawHash);
+    if (!route) return;
+    const resolved = resolveDeepLinkForHostBook(route, hostBook);
+    if (resolved.kind === 'switch_and_highlight') {
+      try {
+        const nextBook = switchActiveHost(hostBook, resolved.entryId);
+        const nextProfile = getActiveHostProfile(nextBook);
+        setHostBook(nextBook);
+        setProfile(nextProfile);
+        setDraft(nextProfile);
+      } catch {
+        setNotice('切换主机失败：本地存储不可用');
+        return;
+      }
+      setActiveProjectId(resolved.projectId ?? null);
+      setHighlightedApprovalId(resolved.targetId ?? null);
+      setAmbiguousDeepLink(null);
+      setTab(resolved.tab);
+      return;
+    }
+    if (resolved.kind === 'host_not_found') {
+      setNotice(`未找到目标主机：${resolved.hostId}`);
+      return;
+    }
+    if (resolved.kind === 'ambiguous_host') {
+      setAmbiguousDeepLink(resolved);
+      setActiveProjectId(resolved.projectId ?? null);
+      setHighlightedApprovalId(resolved.targetId ?? null);
+      setTab(resolved.tab);
+      setNotice('检测到多个主机，请选择要打开的主机');
+      return;
+    }
+    setAmbiguousDeepLink(null);
+    setActiveProjectId(resolved.projectId ?? null);
+    setHighlightedApprovalId(resolved.targetId ?? null);
+    setTab(resolved.tab);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 }
 
 export function App() {
+  const initialBookRef = useRef<HostProfileBook | null>(null);
+  if (initialBookRef.current === null) initialBookRef.current = loadHostProfileBook();
   const [tab, setTab] = useState<Tab>('feed');
-  const [profile, setProfile] = useState<ConnectionProfile | null>(() => loadSavedProfile());
+  const [hostBook, setHostBook] = useState<HostProfileBook>(initialBookRef.current);
+  const [profile, setProfile] = useState<ConnectionProfile | null>(() => getActiveHostProfile(initialBookRef.current!));
   const [draft, setDraft] = useState<ConnectionProfile | null>(null);
-  const session = useConnectionSession(profile, setTab, setDraft);
+  const [activeProjectId, setActiveProjectId] = useState<string | null>(null);
+  const [highlightedApprovalId, setHighlightedApprovalId] = useState<string | null>(null);
+  const [ambiguousDeepLink, setAmbiguousDeepLink] = useState<AmbiguousDeepLink | null>(null);
+  const session = useConnectionSession(profile, activeProjectId, setTab, setDraft);
   const bootstrap = useDeviceBootstrap({
+    setHostBook,
     setProfile,
     setDraft,
     setTab,
     setNotice: session.setNotice,
+    setActiveProjectId,
+    setHighlightedApprovalId,
+    setAmbiguousDeepLink,
   });
   const actions = useProfileActions({
     draft,
     deviceKeys: bootstrap.deviceKeys,
     generationRef: session.generationRef,
+    hostBook,
     setDeviceKeys: bootstrap.setDeviceKeys,
+    setHostBook,
     setProfile,
     setDraft,
     setTab,
     setNotice: session.setNotice,
+    setActiveProjectId,
+    setHighlightedApprovalId,
+    setAmbiguousDeepLink,
+  });
+  const controls = useHostBookControls({
+    hostBook,
+    ambiguousDeepLink,
+    deviceKeys: bootstrap.deviceKeys,
+    setHostBook,
+    setProfile,
+    setDraft,
+    setTab,
+    setNotice: session.setNotice,
+    setActiveProjectId,
+    setHighlightedApprovalId,
+    setAmbiguousDeepLink,
+  });
+  useDeepLinkRouting({
+    hostBook,
+    setHostBook,
+    setProfile,
+    setDraft,
+    setTab,
+    setNotice: session.setNotice,
+    setActiveProjectId,
+    setHighlightedApprovalId,
+    setAmbiguousDeepLink,
   });
   return (
     <AppView
@@ -532,6 +976,13 @@ export function App() {
       onResetKeys={() => void actions.resetDeviceKeys()}
       transport={session.transport}
       onNotice={session.setNotice}
+      hostBook={hostBook}
+      highlightedApprovalId={highlightedApprovalId}
+      ambiguousDeepLink={ambiguousDeepLink}
+      onPickAmbiguousHost={controls.pickAmbiguousHost}
+      onSwitchHost={controls.switchHost}
+      onRemoveHost={controls.removeHost}
+      onAddHost={actions.addHostDraft}
     />
   );
 }

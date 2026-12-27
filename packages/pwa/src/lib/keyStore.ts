@@ -1,4 +1,5 @@
 import { generateX25519KeyPair, type ExportedX25519KeyPair } from '@synodx/protocol';
+import { clearHostProfileBook } from './hostProfiles.js';
 import type { ConnectionProfile, LockManagerLike } from './transport.js';
 
 export type StorageLike = Pick<Storage, 'getItem' | 'setItem' | 'removeItem'>;
@@ -182,7 +183,7 @@ export async function executeResetDeviceKeys(
   options: { storage?: StorageLike; locks?: LockManagerLike } = {},
 ): Promise<{ nextKeys: ExportedX25519KeyPair; nextDraft: ConnectionProfile }> {
   const nextKeys = await rotateDeviceKeyPair(options.storage, options.locks);
-  clearProfile(options.storage);
+  clearHostProfileBook(options.storage);
   return { nextKeys, nextDraft: buildDefaultProfileForKeys(nextKeys) };
 }
 
