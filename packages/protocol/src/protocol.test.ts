@@ -5,6 +5,7 @@ import {
   generateX25519KeyPair,
   mintRelayTicket,
   sanitizeNotifySummary,
+  toBase64,
   verifyRelayTicket,
 } from './index.js';
 
@@ -78,5 +79,33 @@ describe('@synodx/protocol E2EE', () => {
     expect(clean.summary).not.toContain('abc1234567890');
     expect(clean.summary).not.toContain('const x = 1');
     expect(clean.deep_link_fragment).toBe('#/feed');
+  });
+});
+
+describe('@synodx/protocol RFC 4648 standard Base64', () => {
+  it('emits +, /, and = padding without URL-safe substitutions', () => {
+    const withSlashAndPadding = new Uint8Array([0xfb, 0xff, 0xfe, 0xfe, 0x01]);
+    const encoded = toBase64(withSlashAndPadding);
+    expect(encoded).toBe('+//+/gE=');
+    expect(encoded).toContain('+');
+    expect(encoded).toContain('/');
+    expect(encoded).toContain('=');
+    expect(encoded).not.toMatch(/[-_]/);
+
+    const withDoublePadding = toBase64(new Uint8Array([0xfb, 0xff, 0xfe, 0x01]));
+    expect(withDoublePadding).toBe('+//+AQ==');
+    expect(withDoublePadding).not.toMatch(/[-_]/);
+
+    expect(toBase64(new Uint8Array())).toBe('');
+    for (const bytes of [
+      new Uint8Array([0x00]),
+      new Uint8Array([0x00, 0x00]),
+      withSlashAndPadding,
+      new Uint8Array([0xfb, 0xff, 0xfe, 0x01]),
+    ]) {
+      const out = toBase64(bytes);
+      expect(out).toMatch(/^[A-Za-z0-9+/]*={0,2}$/);
+      expect(atob(out).length).toBe(bytes.length);
+    }
   });
 });
