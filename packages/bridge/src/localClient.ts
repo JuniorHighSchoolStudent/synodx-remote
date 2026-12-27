@@ -1,5 +1,6 @@
 import type { RpcRequestEnvelope, RpcResponseEnvelope } from '@synodx/protocol';
 import { RPC_SCHEMA } from '@synodx/protocol';
+import { fetchAggregatedMobileFeed, type AdapterFetchJson } from './mobileFeedAdapter.js';
 
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);
 
@@ -24,13 +25,74 @@ export function validateRpcApiPath(apiPath: string): string {
   return apiPath;
 }
 
+export interface LoopbackClientOptions {
+  fetchFn?: typeof fetch;
+  hostId?: string;
+  getLatestCursor?: () => string;
+}
+
+export interface JsonFetchResult {
+  status: number;
+  body: unknown;
+}
+
+/** Shared loopback + redirect:'error' + device-token GET for the mobile feed adapter. */
+export function createLoopbackFetchJson(
+  baseUrl: string,
+  deviceToken: string,
+  fetchImpl: typeof fetch,
+): AdapterFetchJson {
+  const base = assertLoopbackBaseUrl(baseUrl);
+  return async (path, query) => {
+    const target = new URL(validateRpcApiPath(path), base);
+    if (query) {
+      for (const [k, v] of Object.entries(query)) {
+        if (typeof v === 'string') target.searchParams.set(k, v);
+      }
+    }
+    return fetchJsonResponse(target.toString(), {
+      method: 'GET',
+      headers: { Authorization: `Bearer ${deviceToken}`, Accept: 'application/json' },
+      redirect: 'error',
+    }, fetchImpl);
+  };
+}
+
+export async function fetchJsonResponse(
+  url: string,
+  init: RequestInit,
+  fetchImpl: typeof fetch,
+): Promise<JsonFetchResult> {
+  const response = await fetchImpl(url, init);
+  if (response.status >= 300 && response.status < 400) {
+    throw new Error('local_redirect_rejected');
+  }
+  const text = await response.text();
+  let body: unknown = null;
+  try {
+    body = text ? JSON.parse(text) : null;
+  } catch {
+    body = { raw: text.slice(0, 1024) };
+  }
+  return { status: response.status, body };
+}
+
 export class LoopbackSynodxClient {
   private readonly baseUrl: URL;
   private readonly fetchImpl: typeof fetch;
+  private readonly hostId: string;
+  private readonly getLatestCursor?: () => string;
 
-  constructor(localBaseUrl: string, fetchFn?: typeof fetch) {
+  constructor(localBaseUrl: string, fetchFnOrOptions?: typeof fetch | LoopbackClientOptions) {
     this.baseUrl = assertLoopbackBaseUrl(localBaseUrl);
-    this.fetchImpl = fetchFn ?? globalThis.fetch;
+    if (typeof fetchFnOrOptions === 'function') {
+      this.fetchImpl = fetchFnOrOptions;
+      this.hostId = 'local-host';
+    } else {
+      this.fetchImpl = fetchFnOrOptions?.fetchFn ?? globalThis.fetch;
+      this.hostId = fetchFnOrOptions?.hostId ?? 'local-host';
+      this.getLatestCursor = fetchFnOrOptions?.getLatestCursor;
+    }
   }
 
   async executeRpc(req: RpcRequestEnvelope, deviceToken: string): Promise<RpcResponseEnvelope> {
@@ -40,31 +102,15 @@ export class LoopbackSynodxClient {
     } catch {
       return { schema: RPC_SCHEMA, kind: 'res', req_id: req.req_id, status: 403, body: { error: 'rpc_path_not_allowed' } };
     }
-    const target = new URL(safePath, this.baseUrl);
-    if (req.query) {
-      for (const [k, v] of Object.entries(req.query)) {
-        if (typeof v === 'string') target.searchParams.set(k, v);
-      }
-    }
     const headers: Record<string, string> = {
       Authorization: `Bearer ${deviceToken}`,
       Accept: 'application/json',
     };
-    const init: RequestInit = { method: req.method, headers };
-    if (req.method === 'POST') {
-      headers['Content-Type'] = 'application/json';
-      init.body = JSON.stringify(req.body ?? {});
-    }
     try {
-      const response = await this.fetchImpl(target.toString(), init);
-      const text = await response.text();
-      let parsed: unknown = null;
-      try {
-        parsed = text ? JSON.parse(text) : null;
-      } catch {
-        parsed = { raw: text.slice(0, 1024) };
-      }
-      return { schema: RPC_SCHEMA, kind: 'res', req_id: req.req_id, status: response.status, body: parsed };
+      const result = req.method === 'GET' && safePath === '/api/v1/mobile/feed'
+        ? await this.executeMobileFeed(req, deviceToken, headers)
+        : await this.executeDirect(req, safePath, headers);
+      return { schema: RPC_SCHEMA, kind: 'res', req_id: req.req_id, status: result.status, body: result.body };
     } catch (err) {
       return {
         schema: RPC_SCHEMA,
@@ -74,5 +120,47 @@ export class LoopbackSynodxClient {
         body: { error: 'local_synodx_unreachable', detail: err instanceof Error ? err.message : 'fetch_failed' },
       };
     }
+  }
+
+  private buildTarget(safePath: string, query?: Record<string, string>): string {
+    const target = new URL(safePath, this.baseUrl);
+    if (query) {
+      for (const [k, v] of Object.entries(query)) {
+        if (typeof v === 'string') target.searchParams.set(k, v);
+      }
+    }
+    return target.toString();
+  }
+
+  private async executeDirect(
+    req: RpcRequestEnvelope,
+    safePath: string,
+    headers: Record<string, string>,
+  ): Promise<JsonFetchResult> {
+    const init: RequestInit = { method: req.method, headers, redirect: 'error' };
+    if (req.method === 'POST') {
+      headers['Content-Type'] = 'application/json';
+      init.body = JSON.stringify(req.body ?? {});
+    }
+    return fetchJsonResponse(this.buildTarget(safePath, req.query), init, this.fetchImpl);
+  }
+
+  private async executeMobileFeed(
+    req: RpcRequestEnvelope,
+    deviceToken: string,
+    headers: Record<string, string>,
+  ): Promise<JsonFetchResult> {
+    const upstream = await fetchJsonResponse(
+      this.buildTarget('/api/v1/mobile/feed', req.query),
+      { method: 'GET', headers, redirect: 'error' },
+      this.fetchImpl,
+    );
+    if (upstream.status !== 404) return upstream;
+    return fetchAggregatedMobileFeed({
+      fetchJson: createLoopbackFetchJson(this.baseUrl.toString(), deviceToken, this.fetchImpl),
+      hostId: this.hostId,
+      projectId: req.query?.project ?? '',
+      latestCursor: this.getLatestCursor?.() ?? '',
+    });
   }
 }
