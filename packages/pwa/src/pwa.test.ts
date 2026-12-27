@@ -555,10 +555,85 @@ describe('fail-closed device identity storage', () => {
     const originalProfile = makeProfile();
     saveProfile(originalProfile, storage);
 
-    const nextKeys = await executeResetDeviceKeys({ storage });
+    const { nextKeys, nextDraft } = await executeResetDeviceKeys({ storage });
     expect(nextKeys.publicKey).not.toBe(originalKeys.publicKey);
     expect(JSON.parse(storage.getItem(DEVICE_KEY)!)).toEqual(nextKeys);
     expect(storage.getItem(PROFILE_KEY)).toBeNull();
+    expect(nextDraft.clientPrivateKeyPkcs8).toBe(nextKeys.privateKeyPkcs8);
+    expect(nextDraft.clientPublicKey).toBe(nextKeys.publicKey);
+  });
+
+  it('resets a paired profile to a clean rotated-key draft that survives save and reload', async () => {
+    const oldKeys = await generateX25519KeyPair();
+    const oldProfile = makeProfile({
+      hostId: 'old-host',
+      deviceId: 'old-dev',
+      relayTicket: 'old.ticket',
+      clientPrivateKeyPkcs8: oldKeys.privateKeyPkcs8,
+      clientPublicKey: oldKeys.publicKey,
+    });
+    const storage = createMemoryStorage({
+      [DEVICE_KEY]: JSON.stringify(oldKeys),
+      [PROFILE_KEY]: JSON.stringify(oldProfile),
+    });
+    const locks = createSerialLockManager();
+
+    const { nextKeys, nextDraft } = await executeResetDeviceKeys({ storage, locks });
+    expect(nextDraft.clientPrivateKeyPkcs8).toBe(nextKeys.privateKeyPkcs8);
+    expect(nextDraft.clientPublicKey).toBe(nextKeys.publicKey);
+    expect(nextDraft.relayTicket).toBe('');
+    expect(nextDraft.clientPrivateKeyPkcs8).not.toBe(oldKeys.privateKeyPkcs8);
+    expect(nextDraft.hostId).toBe('pc-home');
+    expect(nextDraft.deviceId).toBe('');
+    expect(nextDraft.mode).toBe('relay_e2ee');
+    expect(nextDraft.keyEpoch).toBe(1);
+    expect(nextDraft.hostPublicKey).toBe('');
+    expect(nextDraft.directToken).toBe('');
+    expect(nextDraft.directBaseUrl).toBe('http://127.0.0.1:8765');
+    expect(storage.getItem(PROFILE_KEY)).toBeNull();
+
+    const saved = prepareProfileForSave(nextDraft, nextKeys);
+    saveProfile(saved, storage);
+    const reloaded = loadSavedProfile(storage)!;
+    expect(reloaded.clientPrivateKeyPkcs8).toBe(nextKeys.privateKeyPkcs8);
+    expect(reloaded.clientPublicKey).toBe(nextKeys.publicKey);
+    expect(reloaded.clientPrivateKeyPkcs8).not.toBe(oldKeys.privateKeyPkcs8);
+    expect(reloaded.relayTicket).toBe('');
+    expect(reloaded.hostId).toBe('pc-home');
+    expect(reloaded.deviceId).toBe('');
+  });
+
+  it('fails closed when window.localStorage getter throws and never returns unpersisted keys', async () => {
+    const originalWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
+    const mockWindow: Record<string, unknown> = {};
+    Object.defineProperty(mockWindow, 'localStorage', {
+      get() {
+        throw new Error('SecurityError: storage denied');
+      },
+    });
+    try {
+      Object.defineProperty(globalThis, 'window', {
+        value: mockWindow,
+        configurable: true,
+        writable: true,
+      });
+      expect(() => loadSavedProfile()).not.toThrow();
+      expect(loadSavedProfile()).toBeNull();
+      await expectIdentityError(loadOrCreateDeviceKeyPair(), 'device_identity_storage_unavailable');
+      const err = await loadOrCreateDeviceKeyPair().then(
+        () => null,
+        (reason: unknown) => reason,
+      );
+      expect(err).toBeInstanceOf(DeviceIdentityStorageError);
+      expect((err as DeviceIdentityStorageError).code).toBe('device_identity_storage_error');
+      expect((err as DeviceIdentityStorageError).message).toBe('device_identity_storage_unavailable');
+    } finally {
+      if (originalWindow) {
+        Object.defineProperty(globalThis, 'window', originalWindow);
+      } else {
+        delete (globalThis as { window?: unknown }).window;
+      }
+    }
   });
 });
 

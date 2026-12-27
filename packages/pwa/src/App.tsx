@@ -425,12 +425,16 @@ function useProfileActions(args: {
 
   const applyDraft = () => {
     if (!draft) return;
-    const next = prepareProfileForSave(draft, deviceKeys);
-    saveProfile(next);
-    setProfile(next);
-    setDraft(next);
-    setTab('feed');
-    setNotice('连接配置已保存');
+    try {
+      const next = prepareProfileForSave(draft, deviceKeys);
+      saveProfile(next);
+      setProfile(next);
+      setDraft(next);
+      setTab('feed');
+      setNotice('连接配置已保存');
+    } catch {
+      setNotice('保存配置失败：本地存储不可用，已保留现有配置');
+    }
   };
 
   const importPairingInput = async (raw: string) => {
@@ -461,8 +465,9 @@ function useProfileActions(args: {
 
   const resetDeviceKeys = async () => {
     try {
-      const nextKeys = await executeResetDeviceKeys();
+      const { nextKeys, nextDraft } = await executeResetDeviceKeys();
       setDeviceKeys(nextKeys);
+      setDraft(nextDraft);
       setProfile(null);
       setNotice('已重置本机密钥，请重新配对');
     } catch {

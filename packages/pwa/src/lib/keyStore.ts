@@ -33,7 +33,14 @@ const DEVICE_IDENTITY_LOCK_NAME = 'synodx-remote-device-identity';
 const inProcessIdentityLocks = new Map<unknown, Promise<void>>();
 
 export function getDefaultStorage(): StorageLike | null {
-  return typeof window !== 'undefined' && window.localStorage ? window.localStorage : null;
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      return window.localStorage;
+    }
+  } catch {
+    // Storage access denied (e.g. SecurityError in restricted browser context)
+  }
+  return null;
 }
 
 function resolveStorage(storage?: StorageLike | null): StorageLike | null {
@@ -45,9 +52,9 @@ function isValidWatermarkValue(value: unknown): value is number {
 }
 
 export function loadSavedProfile(storage?: StorageLike): ConnectionProfile | null {
-  const target = resolveStorage(storage);
-  if (!target) return null;
   try {
+    const target = resolveStorage(storage);
+    if (!target) return null;
     const raw = target.getItem(STORAGE_KEY);
     if (!raw) return null;
     const parsed = JSON.parse(raw) as unknown;
@@ -69,10 +76,8 @@ export function saveProfile(profile: ConnectionProfile, storage?: StorageLike): 
 }
 
 export function clearProfile(storage?: StorageLike): void {
-  const target = resolveStorage(storage);
-  if (!target) return;
   try {
-    target.removeItem(STORAGE_KEY);
+    resolveStorage(storage)?.removeItem(STORAGE_KEY);
   } catch {
     // Ignore storage failures.
   }
@@ -175,10 +180,10 @@ export async function rotateDeviceKeyPair(
 
 export async function executeResetDeviceKeys(
   options: { storage?: StorageLike; locks?: LockManagerLike } = {},
-): Promise<ExportedX25519KeyPair> {
+): Promise<{ nextKeys: ExportedX25519KeyPair; nextDraft: ConnectionProfile }> {
   const nextKeys = await rotateDeviceKeyPair(options.storage, options.locks);
   clearProfile(options.storage);
-  return nextKeys;
+  return { nextKeys, nextDraft: buildDefaultProfileForKeys(nextKeys) };
 }
 
 export function channelSeqStorageKey(channelKey: string): string {
@@ -240,25 +245,29 @@ export function reserveNextClientSendSeq(channelKey: string, storage?: StorageLi
   return next;
 }
 
-export async function createDefaultProfile(storage?: StorageLike): Promise<ConnectionProfile> {
-  const keys = await loadOrCreateDeviceKeyPair(storage);
+export function buildDefaultProfileForKeys(keys: ExportedX25519KeyPair): ConnectionProfile {
   const loc = typeof window !== 'undefined' && window.location ? window.location : null;
   const proto = loc?.protocol === 'https:' ? 'wss:' : 'ws:';
   const host = loc?.host ?? 'localhost';
-  const origin = loc?.origin ?? 'http://localhost';
+  const origin = loc?.origin ?? 'http://127.0.0.1:8765';
   return {
     mode: 'relay_e2ee',
     hostId: 'pc-home',
     deviceId: '',
+    keyEpoch: 1,
     relayWsUrl: `${proto}//${host}/synodx-relay/ws`,
     relayTicket: '',
     hostPublicKey: '',
     clientPrivateKeyPkcs8: keys.privateKeyPkcs8,
     clientPublicKey: keys.publicKey,
-    keyEpoch: 1,
     directBaseUrl: origin,
     directToken: '',
   };
+}
+
+export async function createDefaultProfile(storage?: StorageLike): Promise<ConnectionProfile> {
+  const keys = await loadOrCreateDeviceKeyPair(storage);
+  return buildDefaultProfileForKeys(keys);
 }
 
 export function reconcileProfileWithDeviceKeys(
