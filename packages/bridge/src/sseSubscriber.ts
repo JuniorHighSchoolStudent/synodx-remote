@@ -64,25 +64,43 @@ export class SseFrameParser {
 
   constructor(private readonly maxEventBytes: number) {}
 
-  push(text: string): SseFrame[] {
+  push(chunk: string): SseFrame[] {
     const frames: SseFrame[] = [];
-    this.lineBuffer += text;
-    let idx: number;
-    while ((idx = this.lineBuffer.indexOf('\n')) >= 0) {
-      const raw = this.lineBuffer.slice(0, idx);
-      this.lineBuffer = this.lineBuffer.slice(idx + 1);
-      const frame = this.processLine(raw.endsWith('\r') ? raw.slice(0, -1) : raw);
-      if (frame) frames.push(frame);
-    }
-    // Hold back a trailing '\r' so a CRLF split across chunks is not measured prematurely.
-    if (!this.discardingLine) {
-      const pending = this.lineBuffer.endsWith('\r') ? this.lineBuffer.slice(0, -1) : this.lineBuffer;
-      if (utf8Bytes(pending) > this.maxEventBytes) {
-        this.discardingLine = true;
-        this.discardingEvent = true;
+    while (chunk.length > 0) {
+      // Handle discarding BEFORE appending anything to lineBuffer: O(1) / 0 retained bytes.
+      if (this.discardingLine) {
+        const nl = chunk.indexOf('\n');
+        if (nl === -1) return frames;
+        this.discardingLine = false;
+        this.lineBuffer = '';
+        chunk = chunk.slice(nl + 1);
+        continue;
+      }
+      const nl = chunk.indexOf('\n');
+      const combined = this.lineBuffer + (nl === -1 ? chunk : chunk.slice(0, nl + 1));
+      // Hold back a trailing '\r' so a CRLF split across chunks is not measured prematurely.
+      let line = nl === -1 ? combined : combined.slice(0, -1);
+      if (line.endsWith('\r')) line = line.slice(0, -1);
+      if (utf8Bytes(line) + (nl === -1 ? 0 : 1) > this.maxEventBytes) {
         this.lineBuffer = '';
         this.reset();
+        this.discardingEvent = true;
+        if (nl === -1) {
+          this.discardingLine = true;
+          return frames;
+        }
+        // The '\n' at nl already terminated the oversized line; discardingEvent stays true.
+        chunk = chunk.slice(nl + 1);
+        continue;
       }
+      if (nl === -1) {
+        this.lineBuffer = combined;
+        return frames;
+      }
+      this.lineBuffer = '';
+      const frame = this.processLine(line);
+      if (frame) frames.push(frame);
+      chunk = chunk.slice(nl + 1);
     }
     return frames;
   }
