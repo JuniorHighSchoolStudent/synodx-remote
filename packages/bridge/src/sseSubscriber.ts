@@ -160,7 +160,8 @@ export class SseFrameParser {
       let finalLine = this.lineBuffer;
       this.lineBuffer = '';
       if (finalLine.endsWith('\r')) finalLine = finalLine.slice(0, -1);
-      this.processLine(finalLine);
+      const tail = this.processLine(finalLine);
+      if (tail) return tail;
       if (this.discardingEvent) {
         this.resetCurrentEvent();
         this.discardingEvent = false;

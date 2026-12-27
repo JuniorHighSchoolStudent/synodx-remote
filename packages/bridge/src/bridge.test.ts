@@ -754,6 +754,13 @@ describe('@synodx/bridge end-to-end', () => {
     expect(parser.flush()).toBeNull();
   });
 
+  it('SseFrameParser.flush returns a frame terminated by trailing CRLF exactly once (S1-R5-001)', () => {
+    const parser = new SseFrameParser(60);
+    expect(parser.push('data: ok\n\r')).toEqual([]);
+    expect(parser.flush()).toEqual({ id: '', event: '', data: 'ok' });
+    expect(parser.flush()).toBeNull();
+  });
+
   it('LoopbackSseSubscriber cancels response body on every 401, 403 and 500 rejection', async () => {
     const statuses = [401, 403, 500];
     const spies: Array<() => number> = [];
