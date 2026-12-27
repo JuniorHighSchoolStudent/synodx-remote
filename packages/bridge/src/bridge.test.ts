@@ -736,6 +736,24 @@ describe('@synodx/bridge end-to-end', () => {
     expect(parser.push('data: fresh\n\n')).toEqual([{ id: '', event: '', data: 'fresh' }]);
   });
 
+  it('SseFrameParser.flush preserves pending event after a short unterminated comment (S1-R4-001)', () => {
+    const parser = new SseFrameParser(60);
+    expect(parser.push('data: ok\n:keepalive')).toEqual([]);
+    expect(parser.flush()).toEqual({ id: '', event: '', data: 'ok' });
+  });
+
+  it('SseFrameParser.flush preserves pending event after an oversized unterminated comment (S1-R4-001)', () => {
+    const parser = new SseFrameParser(60);
+    expect(parser.push('data: ok\n:' + 'x'.repeat(100))).toEqual([]);
+    expect(parser.flush()).toEqual({ id: '', event: '', data: 'ok' });
+  });
+
+  it('SseFrameParser.flush still suppresses an oversized unterminated data field (S1-R4-001)', () => {
+    const parser = new SseFrameParser(60);
+    expect(parser.push('data: ' + 'x'.repeat(100))).toEqual([]);
+    expect(parser.flush()).toBeNull();
+  });
+
   it('LoopbackSseSubscriber cancels response body on every 401, 403 and 500 rejection', async () => {
     const statuses = [401, 403, 500];
     const spies: Array<() => number> = [];

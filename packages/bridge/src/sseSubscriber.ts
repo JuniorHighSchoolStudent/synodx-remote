@@ -95,7 +95,7 @@ export class SseFrameParser {
       if (line.endsWith('\r')) line = line.slice(0, -1);
       if (utf8Bytes(line) + (nl === -1 ? 0 : 1) > this.maxEventBytes) {
         this.lineBuffer = '';
-        this.reset();
+        this.resetCurrentEvent();
         this.discardingEvent = true;
         if (nl === -1) {
           this.discardingLine = true;
@@ -118,15 +118,10 @@ export class SseFrameParser {
   }
 
   private processLine(line: string): SseFrame | null {
-    if (this.discardingLine) {
-      // Consume the oversized line's terminator; never treat it as an event separator.
-      this.discardingLine = false;
-      return null;
-    }
     if (this.discardingEvent) {
       if (line === '') {
         this.discardingEvent = false;
-        this.reset();
+        this.resetCurrentEvent();
       }
       return null;
     }
@@ -135,7 +130,7 @@ export class SseFrameParser {
     const lineBytes = utf8Bytes(line) + 1;
     if (this.current.bytes + lineBytes > this.maxEventBytes) {
       this.discardingEvent = true;
-      this.reset();
+      this.resetCurrentEvent();
       return null;
     }
     this.current.bytes += lineBytes;
@@ -150,19 +145,34 @@ export class SseFrameParser {
   }
 
   flush(): SseFrame | null {
-    if (this.discardingLine || this.discardingEvent) {
+    // An unterminated skipped comment discards only its own buffered bytes; the pending event survives.
+    if (this.discardingLine) {
       this.discardingLine = false;
-      this.discardingEvent = false;
       this.lineBuffer = '';
-      this.reset();
+    }
+    // An oversized event suppresses the whole event, even at end-of-stream.
+    if (this.discardingEvent) {
+      this.resetCurrentEvent();
+      this.discardingEvent = false;
       return null;
     }
+    if (this.lineBuffer.length > 0) {
+      let finalLine = this.lineBuffer;
+      this.lineBuffer = '';
+      if (finalLine.endsWith('\r')) finalLine = finalLine.slice(0, -1);
+      this.processLine(finalLine);
+      if (this.discardingEvent) {
+        this.resetCurrentEvent();
+        this.discardingEvent = false;
+        return null;
+      }
+    }
     const cur = this.current;
-    this.reset();
+    this.resetCurrentEvent();
     return cur.data.length ? { id: cur.id, event: cur.event, data: cur.data.join('\n') } : null;
   }
 
-  private reset(): void {
+  private resetCurrentEvent(): void {
     this.current = { id: '', event: '', data: [], bytes: 0 };
   }
 }
