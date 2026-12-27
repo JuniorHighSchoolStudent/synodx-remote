@@ -2,10 +2,12 @@
 
 面向 **SynodX** 的独立零知识端到端加密（E2EE）远程控制套件，统一采用 TypeScript + Node 24 Monorepo 构建，使宿主机守护进程、盲中继与移动端 PWA 100% 共享同一套协议与 WebCrypto 加密原语。
 
-## 架构与协议文档
+## 架构、协议与状态导航
 
-- **[架构说明](docs/architecture.md)**：总体分层架构、模块单向依赖、安全不变量与分阶段演进路线
-- **[Remote Control Protocol v1](docs/protocol-v1.md)**：中继帧协议（`synodx-relay-wire/1`）、端到端加密规范（`synodx-e2ee/1`）、密文 RPC（`synodx-rpc/1`）与脱敏通知契约
+- **[架构说明](docs/architecture.md)**：总体分层架构、模块单向依赖与端到端安全不变量
+- **[Remote Control Protocol v1](docs/protocol-v1.md)**：中继帧协议（`synodx-relay-wire/1`）、端到端加密规范（`synodx-e2ee/1`）、配对载体（`synodx-pairing-bundle/1`）、密文 RPC（`synodx-rpc/1`）与脱敏通知契约
+- **[实施路线](docs/roadmap.md)** 与 **[历史切片归档](docs/roadmap-archive.md)**：当前交付状态、四层状态管理边界与受管产品切片 DAG（S0–S7）
+- **[CHANGELOG.md](CHANGELOG.md)**：Keep a Changelog 1.1.0 公开变更摘要唯一入口
 
 ## 工作区组成
 
@@ -26,6 +28,14 @@ npm install
 npm run build
 npm run typecheck
 npm test
+npm run check:governance
+
+# 增量受影响门禁与启用本地 Git 钩子（pre-commit / pre-push / 状态投影）
+npm run test:affected
+npm run hooks:install
+
+# Bridge 设备管理子命令（run / pair / info / list-devices / mint-ticket / revoke）
+npm run bridge -- info
 
 # 独立启动 PWA 前端开发服务器
 npm run dev -w @synodx/pwa

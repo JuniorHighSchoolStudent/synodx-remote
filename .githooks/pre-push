@@ -1,0 +1,21 @@
+#!/usr/bin/env sh
+# Local pre-push regression gate for synodx-remote.
+# Enable once per clone via: npm run hooks:install
+# Set SYNODX_PREPUSH_FULL=1 to force full regression before push.
+set -eu
+
+if [ "${SYNODX_PREPUSH_FULL:-0}" = "1" ]; then
+  echo "[pre-push] Running full governance, build, typecheck, and tests..."
+  npm run check:governance
+  node scripts/test-affected.mjs --all
+  exit 0
+fi
+
+if git rev-parse --verify origin/main >/dev/null 2>&1; then
+  echo "[pre-push] Running incremental affected & governance checks against origin/main..."
+  exec node scripts/test-affected.mjs --base origin/main
+fi
+
+echo "[pre-push] Running governance & incremental affected checks..."
+npm run check:governance
+exec node scripts/test-affected.mjs

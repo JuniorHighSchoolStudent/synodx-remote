@@ -64,6 +64,7 @@ export function computeAffectedPlan(changedFiles, options = {}) {
   const affectedSet = new Set();
   let runAll = Boolean(options.forceAll);
   let runScriptsTests = Boolean(options.forceAll);
+  let checkGovernance = Boolean(options.forceAll);
 
   for (const file of normalized) {
     if (
@@ -73,10 +74,21 @@ export function computeAffectedPlan(changedFiles, options = {}) {
     ) {
       runAll = true;
       runScriptsTests = true;
+      checkGovernance = true;
       break;
+    }
+    if (
+      file === 'README.md' ||
+      file === 'CHANGELOG.md' ||
+      file.startsWith('docs/') ||
+      file.startsWith('.synodx/')
+    ) {
+      checkGovernance = true;
+      continue;
     }
     if (file.startsWith('scripts/')) {
       runScriptsTests = true;
+      checkGovernance = true;
       if (file === 'scripts/test-affected.mjs') {
         runAll = true;
       }
@@ -84,6 +96,7 @@ export function computeAffectedPlan(changedFiles, options = {}) {
     }
     const pkgMatch = /^packages\/([^/]+)\//.exec(file);
     if (pkgMatch && Object.prototype.hasOwnProperty.call(WORKSPACE_META, pkgMatch[1])) {
+      checkGovernance = true;
       for (const dep of WORKSPACE_META[pkgMatch[1]].dependents) {
         affectedSet.add(dep);
       }
@@ -109,7 +122,7 @@ export function computeAffectedPlan(changedFiles, options = {}) {
   const buildPackages = TOPO_ORDER.filter((pkg) => buildSet.has(pkg));
   const testTargets = affectedPackages.map((pkg) => WORKSPACE_META[pkg].testTarget);
   if (runScriptsTests) {
-    testTargets.push('scripts/test-affected.test.ts');
+    testTargets.push('scripts/test-affected.test.ts', 'scripts/check-governance.test.ts');
   }
 
   return {
@@ -120,6 +133,7 @@ export function computeAffectedPlan(changedFiles, options = {}) {
     typecheckPackages: affectedPackages,
     testTargets,
     checkProtocolPurity: affectedPackages.includes('protocol'),
+    checkGovernance,
   };
 }
 
@@ -235,8 +249,12 @@ function main() {
 
   runDiffCheck(DEFAULT_ROOT, opts);
 
+  if (plan.checkGovernance) {
+    runStep(DEFAULT_ROOT, process.execPath, ['scripts/check-governance.mjs']);
+  }
+
   if (plan.affectedPackages.length === 0 && plan.testTargets.length === 0) {
-    console.log('[test-affected] No code packages affected; diff check passed.');
+    console.log('[test-affected] No code packages affected; diff & governance checks passed.');
     return;
   }
 

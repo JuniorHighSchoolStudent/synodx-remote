@@ -1,0 +1,157 @@
+{
+  "schema": "synodx-remote-state-governance-policy/1",
+  "bindings_path": ".synodx/doc-code-bindings.json",
+  "roadmap": {
+    "active_path": "docs/roadmap.md",
+    "archive_path": "docs/roadmap-archive.md",
+    "allowed_coverages": [
+      "full_item",
+      "partial_item"
+    ]
+  },
+  "forbidden_terms_by_path": {
+    "README.md": [
+      "agent_coop",
+      "agent-coop",
+      "AGENT_COOP_",
+      "X-Coop-",
+      ".agent-coop",
+      "md-server",
+      "md_server_network",
+      "easy-md"
+    ],
+    "CHANGELOG.md": [
+      "agent_coop",
+      "agent-coop",
+      "AGENT_COOP_",
+      "X-Coop-",
+      ".agent-coop",
+      "md-server",
+      "md_server_network",
+      "easy-md"
+    ],
+    "docs/architecture.md": [
+      "agent_coop",
+      "agent-coop",
+      "AGENT_COOP_",
+      "X-Coop-",
+      ".agent-coop",
+      "md-server",
+      "md_server_network",
+      "easy-md"
+    ],
+    "docs/protocol-v1.md": [
+      "agent_coop",
+      "agent-coop",
+      "AGENT_COOP_",
+      "X-Coop-",
+      ".agent-coop",
+      "md-server",
+      "md_server_network",
+      "easy-md"
+    ],
+    "docs/roadmap.md": [
+      "agent_coop",
+      "agent-coop",
+      "AGENT_COOP_",
+      "X-Coop-",
+      ".agent-coop",
+      "md-server",
+      "md_server_network",
+      "easy-md"
+    ],
+    "docs/roadmap-archive.md": [
+      "agent_coop",
+      "agent-coop",
+      "AGENT_COOP_",
+      "X-Coop-",
+      ".agent-coop",
+      "md-server",
+      "md_server_network",
+      "easy-md"
+    ]
+  },
+  "stale_phrases_by_path": {
+    "docs/architecture.md": [
+      "Phase 2（可独立推进）"
+    ],
+    "README.md": [
+      "candidate_verified_awaiting",
+      "merged_to_main: false"
+    ],
+    "docs/roadmap.md": [
+      "candidate_verified_awaiting",
+      "merged_to_main: false"
+    ]
+  },
+  "frontmatter_requirements": {
+    "docs/architecture.md": {
+      "status": "active",
+      "owner": "synodx-remote-maintainers"
+    },
+    "docs/protocol-v1.md": {
+      "status": "active",
+      "owner": "synodx-remote-maintainers"
+    },
+    "docs/roadmap.md": {
+      "status": "active",
+      "owner": "synodx-remote-maintainers"
+    },
+    "docs/roadmap-archive.md": {
+      "status": "active",
+      "owner": "synodx-remote-maintainers"
+    }
+  },
+  "doc_size_limits_by_path": {
+    "README.md": {
+      "max_bytes": 12288,
+      "max_line_chars": 420,
+      "max_table_cell_chars": 200
+    },
+    "docs/architecture.md": {
+      "max_bytes": 16384,
+      "max_line_chars": 420,
+      "max_table_cell_chars": 200
+    },
+    "docs/protocol-v1.md": {
+      "max_bytes": 16384,
+      "max_line_chars": 420,
+      "max_table_cell_chars": 200
+    },
+    "docs/roadmap.md": {
+      "max_bytes": 16384,
+      "max_line_chars": 420,
+      "max_table_cell_chars": 200
+    },
+    "docs/roadmap-archive.md": {
+      "max_bytes": 16384,
+      "max_line_chars": 420,
+      "max_table_cell_chars": 200
+    }
+  },
+  "changelog_requirements_by_path": {
+    "CHANGELOG.md": {
+      "require_unreleased": true,
+      "require_dated_section": true,
+      "require_reverse_chronological": true,
+      "allowed_change_types": [
+        "Added",
+        "Changed",
+        "Deprecated",
+        "Removed",
+        "Fixed",
+        "Security"
+      ]
+    }
+  },
+  "code_governance": {
+    "max_function_lines": 100,
+    "source_roots": [
+      "packages",
+      "scripts"
+    ],
+    "legacy_function_caps": {
+      "packages/relay/src/server.ts#createBlindRelayServer": 200
+    }
+  }
+}

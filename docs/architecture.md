@@ -1,7 +1,15 @@
+---
+status: active
+owner: synodx-remote-maintainers
+last_reviewed: 2026-12-28
+doc_type: explanation
+---
+
 # SynodX Remote 架构说明
 
 - **范围**：定义 `synodx-remote` 的总体分层架构、模块依赖边界、端到端安全不变量、多设备/多成员演进模型与独立开发方式。
-- **状态**：有效（与当前代码实现及测试对齐）。
+- **维护责任 / 权威**：`architecture_contract_owner`；与 [实施路线](roadmap.md)、[CHANGELOG.md](../CHANGELOG.md) 职责解耦，不在架构正文堆砌历史流水。
+- **状态**：有效（与当前 S0–S3 代码实现及测试对齐）。
 - **关联协议**：线级帧格式、加密原语与 RPC Schema 见 [Remote Control Protocol v1](protocol-v1.md)。
 
 ---
@@ -87,8 +95,7 @@ flowchart TD
 
 `synodx-remote` 通过 [Remote Control Protocol v1](protocol-v1.md) 与 `synodx` 主仓彻底解耦，**无需依赖主仓代码树即可独立迭代、构建与全链路测试**：
 
-- **本地独立测试**：`packages/bridge/src/bridge.test.ts` 内置 Mock `synodx` 控制面，可直接验证 `Mock Core <-> Bridge <-> Relay <-> 多设备 E2EE Client` 全链路行为；`npm run dev -w @synodx/pwa` 可独立调试移动端界面。
-- **渐进演进**：
-  - **Phase 1（已实现）**：共享 WebCrypto E2EE、WSS 盲中继、出站自愈 Bridge、飞书 Webhook / 企业微信出口通知、Mobile-First PWA 骨架与容器模板。
-  - **Phase 2（可独立推进）**：扫码一键配对向导（二维码交换 `host_pub` + `relay_ticket`）、飞书官方出站 WebSocket 长连接双向卡片审批、Bridge 自动订阅本地 `synodx` SSE 游标流与断线续订、多宿主机切换与移动端离线体验强化。
-  - **Phase 3（按需扩展）**：若未来需要原生移动客户端（如 Flutter），直接复用 `@synodx/relay` 与 `Remote Control Protocol v1`，服务端零返工。
+- **本地独立测试**：`packages/bridge/src/bridge.test.ts` 内置 Mock `synodx` 控制面，可直接验证 `Mock Core <-> Bridge <-> Relay <-> 多设备 E2EE Client` 全链路行为；`npm run dev -w @synodx/pwa` 可独立调试移动端界面；`npm run check:governance` 执行仓内文档与代码规模治理自查。
+- **演进路线与交付状态**：各切片验收状态与后续排期（S4 状态管理治理、S5 真实联调 E2E 与 Relay 加固、S6 WebPush/离线体验/企微双向对齐、S7 密钥轮换与多成员发版）统一以 [实施路线](roadmap.md) 及 [CHANGELOG.md](../CHANGELOG.md) 为单一权威，本文件不再维护平行进度表。
+  - **已合入能力边界（S0–S3）**：共享 WebCrypto E2EE、零知识 WSS 盲中继、出站自愈 Bridge 与 SSE 游标订阅、扫码一键配对 CLI（`synodx-pairing-bundle/1`）与重启安全 5 元组水位线、飞书官方 `pbbp2` 出站长连接双向卡片审批、企业微信出口通知、单权威 `HostProfileBook` 多宿主机切换与深度链接、语音派活及增量 CI 门禁。
+  - **协议复用扩展**：未来如需原生移动客户端（如 Flutter），可直接复用 `@synodx/relay` 与 `Remote Control Protocol v1`，服务端零返工。

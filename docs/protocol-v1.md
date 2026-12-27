@@ -1,7 +1,15 @@
+---
+status: active
+owner: synodx-remote-maintainers
+last_reviewed: 2026-12-28
+doc_type: reference
+---
+
 # Remote Control Protocol v1 协议契约
 
-- **范围**：定义 `synodx-remote` 各组件之间及与 `synodx` 宿主机控制面的线级协议、加密规范、RPC 信封与通知契约。
-- **状态**：有效（v1 基线，已由 `@synodx/protocol`、`@synodx/relay`、`@synodx/bridge` 与 `@synodx/notifier` 实现并测试覆盖）。
+- **范围**：定义 `synodx-remote` 各组件之间及与 `synodx` 宿主机控制面的线级协议、加密规范、配对载体、RPC 信封与通知契约。
+- **维护责任 / 权威**：`protocol_contract_owner`；公开 Schema 变更须同步更新本文件及 `.synodx/doc-code-bindings.json`。
+- **状态**：有效（v1 基线含 S1–S3 增量，已由 `@synodx/protocol`、`@synodx/relay`、`@synodx/bridge`、`@synodx/notifier` 与 `@synodx/pwa` 实现并测试覆盖）。
 
 ---
 
@@ -79,7 +87,8 @@ sequenceDiagram
   - `okm = HKDF-SHA256(ikm=shared, salt=UTF8("{host_id}:{channel_id}:{key_epoch}"), info=UTF8("synodx-e2ee/1"), len=64)`
   - `host_to_client_key = okm[0..32)`，`client_to_host_key = okm[32..64)`
 - **认证加密**：`AES-256-GCM`（12-byte CSPRNG `nonce`，128-bit auth tag），`AAD = UTF8("{host_id}:{channel_id}:{sender}:{recipient}:{key_epoch}:{seq}")`。
-- **重放防护**：接收端记录 `last_recv_seq`，任何 `seq <= last_recv_seq` 立即抛 `e2ee_replay_detected` 并拒收。
+- **防重放与重启安全水位线**：接收端记录 `last_recv_seq`，任何 `seq <= last_recv_seq` 立即抛 `e2ee_replay_detected` 并拒收；双端按 5 元组 `(host_id, channel_id, key_epoch, local_pub, peer_pub)` 持久化发送/接收水位线（Bridge 落盘 `bridge-seq.json`，PWA 按通道键隔离存储并由 Web Locks 串行化）。
+- **扫码配对载体（`synodx-pairing-bundle/1`）**：通过 URL fragment `#pair=<base64url>` 传递宿主机公钥、`relay_ws_url`（强制 `ws://`/`wss://` 且禁止凭据/片段）、`host_id`、`device_id`、`role` 与 `relay_ticket`（URL 总长 `<= 8192`）；PWA 导入前经 WebCrypto `deriveBits` 验公钥可用，读取后立即经 `history.replaceState` 擦除 `#pair=`。
 
 ---
 
@@ -141,14 +150,18 @@ sequenceDiagram
 {
   "severity": "action_required",
   "project_id": "synodx",
+  "scope_project_id": "synodx",
+  "host_id": "pc-home",
+  "expected_revision": 12,
   "title": "待审批：发布变更确认",
   "summary": "涉及 2 个模块改动，等待 owner 确认",
   "action_kind": "turn_approval",
   "target_id": "turn-a1b2c3",
-  "deep_link_fragment": "#/approvals/turn-a1b2c3"
+  "deep_link_fragment": "#/approvals/turn-a1b2c3?host=pc-home&project=synodx"
 }
 ```
 
-- **飞书**：支持自定义群机器人 Webhook（可选 HMAC 签名）与交互卡片回调解析（`parseFeishuCardAction` 强制校验 `open_id -> (deviceId, role)` 白名单，未授权用户或 `viewer` 一律 fail-closed 拒绝）。
+- **白名单与长度不变量**：`target_id` 在可执行动作下 fail-closed 严禁静默截断；`deep_link_fragment` 硬上限 `320` 字符，支持多宿主机/项目参数（`host` / `project`）并与 PWA 单一权威 `HostProfileBook` 及重名宿主机消歧联动。
+- **飞书**：支持自定义群机器人 Webhook（可选 HMAC 签名）、`FeishuAppNotifier` 互动卡片推送与官方 `pbbp2` 二进制 Protobuf 纯出站长连接（`FeishuLongConnClient`，含乱序分片重组、`< 3s` 首包确认与 Schema 2.0 回调 `open_id -> (deviceId, role)` 白名单 RBAC，未授权用户或 `viewer` 一律 fail-closed 拒绝）。
 - **企业微信（微信插件）**：支持直连或经 `relay` 的 `POST /egress/wecom`（受 `X-Synodx-Relay-Auth` 保护、硬锁定上游 `https://qyapi.weixin.qq.com`）转发脱敏 `textcard` 消息。
-- **WebPush**：Service Worker 仅展示 `NotifySummary` 并在点击后跳转 `deep_link_fragment`。
+- **WebPush**：Service Worker 仅展示 `NotifySummary` 并在点击后跳转 `deep_link_fragment`（服务端 VAPID 通道规划见 [实施路线](roadmap.md) S6）。

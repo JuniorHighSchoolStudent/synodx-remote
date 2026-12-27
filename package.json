@@ -17,6 +17,8 @@
     "test": "vitest run",
     "test:affected": "node scripts/test-affected.mjs",
     "test:staged": "node scripts/test-affected.mjs --staged",
+    "check:governance": "node scripts/check-governance.mjs",
+    "bindings:refresh": "node scripts/check-governance.mjs --refresh-bindings",
     "hooks:install": "git config core.hooksPath .githooks",
     "relay": "node packages/relay/dist/cli.js",
     "bridge": "node packages/bridge/dist/cli.js"

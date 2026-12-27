@@ -46,11 +46,12 @@ describe('incremental affected test planner (scripts/test-affected.mjs)', () => 
     }
   });
 
-  it('skips package tests on docs-only changes', () => {
+  it('skips package tests on docs-only changes while enabling governance check', () => {
     const plan = computeAffectedPlan(['docs/architecture.md', 'README.md']);
     expect(plan.affectedPackages).toEqual([]);
     expect(plan.buildPackages).toEqual([]);
     expect(plan.testTargets).toEqual([]);
+    expect(plan.checkGovernance).toBe(true);
   });
 
   it('parses CLI flags and rejects unknown flags cleanly', () => {

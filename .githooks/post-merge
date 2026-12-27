@@ -1,0 +1,15 @@
+#!/usr/bin/env sh
+# Portable post-merge status projection hook (no hardcoded local paths).
+# Refreshes .git/synodx/derived-status/ when synodx CLI is available in environment.
+set -eu
+
+PYTHON_BIN="${SYNODX_PYTHON:-python}"
+if ! command -v "$PYTHON_BIN" >/dev/null 2>&1; then
+  PYTHON_BIN="python3"
+fi
+if ! command -v "$PYTHON_BIN" >/dev/null 2>&1; then
+  exit 0
+fi
+
+REPO_ROOT="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
+"$PYTHON_BIN" -B -m synodx docs hook run --root "$REPO_ROOT" --quiet >/dev/null 2>&1 || true

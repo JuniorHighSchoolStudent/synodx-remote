@@ -60,6 +60,9 @@ jobs:
       - name: Verify whitespace and conflict markers
         run: git diff --check
 
+      - name: Verify state & doc governance gate
+        run: npm run check:governance
+
       - name: Verify @synodx/protocol zero node:* imports
         run: node -e "import('./scripts/test-affected.mjs').then((m) => m.assertProtocolNoNodeImports(process.cwd()))"
 

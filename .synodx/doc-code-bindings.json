@@ -1,0 +1,94 @@
+{
+  "schema": "governed-doc-code-bindings/1",
+  "documents": [
+    {
+      "doc_slot": "readme_navigation",
+      "path": "README.md",
+      "owner_role": "task_navigation_owner",
+      "required_headings": [
+        "架构、协议与状态导航",
+        "工作区组成",
+        "独立开发与验证",
+        "自托管部署"
+      ],
+      "doc_sha256": "d99cc6236582538a847745296c6ca40e95fc8db5b5f0e81e780db882cc55e39a",
+      "bound_code_paths": [
+        "package.json",
+        "packages/bridge/src/cliCommands.ts"
+      ],
+      "bound_code_digest": "d9972b9cf57ef05e675a812252c4c93a16f2445f592a4b95e3316c9b326a5c61"
+    },
+    {
+      "doc_slot": "architecture_contract",
+      "path": "docs/architecture.md",
+      "owner_role": "architecture_contract_owner",
+      "required_headings": [
+        "1. 设计目标与边界定位",
+        "2. 总体架构",
+        "3. Monorepo 模块分工与单向依赖",
+        "4. 核心安全不变量",
+        "5. 独立开发与演进路线"
+      ],
+      "doc_sha256": "0e998b1b18b7bde82b9c3ae7a45983cbacc5feccf769ef1b8ff80c5e6d384e4d",
+      "bound_code_paths": [
+        "packages/protocol/src/index.ts",
+        "packages/notifier/src/index.ts",
+        "packages/relay/src/index.ts",
+        "packages/bridge/src/index.ts",
+        "packages/pwa/src/lib/transport.ts"
+      ],
+      "bound_code_digest": "1600914dab5def4899ed514749da2dc76032eae5d707638fb71e578a0aa4ac15"
+    },
+    {
+      "doc_slot": "protocol_v1_contract",
+      "path": "docs/protocol-v1.md",
+      "owner_role": "protocol_contract_owner",
+      "required_headings": [
+        "1. 端到端交互时序",
+        "2. 中继层协议（`synodx-relay-wire/1`）",
+        "3. 端到端加密规范（`synodx-e2ee/1`）",
+        "4. 密文内 RPC 与事件协议（`synodx-rpc/1`）",
+        "5. 脱敏通知与卡片回调契约"
+      ],
+      "doc_sha256": "866dedbc849b98207de4dbe868ae85c2c6d3ab9e66a72c36171ab8bba333d72d",
+      "bound_code_paths": [
+        "packages/protocol/src/types.ts",
+        "packages/protocol/src/e2ee.ts",
+        "packages/protocol/src/pairing.ts",
+        "packages/protocol/src/sanitize.ts",
+        "packages/protocol/src/ticket.ts"
+      ],
+      "bound_code_digest": "56779d1eae17f7f656aea5407c0079e98d83b58f7411075daa7a885da613ba12"
+    },
+    {
+      "doc_slot": "roadmap_plan",
+      "path": "docs/roadmap.md",
+      "owner_role": "roadmap_slice_owner",
+      "required_headings": [
+        "当前交付",
+        "状态管理四层边界（对齐 SynodX 规范）",
+        "当前与后续受管产品切片矩阵",
+        "历史交付入口"
+      ],
+      "doc_sha256": "a7b67a59c1399da74d7117f9188d5ad9e6ac379e2be16825b1cf76c50e1e4634",
+      "bound_code_paths": [
+        "scripts/check-governance.mjs",
+        "scripts/test-affected.mjs"
+      ],
+      "bound_code_digest": "1f61519f4561377d703786f1c25b25a1979ec217591a810c299aa4f82004c695"
+    },
+    {
+      "doc_slot": "roadmap_archive",
+      "path": "docs/roadmap-archive.md",
+      "owner_role": "roadmap_slice_owner",
+      "required_headings": [
+        "历史切片归档"
+      ],
+      "doc_sha256": "86ca5ada039bdc4e5b020df217657daba4363aecf49bde9980551057c6e3e7b4",
+      "bound_code_paths": [
+        "scripts/check-governance.mjs"
+      ],
+      "bound_code_digest": "afc81cda8cc4a34ecd23045ec0e1d3d144c1063335a08a1c324098510d2faad6"
+    }
+  ]
+}
