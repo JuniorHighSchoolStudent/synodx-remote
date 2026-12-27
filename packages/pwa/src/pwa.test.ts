@@ -54,6 +54,7 @@ import {
   clearHostProfileBookLocked,
   deriveHostEntryId,
   getActiveHostProfile,
+  HOST_BOOK_LOCK_NAME,
   HOST_BOOK_SCHEMA,
   HOST_BOOK_STORAGE_KEY,
   HostBookStorageError,
@@ -87,6 +88,7 @@ import {
   type AmbiguousDeepLink,
   type AppStateSetters,
   type Tab,
+  type WindowLike,
 } from './App.js';
 import {
   E2eeWssTransport,
@@ -892,6 +894,35 @@ function createSerialLockManager(): LockManagerLike {
           release();
         }
       });
+    },
+  };
+}
+
+function createGatedLockManager() {
+  const base = createSerialLockManager();
+  let gate: Promise<void> | null = null;
+  let releaseGate: (() => void) | null = null;
+  const locks: LockManagerLike = {
+    request<T>(name: string, callback: () => Promise<T>): Promise<T> {
+      if (name === HOST_BOOK_LOCK_NAME && gate) {
+        const wait = gate;
+        return base.request(name, async () => {
+          await wait;
+          return callback();
+        });
+      }
+      return base.request(name, callback);
+    },
+  };
+  return {
+    locks,
+    hold() {
+      gate = new Promise<void>((resolve) => { releaseGate = resolve; });
+    },
+    release() {
+      releaseGate?.();
+      releaseGate = null;
+      gate = null;
     },
   };
 }
@@ -2082,22 +2113,51 @@ function makeFeed(hostId: string, projectId: string, inboxRevision = 1): MobileF
   };
 }
 
-function makeInboxTransport(hostId: string, options: {
+interface ControllableTransportOptions {
   defaultFeed: MobileFeedSnapshot;
   projBFeed: MobileFeedSnapshot;
   feedOverride?: (project: string | undefined) => MobileFeedSnapshot;
   responseOverride?: (call: RecordedCall) => Promise<{ status: number; body: MobileFeedSnapshot }> | null;
-}) {
+}
+
+type ControllableTransport = RemoteTransport & {
+  statusListeners: Set<(st: ConnectionStatus) => void>;
+  eventListeners: Set<(evt: RpcEventEnvelope) => void>;
+  requests: RecordedCall[];
+  ready: boolean;
+  unsubscribeCount: number;
+  closeCount: number;
+  emitStatus(st: ConnectionStatus): void;
+  emitEvent(evt: RpcEventEnvelope): void;
+};
+
+function createControllableTransport(hostId: string, options: ControllableTransportOptions) {
   const calls: RecordedCall[] = [];
   const defaultInbox = new Map<string, string>([['help:17', 'open']]);
   const projBInbox = new Map<string, string>([['help:17', 'open']]);
   const templateFor = (project: string | undefined) => (project === 'proj-b' ? options.projBFeed : options.defaultFeed);
-  const transport: RemoteTransport = {
+  const statusListeners = new Set<(st: ConnectionStatus) => void>();
+  const eventListeners = new Set<(evt: RpcEventEnvelope) => void>();
+  const transport: ControllableTransport = {
     mode: 'relay_e2ee',
+    requests: calls,
+    statusListeners,
+    eventListeners,
+    ready: false,
+    unsubscribeCount: 0,
+    closeCount: 0,
+    emitStatus(st: ConnectionStatus) {
+      transport.ready = st.connected && st.hostOnline;
+      for (const fn of [...statusListeners]) fn(st);
+    },
+    emitEvent(evt: RpcEventEnvelope) {
+      for (const fn of [...eventListeners]) fn(evt);
+    },
     request: async <T = unknown>(method: 'GET' | 'POST', path: string, requestOptions?: {
       query?: Record<string, string>;
       body?: Record<string, unknown>;
     }): Promise<{ status: number; body: T }> => {
+      if (!transport.ready) throw new Error('relay_not_connected');
       const call: RecordedCall = { hostId, method, path, options: requestOptions };
       calls.push(call);
       const override = options.responseOverride?.(call);
@@ -2117,12 +2177,36 @@ function makeInboxTransport(hostId: string, options: {
       }
       throw new Error(`unexpected ${method} ${path}`);
     },
-    onEvent: () => () => undefined,
-    onStatus: () => () => undefined,
-    close: () => undefined,
+    onEvent: (handler) => {
+      eventListeners.add(handler);
+      return () => { eventListeners.delete(handler); transport.unsubscribeCount += 1; };
+    },
+    onStatus: (handler) => {
+      statusListeners.add(handler);
+      return () => { statusListeners.delete(handler); transport.unsubscribeCount += 1; };
+    },
+    close: () => {
+      transport.closeCount += 1;
+      transport.ready = false;
+    },
   };
-  return { transport, calls, defaultInbox, projBInbox };
+  return {
+    transport,
+    calls,
+    requests: calls,
+    defaultInbox,
+    projBInbox,
+    statusListeners,
+    eventListeners,
+    get unsubscribeCount() { return transport.unsubscribeCount; },
+    get closeCount() { return transport.closeCount; },
+    get ready() { return transport.ready; },
+    emitStatus: transport.emitStatus,
+    emitEvent: transport.emitEvent,
+  };
 }
+
+const makeInboxTransport = createControllableTransport;
 
 describe('S3 R1->R2 behavioral PWA routing, provenance, and revision guard', () => {
 
@@ -2171,8 +2255,13 @@ describe('S3 R1->R2 behavioral PWA routing, provenance, and revision guard', () 
       ambiguousDeepLink: null as AmbiguousDeepLink | null,
       generation: 0,
     };
+    const transportForReady = (profile: ConnectionProfile): RemoteTransport => {
+      const next = options.transportFor(profile);
+      (next as RemoteTransport & { emitStatus?: (st: ConnectionStatus) => void }).emitStatus?.(ONLINE);
+      return next;
+    };
     state.profile = getActiveHostProfile(state.hostBook);
-    state.transport = state.profile ? options.transportFor(state.profile) : null;
+    state.transport = state.profile ? transportForReady(state.profile) : null;
     const guard = {
       current: () => state.generation,
       advance: () => {
@@ -2185,7 +2274,7 @@ describe('S3 R1->R2 behavioral PWA routing, provenance, and revision guard', () 
       setHostBook: (book) => { state.hostBook = book; },
       setProfile: (profile) => {
         state.profile = profile;
-        state.transport = profile ? options.transportFor(profile) : null;
+        state.transport = profile ? transportForReady(profile) : null;
         guard.advance();
       },
       setDraft: () => undefined,
@@ -2198,7 +2287,7 @@ describe('S3 R1->R2 behavioral PWA routing, provenance, and revision guard', () 
     };
     const win = installMockWindow(options.storage, options.initialHash);
     const onHashChange = () => {
-      applyDeepLinkHashForBook(win.window.location.hash, state.hostBook, actions, options.storage);
+      void applyDeepLinkHashForBook(win.window.location.hash, state.hostBook, actions, options.storage);
     };
     const onStorage = (event: { key?: string | null }) => {
       if (event.key !== HOST_BOOK_STORAGE_KEY && event.key !== null) return;
@@ -2241,7 +2330,7 @@ describe('S3 R1->R2 behavioral PWA routing, provenance, and revision guard', () 
       guard,
       refreshFeed,
       handleDecision,
-      switchHost: (entryId: string) =>
+      switchHost: async (entryId: string) =>
         applyManualHostSwitch(entryId, loadHostProfileBook(options.storage), actions, options.storage),
       pickAmbiguousHost: (entryId: string) => {
         const ambiguous = state.ambiguousDeepLink;
@@ -2256,9 +2345,10 @@ describe('S3 R1->R2 behavioral PWA routing, provenance, and revision guard', () 
         state.tab = ambiguous.tab;
         state.notice = '已选择主机，请手动确认审批';
       },
-      setHash: (hash: string) => {
+      setHash: async (hash: string) => {
         win.window.location.hash = hash;
         win.window.dispatchEvent({ type: 'hashchange' });
+        await flushAsync();
       },
       emitStorage: (key: string | null) => win.window.dispatchEvent({ type: 'storage', key }),
       dispose() {
@@ -2311,7 +2401,7 @@ describe('S3 R1->R2 behavioral PWA routing, provenance, and revision guard', () 
       expect(hostA.calls[0]).toMatchObject({ hostId: 'host-a', method: 'GET', path: '/api/v1/mobile/feed', options: undefined });
 
       const genBefore = harness.guard.current();
-      harness.setHash('#/hosts/host-b/projects/proj-b/approvals/help:17');
+      await harness.setHash('#/hosts/host-b/projects/proj-b/approvals/help:17');
       expect(harness.guard.current()).toBeGreaterThan(genBefore);
       expect(harness.state.hostBook.activeId).toBe(entryB);
       expect(harness.state.profile?.hostId).toBe('host-b');
@@ -2485,12 +2575,12 @@ describe('S3 R1->R2 behavioral PWA routing, provenance, and revision guard', () 
         storage, nowMs: 2,
       });
       harness.emitStorage(HOST_BOOK_STORAGE_KEY);
-      harness.setHash('#/hosts/host-b/projects/proj-b/approvals/help:17');
+      await harness.setHash('#/hosts/host-b/projects/proj-b/approvals/help:17');
       expect(await harness.refreshFeed()).toBe(true);
       expect(await harness.handleDecision(makeItem({ id: 'help:17' }), 'approve')).toBe(true);
       expect(hostB.projBInbox.get('help:17')).toBe('approved');
 
-      expect(harness.switchHost(entryA), `notice=${harness.state.notice}`).toBe(true);
+      expect(await harness.switchHost(entryA), `notice=${harness.state.notice}`).toBe(true);
       expect(harness.state.activeProjectId).toBeNull();
       expect(harness.state.highlightedApprovalId).toBeNull();
       expect(harness.state.ambiguousDeepLink).toBeNull();
@@ -2512,7 +2602,7 @@ describe('S3 R1->R2 behavioral PWA routing, provenance, and revision guard', () 
       try {
         const staleGen = staleHarness.guard.current();
         const pendingRefresh = staleHarness.refreshFeed(staleGen);
-        staleHarness.setHash('#/hosts/host-b/projects/proj-b/approvals');
+        await staleHarness.setHash('#/hosts/host-b/projects/proj-b/approvals');
         staleHarness.state.feed = null;
         delayed.resolve({ status: 200, body: makeFeed('host-a', 'default', 9) });
         expect(await pendingRefresh).toBe(false);
@@ -2721,7 +2811,7 @@ describe('S3 R2->R3 mounted production App behavioral regressions', () => {
     }
   }
 
-  function installMiniWindow(storage: StorageLike, initialHash: string) {
+  function installMiniWindow(storage: StorageLike, initialHash: string, installGlobal = true) {
     const document = new MiniDocument();
     const listeners = new Map<string, Set<MiniListener>>();
     const location = { hash: initialHash, protocol: 'https:', host: 'pwa.example', origin: 'https://pwa.example' };
@@ -2742,18 +2832,21 @@ describe('S3 R2->R3 mounted production App behavioral regressions', () => {
       },
     };
     document.defaultView = mockWindow as unknown as Window & typeof globalThis;
-    const previous = Object.getOwnPropertyDescriptor(globalThis, 'window');
+    const previous = installGlobal ? Object.getOwnPropertyDescriptor(globalThis, 'window') : undefined;
     const previousActEnv = (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT;
-    Object.defineProperty(globalThis, 'window', { value: mockWindow, configurable: true, writable: true });
+    if (installGlobal) Object.defineProperty(globalThis, 'window', { value: mockWindow, configurable: true, writable: true });
     (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
     return {
       window: mockWindow,
+      windowTarget: mockWindow as unknown as WindowLike,
       document,
       setHash(hash: string) { location.hash = hash; mockWindow.dispatchEvent({ type: 'hashchange' }); },
       emitStorage(key: string | null) { mockWindow.dispatchEvent({ type: 'storage', key }); },
       dispose() {
-        if (previous) Object.defineProperty(globalThis, 'window', previous);
-        else delete (globalThis as { window?: unknown }).window;
+        if (installGlobal) {
+          if (previous) Object.defineProperty(globalThis, 'window', previous);
+          else delete (globalThis as { window?: unknown }).window;
+        }
         (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = previousActEnv;
       },
     };
@@ -2782,8 +2875,13 @@ describe('S3 R2->R3 mounted production App behavioral regressions', () => {
     });
   }
 
-  function mountApp(props: AppProps, initialHash: string, storage: StorageLike) {
-    const win = installMiniWindow(storage, initialHash);
+  function mountApp(
+    props: AppProps,
+    initialHash: string,
+    storage: StorageLike,
+    existingWin?: ReturnType<typeof installMiniWindow>,
+  ) {
+    const win = existingWin ?? installMiniWindow(storage, initialHash);
     const container = win.document.createElement('div');
     win.document.body.appendChild(container);
     const root = createRoot(container as unknown as Element);
@@ -2826,6 +2924,7 @@ describe('S3 R2->R3 mounted production App behavioral regressions', () => {
     }, '#/hosts/host-a/approvals/help:17', storage);
     try {
       await app.render();
+      await actAsync(async () => { hostA.emitStatus(ONLINE); });
       expect(app.container.textContent).toContain('待办与审批（1）');
       expect(hostA.calls.some((c) => c.method === 'GET' && c.path === '/api/v1/mobile/feed')).toBe(true);
       const before = hostA.calls.length;
@@ -2852,10 +2951,12 @@ describe('S3 R2->R3 mounted production App behavioral regressions', () => {
     }, '#/hosts/host-a/feed', storage);
     try {
       await app.render();
+      await actAsync(async () => { hostA.emitStatus(ONLINE); });
       expect(hostA.calls[0]).toMatchObject({ method: 'GET', path: '/api/v1/mobile/feed', options: undefined });
       await actAsync(async () => {
         app.win.setHash('#/hosts/host-b/projects/proj-b/approvals/help:17');
       });
+      await actAsync(async () => { hostB.emitStatus(ONLINE); });
       const getB = hostB.calls.find((c) => c.method === 'GET' && c.path === '/api/v1/mobile/feed');
       expect(getB?.options).toEqual({ query: { project: 'proj-b' } });
       expect(app.container.textContent).toContain('待办与审批（1）');
@@ -2894,6 +2995,7 @@ describe('S3 R2->R3 mounted production App behavioral regressions', () => {
       expect([...hostA.calls, ...hostB.calls].filter((c) => c.method === 'POST')).toEqual([]);
       clickButton(app.container, 'host-b · host-b');
       await actAsync(async () => undefined);
+      await actAsync(async () => { hostB.emitStatus(ONLINE); });
       expect(app.container.textContent).not.toContain('检测到多个主机');
       clickButton(app.container, '批准');
       await actAsync(async () => undefined);
@@ -2914,11 +3016,13 @@ describe('S3 R2->R3 mounted production App behavioral regressions', () => {
     }, '#/hosts/host-a/projects/proj-b/approvals/help:17', storage);
     try {
       await app.render();
+      await actAsync(async () => { hostA.emitStatus(ONLINE); });
       const getA = hostA.calls.find((c) => c.method === 'GET' && c.path === '/api/v1/mobile/feed');
       expect(getA?.options).toEqual({ query: { project: 'proj-b' } });
       const reloaded = loadHostProfileBook(storage);
       saveHostProfileBook({ ...reloaded, revision: reloaded.revision + 1, activeId: entryB }, storage);
       await actAsync(async () => { app.win.emitStorage(HOST_BOOK_STORAGE_KEY); });
+      await actAsync(async () => { hostA.emitStatus(ONLINE); });
       clickButton(app.container, '批准');
       await actAsync(async () => undefined);
       expect(hostA.calls.every((c) => c.options?.query?.project === 'proj-b')).toBe(true);
@@ -2947,11 +3051,13 @@ describe('S3 R2->R3 mounted production App behavioral regressions', () => {
     }, '#/hosts/host-a/approvals/help:17', storage);
     try {
       await app.render();
+      await actAsync(async () => { hostA.emitStatus(ONLINE); });
       const staleApprove = findButtons(app.container, '批准')[0]!;
       expect(staleApprove).toBeTruthy();
       await actAsync(async () => {
         app.win.setHash('#/hosts/host-b/projects/proj-b/approvals/help:17');
       });
+      await actAsync(async () => { hostB.emitStatus(ONLINE); });
       expect(app.container.textContent).toContain('proj-b 需要协助');
       const callsBefore = [...hostA.calls, ...hostB.calls].length;
       await actAsync(async () => { staleApprove.dispatchEvent({ type: 'click' }); });
@@ -3016,6 +3122,513 @@ describe('S3 R2->R3 mounted production App behavioral regressions', () => {
       expect(saved[0]!.profile.clientPrivateKeyPkcs8).toBe(nextKeys.privateKeyPkcs8);
     } finally {
       await app.dispose();
+    }
+  });
+});
+
+describe('S3 R3->R4 mounted production App regressions', () => {
+  type MiniListener = (event: { type: string; key?: string | null }) => void;
+
+  class MiniNode {
+    nodeType: number;
+    nodeName: string;
+    tagName: string;
+    childNodes: MiniNode[] = [];
+    parentNode: MiniNode | null = null;
+    attributes = new Map<string, string>();
+    style: Record<string, unknown> = {
+      setProperty: (name: string, value: string) => { this.style[name] = value; },
+      removeProperty: (name: string) => { delete this.style[name]; },
+    };
+    listeners = new Map<string, Set<MiniListener>>();
+    ownerDocument: MiniDocument | null = null;
+    namespaceURI: string | null = null;
+    private text = '';
+    constructor(nodeName: string, nodeType = 1) {
+      this.nodeName = nodeName;
+      this.tagName = nodeName.toUpperCase();
+      this.nodeType = nodeType;
+    }
+    get value(): string { return this.attributes.get('value') ?? this.textContent; }
+    set value(next: string) { this.attributes.set('value', String(next)); }
+    get options(): MiniNode[] {
+      const result: MiniNode[] = [];
+      const walk = (node: MiniNode) => {
+        for (const child of node.childNodes) {
+          if (child.tagName === 'OPTION') result.push(child);
+          walk(child);
+        }
+      };
+      walk(this);
+      return result;
+    }
+    getAttribute(name: string): string | null { return this.attributes.get(name) ?? null; }
+    get nodeValue(): string | null { return this.nodeType === 3 ? this.text : null; }
+    set nodeValue(value: string | null) { if (this.nodeType === 3) this.text = value ?? ''; }
+    get textContent(): string {
+      return this.nodeType === 3 ? this.text : this.childNodes.map((c) => c.textContent).join('');
+    }
+    set textContent(value: string) {
+      this.childNodes = [];
+      if (value) {
+        const text = new MiniNode('#text', 3);
+        text.text = value;
+        text.parentNode = this;
+        this.childNodes.push(text);
+      }
+    }
+    get firstChild(): MiniNode | null { return this.childNodes[0] ?? null; }
+    get lastChild(): MiniNode | null { return this.childNodes[this.childNodes.length - 1] ?? null; }
+    get nextSibling(): MiniNode | null {
+      if (!this.parentNode) return null;
+      const i = this.parentNode.childNodes.indexOf(this);
+      return this.parentNode.childNodes[i + 1] ?? null;
+    }
+    appendChild(child: MiniNode): MiniNode {
+      if (child.parentNode) child.parentNode.removeChild(child);
+      child.parentNode = this;
+      this.childNodes.push(child);
+      return child;
+    }
+    removeChild(child: MiniNode): MiniNode {
+      const i = this.childNodes.indexOf(child);
+      if (i >= 0) this.childNodes.splice(i, 1);
+      child.parentNode = null;
+      return child;
+    }
+    insertBefore(child: MiniNode, ref: MiniNode | null): MiniNode {
+      if (child.parentNode) child.parentNode.removeChild(child);
+      const i = ref ? this.childNodes.indexOf(ref) : this.childNodes.length;
+      child.parentNode = this;
+      this.childNodes.splice(i < 0 ? this.childNodes.length : i, 0, child);
+      return child;
+    }
+    setAttribute(name: string, value: string): void { this.attributes.set(name, String(value)); }
+    setAttributeNS(_ns: string | null, name: string, value: string): void { this.setAttribute(name, value); }
+    removeAttribute(name: string): void { this.attributes.delete(name); }
+    removeAttributeNS(_ns: string | null, name: string): void { this.removeAttribute(name); }
+    hasAttribute(name: string): boolean { return this.attributes.has(name); }
+    addEventListener(type: string, fn: MiniListener): void {
+      if (!this.listeners.has(type)) this.listeners.set(type, new Set());
+      this.listeners.get(type)!.add(fn);
+    }
+    removeEventListener(type: string, fn: MiniListener): void { this.listeners.get(type)?.delete(fn); }
+    dispatchEvent(event: { type: string; key?: string | null }): boolean {
+      const evt = {
+        bubbles: true,
+        cancelable: true,
+        defaultPrevented: false,
+        timeStamp: Date.now(),
+        ...event,
+        target: this,
+        currentTarget: this,
+        preventDefault() { evt.defaultPrevented = true; },
+        stopPropagation() {},
+        persist() {},
+        isDefaultPrevented: () => evt.defaultPrevented,
+        isPropagationStopped: () => false,
+      };
+      let current: MiniNode | null = this;
+      while (current) {
+        for (const fn of [...(current.listeners.get(evt.type) ?? [])]) fn(evt);
+        current = current.parentNode;
+      }
+      return true;
+    }
+  }
+
+  class MiniDocument extends MiniNode {
+    activeElement: MiniNode | null = null;
+    defaultView: (Window & typeof globalThis) | null = null;
+    constructor() {
+      super('#document', 9);
+      const html = new MiniNode('html');
+      const body = new MiniNode('body');
+      const head = new MiniNode('head');
+      html.appendChild(head);
+      html.appendChild(body);
+      this.appendChild(html);
+      this.body = body;
+      this.documentElement = html;
+      this.head = head;
+    }
+    body: MiniNode;
+    documentElement: MiniNode;
+    head: MiniNode;
+    createElement(tag: string): MiniNode { const n = new MiniNode(tag); n.ownerDocument = this; return n; }
+    createElementNS(ns: string, tag: string): MiniNode {
+      const n = new MiniNode(tag);
+      n.ownerDocument = this;
+      n.namespaceURI = ns;
+      return n;
+    }
+    createTextNode(text: string): MiniNode {
+      const n = new MiniNode('#text', 3);
+      n.ownerDocument = this;
+      n.nodeValue = text;
+      return n;
+    }
+    createComment(text: string): MiniNode {
+      const n = new MiniNode('#comment', 8);
+      n.ownerDocument = this;
+      n.nodeValue = text;
+      return n;
+    }
+  }
+
+  function installMiniWindow(storage: StorageLike, initialHash: string, installGlobal = true) {
+    const document = new MiniDocument();
+    const listeners = new Map<string, Set<MiniListener>>();
+    const location = { hash: initialHash, protocol: 'https:', host: 'pwa.example', origin: 'https://pwa.example', pathname: '/app/', search: '' };
+    const mockWindow = {
+      document,
+      location,
+      localStorage: storage,
+      navigator: { userAgent: 'node' },
+      history: { replaceState: () => undefined },
+      HTMLIFrameElement: class HTMLIFrameElement {},
+      addEventListener(type: string, fn: MiniListener) {
+        if (!listeners.has(type)) listeners.set(type, new Set());
+        listeners.get(type)!.add(fn);
+      },
+      removeEventListener(type: string, fn: MiniListener) { listeners.get(type)?.delete(fn); },
+      dispatchEvent(event: { type: string; key?: string | null }) {
+        for (const fn of [...(listeners.get(event.type) ?? [])]) fn(event);
+      },
+    };
+    document.defaultView = mockWindow as unknown as Window & typeof globalThis;
+    const previous = installGlobal ? Object.getOwnPropertyDescriptor(globalThis, 'window') : undefined;
+    const previousActEnv = (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT;
+    if (installGlobal) Object.defineProperty(globalThis, 'window', { value: mockWindow, configurable: true, writable: true });
+    (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+    return {
+      window: mockWindow,
+      windowTarget: mockWindow as unknown as WindowLike,
+      document,
+      setHash(hash: string) { location.hash = hash; mockWindow.dispatchEvent({ type: 'hashchange' }); },
+      emitStorage(key: string | null) { mockWindow.dispatchEvent({ type: 'storage', key }); },
+      dispose() {
+        if (installGlobal) {
+          if (previous) Object.defineProperty(globalThis, 'window', previous);
+          else delete (globalThis as { window?: unknown }).window;
+        }
+        (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = previousActEnv;
+      },
+    };
+  }
+
+  function findButtons(root: MiniNode, label: string): MiniNode[] {
+    const result: MiniNode[] = [];
+    const walk = (node: MiniNode) => {
+      if (node.tagName === 'BUTTON' && node.textContent.includes(label)) result.push(node);
+      for (const child of node.childNodes) walk(child);
+    };
+    walk(root);
+    return result;
+  }
+
+  function clickButton(root: MiniNode, label: string) {
+    const button = findButtons(root, label)[0];
+    if (!button) throw new Error(`button not found: ${label}`);
+    button.dispatchEvent({ type: 'click' });
+  }
+
+  function actAsync(fn: () => Promise<void>): Promise<void> {
+    return React.act(async () => {
+      await fn();
+      await flushAsync();
+    });
+  }
+
+  function mountApp(
+    props: AppProps,
+    initialHash: string,
+    storage: StorageLike,
+    existingWin?: ReturnType<typeof installMiniWindow>,
+  ) {
+    const win = existingWin ?? installMiniWindow(storage, initialHash);
+    const container = win.document.createElement('div');
+    win.document.body.appendChild(container);
+    const root = createRoot(container as unknown as Element);
+    return {
+      win,
+      container,
+      render: async () => actAsync(async () => {
+        root.render(createElement(App as React.FunctionComponent<AppProps>, props));
+      }),
+      dispose: async () => {
+        await React.act(async () => { root.unmount(); });
+        win.dispose();
+      },
+    };
+  }
+
+  function makeTwoHostStorage(): { storage: MemoryStorage; entryA: string; entryB: string } {
+    const storage = createMemoryStorage();
+    let book: HostProfileBook = { schema: HOST_BOOK_SCHEMA, revision: 0, activeId: null, hosts: [] };
+    book = upsertHostProfile(book, makeProfile({ hostId: 'host-a', hostPublicKey: 'pub-a' }), { storage, nowMs: 1 });
+    book = upsertHostProfile(book, makeProfile({ hostId: 'host-b', hostPublicKey: 'pub-b' }), { storage, nowMs: 2 });
+    const entryA = book.hosts.find((e) => e.profile.hostId === 'host-a')!.id;
+    const entryB = book.hosts.find((e) => e.profile.hostId === 'host-b')!.id;
+    book = switchActiveHost(book, entryA, storage);
+    return { storage, entryA, entryB };
+  }
+
+  const feeds = {
+    defaultFeed: makeFeed('host-a', 'default', 1),
+    projBFeed: makeFeed('host-b', 'proj-b', 2),
+  };
+
+  const FEED_EVENT: RpcEventEnvelope = {
+    schema: RPC_SCHEMA,
+    kind: 'event',
+    cursor_id: 'c-1',
+    event_type: 'feed_updated',
+    state_revision: 'r-1',
+    payload: {},
+  };
+
+  it('1. delayed-ready relay transport performs zero premature GETs until genuine online (REV-001)', async () => {
+    const { storage } = makeTwoHostStorage();
+    const hostA = createControllableTransport('host-a', feeds);
+    const app = mountApp({
+      transportFactory: () => hostA.transport,
+      storage,
+      locks: createSerialLockManager(),
+    }, '#/hosts/host-a/approvals/help:17', storage);
+    try {
+      await app.render();
+      expect(hostA.ready).toBe(false);
+      expect(hostA.requests).toEqual([]);
+      expect(app.container.textContent).not.toContain('待办与审批（1）');
+      await actAsync(async () => { hostA.emitStatus(ONLINE); });
+      expect(hostA.requests).toEqual([
+        { hostId: 'host-a', method: 'GET', path: '/api/v1/mobile/feed', options: undefined },
+      ]);
+      expect(app.container.textContent).toContain('待办与审批（1）');
+      await actAsync(async () => { hostA.emitEvent(FEED_EVENT); });
+      expect(hostA.requests.filter((r) => r.method === 'GET')).toHaveLength(2);
+    } finally {
+      await app.dispose();
+      expect(hostA.unsubscribeCount).toBeGreaterThanOrEqual(2);
+      expect(hostA.closeCount).toBeGreaterThanOrEqual(1);
+    }
+  });
+
+  it('2. repeated foreign activeId storage events stay pinned to host-a/proj-b (REV-002)', async () => {
+    const { storage, entryB } = makeTwoHostStorage();
+    const hostA = createControllableTransport('host-a', feeds);
+    const hostB = createControllableTransport('host-b', feeds);
+    const app = mountApp({
+      transportFactory: (profile) => (profile.hostId === 'host-a' ? hostA.transport : hostB.transport),
+      storage,
+      locks: createSerialLockManager(),
+    }, '#/hosts/host-a/projects/proj-b/approvals/help:17', storage);
+    try {
+      await app.render();
+      await actAsync(async () => { hostA.emitStatus(ONLINE); });
+      expect(hostA.requests[0]?.options).toEqual({ query: { project: 'proj-b' } });
+      for (let round = 0; round < 3; round += 1) {
+        const reloaded = loadHostProfileBook(storage);
+        saveHostProfileBook({ ...reloaded, revision: reloaded.revision + 1, activeId: entryB }, storage);
+        await actAsync(async () => { app.win.emitStorage(HOST_BOOK_STORAGE_KEY); });
+        await actAsync(async () => { hostA.emitStatus(ONLINE); });
+      }
+      expect(hostB.requests).toEqual([]);
+      expect(hostB.statusListeners.size).toBe(0);
+      clickButton(app.container, '批准');
+      await actAsync(async () => undefined);
+      const postA = hostA.requests.find((r) => r.method === 'POST' && r.path === '/api/v1/intents');
+      expect(postA?.hostId).toBe('host-a');
+      expect(postA?.options?.query).toEqual({ project: 'proj-b' });
+      expect(hostA.projBInbox.get('help:17')).toBe('approved');
+      expect(hostA.defaultInbox.get('help:17')).toBe('open');
+      expect(hostB.defaultInbox.get('help:17')).toBe('open');
+      expect(hostB.projBInbox.get('help:17')).toBe('open');
+    } finally {
+      await app.dispose();
+    }
+  });
+
+  it('3. explicit deep-link with zero surviving candidates never falls back to host-b (REV-003)', async () => {
+    const storage = createMemoryStorage();
+    let book: HostProfileBook = { schema: HOST_BOOK_SCHEMA, revision: 0, activeId: null, hosts: [] };
+    book = upsertHostProfile(book, makeProfile({ hostId: 'host-a', hostPublicKey: 'pub-a1' }), { storage, nowMs: 1 });
+    book = upsertHostProfile(book, makeProfile({ hostId: 'host-a', hostPublicKey: 'pub-a2' }), { storage, nowMs: 2 });
+    book = upsertHostProfile(book, makeProfile({ hostId: 'host-b', hostPublicKey: 'pub-b' }), { storage, nowMs: 3 });
+    const entryA1 = book.hosts.find((h) => h.profile.hostPublicKey === 'pub-a1')!.id;
+    const entryA2 = book.hosts.find((h) => h.profile.hostPublicKey === 'pub-a2')!.id;
+    const entryB = book.hosts.find((h) => h.profile.hostId === 'host-b')!.id;
+    book = switchActiveHost(book, entryA1, storage);
+    const hostA1 = createControllableTransport('host-a', feeds);
+    const hostA2 = createControllableTransport('host-a', feeds);
+    const hostB = createControllableTransport('host-b', feeds);
+    const transportFor = (profile: ConnectionProfile) => profile.hostPublicKey === 'pub-a1'
+      ? hostA1.transport
+      : profile.hostPublicKey === 'pub-a2' ? hostA2.transport : hostB.transport;
+    let retained: ((item: MobileApprovalItem, decision: 'approve' | 'reject') => Promise<void>) | null = null;
+    const app = mountApp({
+      transportFactory: transportFor,
+      storage,
+      locks: createSerialLockManager(),
+      onDecisionHandlerChange: (handler) => { if (handler) retained = handler; },
+    }, '#/hosts/host-a/projects/proj-b/approvals/help:17', storage);
+    try {
+      await app.render();
+      await actAsync(async () => { hostA1.emitStatus(ONLINE); });
+      expect(app.container.textContent).toContain('pub-a1');
+      expect(app.container.textContent).toContain('pub-a2');
+      expect(app.container.textContent).not.toContain('host-b · host-b');
+      const surviving = book.hosts.find((h) => h.id === entryB)!;
+      const reloaded = loadHostProfileBook(storage);
+      saveHostProfileBook({
+        ...reloaded,
+        revision: reloaded.revision + 1,
+        activeId: entryB,
+        hosts: [surviving],
+      }, storage);
+      await actAsync(async () => { app.win.emitStorage(HOST_BOOK_STORAGE_KEY); });
+      expect(app.container.textContent).toContain('目标主机已移除，请重新选择或配对');
+      expect(app.container.textContent).not.toContain('host-b · host-b');
+      expect(findButtons(app.container, '批准')).toEqual([]);
+      expect([entryA1, entryA2].some((id) => loadHostProfileBook(storage).hosts.some((h) => h.id === id))).toBe(false);
+      const callsBefore = [...hostA1.requests, ...hostA2.requests, ...hostB.requests].length;
+      await actAsync(async () => { await retained!(makeItem({ id: 'help:17' }), 'approve'); });
+      expect([...hostA1.requests, ...hostA2.requests, ...hostB.requests].length).toBe(callsBefore);
+      expect(hostB.requests).toEqual([]);
+    } finally {
+      await app.dispose();
+    }
+  });
+
+  it('4. direct invocation of retained React approval callback during ambiguity (REV-004)', async () => {
+    const { storage } = makeTwoHostStorage();
+    const hostA = createControllableTransport('host-a', feeds);
+    const hostB = createControllableTransport('host-b', feeds);
+    let retained: ((item: MobileApprovalItem, decision: 'approve' | 'reject') => Promise<void>) | null = null;
+    const app = mountApp({
+      transportFactory: (profile) => (profile.hostId === 'host-a' ? hostA.transport : hostB.transport),
+      storage,
+      locks: createSerialLockManager(),
+      onDecisionHandlerChange: (handler) => { if (handler) retained = handler; },
+    }, '#/hosts/host-a/approvals/help:17', storage);
+    try {
+      await app.render();
+      await actAsync(async () => { hostA.emitStatus(ONLINE); });
+      expect(retained).not.toBeNull();
+      const staleCallback = retained!;
+      const callsBefore = [...hostA.requests, ...hostB.requests].length;
+      await actAsync(async () => { app.win.setHash('#/approvals/help:17'); });
+      expect(app.container.textContent).toContain('检测到多个主机');
+      expect([...hostA.requests, ...hostB.requests].length).toBe(callsBefore);
+      await actAsync(async () => { await staleCallback(makeItem({ id: 'help:17' }), 'approve'); });
+      expect([...hostA.requests, ...hostB.requests].length).toBe(callsBefore);
+      expect([...hostA.requests, ...hostB.requests].filter((r) => r.method === 'POST')).toEqual([]);
+      expect(hostA.defaultInbox.get('help:17')).toBe('open');
+      expect(hostB.defaultInbox.get('help:17')).toBe('open');
+    } finally {
+      await app.dispose();
+    }
+  });
+
+  it('5. mounted hashchange switch cannot resurrect cleared book under lock interleaving (REV-005)', async () => {
+    const { storage, entryA } = makeTwoHostStorage();
+    const initialRevision = loadHostProfileBook(storage).revision;
+    const held = createGatedLockManager();
+    const hostA = createControllableTransport('host-a', feeds);
+    const hostB = createControllableTransport('host-b', feeds);
+    const app = mountApp({
+      transportFactory: (profile) => (profile.hostId === 'host-a' ? hostA.transport : hostB.transport),
+      storage,
+      locks: held.locks,
+    }, '#/hosts/host-a/feed', storage);
+    try {
+      await app.render();
+      await actAsync(async () => { hostA.emitStatus(ONLINE); });
+      held.hold();
+      await actAsync(async () => {
+        app.win.setHash('#/hosts/host-b/projects/proj-b/approvals/help:17');
+      });
+      expect(loadHostProfileBook(storage).activeId).toBe(entryA);
+      const resetPromise = executeResetDeviceKeys({ storage, locks: held.locks });
+      await flushAsync();
+      held.release();
+      await resetPromise;
+      const finalBook = loadHostProfileBook(storage);
+      expect(finalBook.hosts).toEqual([]);
+      expect(finalBook.activeId).toBeNull();
+      expect(finalBook.revision).toBeGreaterThan(initialRevision);
+    } finally {
+      held.release();
+      await app.dispose();
+    }
+  });
+
+  it('6. two mounted Apps: synchronous identity teardown before delayed host-book clear (REV-006 + REV-007)', async () => {
+    const storage = createMemoryStorage();
+    const held = createGatedLockManager();
+    const oldKeys = await loadOrCreateDeviceKeyPair(storage, held.locks);
+    let book: HostProfileBook = { schema: HOST_BOOK_SCHEMA, revision: 0, activeId: null, hosts: [] };
+    book = upsertHostProfile(book, makeProfile({ hostId: 'host-a', hostPublicKey: 'pub-a' }), { storage, nowMs: 1 });
+    book = upsertHostProfile(book, makeProfile({ hostId: 'host-b', hostPublicKey: 'pub-b' }), { storage, nowMs: 2 });
+    const entryA = book.hosts.find((h) => h.profile.hostId === 'host-a')!.id;
+    book = switchActiveHost(book, entryA, storage);
+    const hostATabA = createControllableTransport('host-a', feeds);
+    const hostATabB = createControllableTransport('host-a', feeds);
+    let retainedB: ((item: MobileApprovalItem, decision: 'approve' | 'reject') => Promise<void>) | null = null;
+    const winA = installMiniWindow(storage, '#/connect', false);
+    const winB = installMiniWindow(storage, '#/hosts/host-a/approvals/help:17', false);
+    const savedWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
+    const savedActEnv = (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT;
+    Object.defineProperty(globalThis, 'window', { value: winA.windowTarget, configurable: true, writable: true });
+    const tabA = mountApp({
+      storage, locks: held.locks, windowTarget: winA.windowTarget,
+      transportFactory: () => hostATabA.transport,
+    }, '#/connect', storage, winA);
+    const tabB = mountApp({
+      storage, locks: held.locks, windowTarget: winB.windowTarget,
+      transportFactory: () => hostATabB.transport,
+      onDecisionHandlerChange: (handler) => { if (handler) retainedB = handler; },
+    }, '#/hosts/host-a/approvals/help:17', storage, winB);
+    try {
+      await tabA.render();
+      await tabB.render();
+      await actAsync(async () => { hostATabA.emitStatus(ONLINE); hostATabB.emitStatus(ONLINE); });
+      expect(tabA.container.textContent).toContain(oldKeys.publicKey);
+      expect(tabB.container.textContent).toContain('待办与审批（1）');
+      const closeBefore = hostATabB.closeCount;
+      const callsBefore = hostATabB.requests.length;
+      held.hold();
+      await actAsync(async () => { clickButton(tabA.container, '重置密钥'); });
+      const rotated = JSON.parse(storage.getItem(DEVICE_KEYPAIR_STORAGE_KEY)!) as ExportedX25519KeyPair;
+      expect(rotated.publicKey).not.toBe(oldKeys.publicKey);
+      expect(loadHostProfileBook(storage).hosts).toHaveLength(2);
+      await actAsync(async () => { winB.emitStorage(DEVICE_KEYPAIR_STORAGE_KEY); });
+      expect(hostATabB.closeCount).toBe(closeBefore + 1);
+      expect(hostATabB.requests.length).toBe(callsBefore);
+      expect(hostATabB.statusListeners.size).toBe(0);
+      expect(tabB.container.textContent).toContain(rotated.publicKey);
+      expect(tabB.container.textContent).not.toContain(oldKeys.publicKey);
+      await actAsync(async () => { await retainedB!(makeItem({ id: 'help:17' }), 'approve'); });
+      expect(hostATabB.requests.filter((r) => r.method === 'POST')).toEqual([]);
+      expect(hostATabB.requests.length).toBe(callsBefore);
+      held.release();
+      await flushAsync();
+      expect(loadHostProfileBook(storage).hosts).toEqual([]);
+      await actAsync(async () => { winB.emitStorage(HOST_BOOK_STORAGE_KEY); });
+      expect(loadHostProfileBook(storage).hosts).toEqual([]);
+      await actAsync(async () => { clickButton(tabB.container, '添加主机'); });
+      await actAsync(async () => { clickButton(tabB.container, '保存并连接'); });
+      const saved = loadHostProfileBook(storage).hosts;
+      expect(saved).toHaveLength(1);
+      expect(saved[0]!.profile.clientPublicKey).toBe(rotated.publicKey);
+      expect(saved[0]!.profile.clientPrivateKeyPkcs8).toBe(rotated.privateKeyPkcs8);
+    } finally {
+      held.release();
+      await tabA.dispose();
+      await tabB.dispose();
+      if (savedWindow) Object.defineProperty(globalThis, 'window', savedWindow);
+      else delete (globalThis as { window?: unknown }).window;
     }
   });
 });
