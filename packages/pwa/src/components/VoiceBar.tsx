@@ -1,6 +1,21 @@
 import React, { useState } from 'react';
-import { toBase64Url } from '@synodx/protocol';
+import { buildVoiceTranscribePayload } from '../lib/voicePayload.js';
 import type { RemoteTransport } from '../lib/transport.js';
+
+async function transcribeClip(
+  transport: RemoteTransport,
+  bytes: Uint8Array,
+  onResult: (transcript: string, notice: string) => void,
+): Promise<void> {
+  const res = await transport.request<{ transcript?: string }>('POST', '/api/v1/voice/transcribe', {
+    body: buildVoiceTranscribePayload(bytes, { filename: 'clip.webm', locale: 'zh-CN' }),
+  });
+  if (res.status === 200 && res.body?.transcript) {
+    onResult(res.body.transcript, '本机离线 STT 转写完成，请确认发送');
+  } else {
+    onResult('', `离线 STT 不可用 (${res.status})，请使用输入法语音`);
+  }
+}
 
 export function VoiceBar({
   transport,
@@ -23,13 +38,8 @@ export function VoiceBar({
     try {
       const res = await transport.request('POST', '/api/v1/voice/intake', {
         body: {
-          project_id: projectId,
-          raw_transcript: prompt,
-          source: 'keyboard_dictation',
-          locale: 'zh-CN',
-          submit_as_help_request: true,
-          dispatch_turn: true,
-          mode: 'ask',
+          project_id: projectId, raw_transcript: prompt, source: 'keyboard_dictation', locale: 'zh-CN',
+          submit_as_help_request: true, dispatch_turn: true, mode: 'ask',
         },
       });
       if (res.status >= 200 && res.status < 300) {
@@ -65,15 +75,10 @@ export function VoiceBar({
         const bytes = new Uint8Array(await blob.arrayBuffer());
         setBusy(true);
         try {
-          const res = await transport.request<{ transcript?: string }>('POST', '/api/v1/voice/transcribe', {
-            body: { audio_b64: toBase64Url(bytes), filename: 'clip.webm', locale: 'zh-CN' },
+          await transcribeClip(transport, bytes, (transcript, notice) => {
+            if (transcript) setText(transcript);
+            onDispatched(notice);
           });
-          if (res.status === 200 && res.body?.transcript) {
-            setText(res.body.transcript);
-            onDispatched('本机离线 STT 转写完成，请确认发送');
-          } else {
-            onDispatched(`离线 STT 不可用 (${res.status})，请使用输入法语音`);
-          }
         } finally {
           setBusy(false);
         }
