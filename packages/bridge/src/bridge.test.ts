@@ -698,6 +698,44 @@ describe('@synodx/bridge end-to-end', () => {
     ]);
   });
 
+  it('SseFrameParser ignores a complete oversized comment before a valid event (S1-R3-001)', () => {
+    const parser = new SseFrameParser(60);
+    const frames = parser.push(`:${'x'.repeat(80)}\ndata: ok\n\n`);
+    expect(frames).toEqual([{ id: '', event: '', data: 'ok' }]);
+    expect((parser as unknown as { discardingEvent: boolean }).discardingEvent).toBe(false);
+  });
+
+  it('SseFrameParser discards chunk-split oversized comment interleaved in a valid event in O(1) memory (S1-R3-001)', () => {
+    const parser = new SseFrameParser(60);
+    const bufferLen = () => (parser as unknown as { lineBuffer: string }).lineBuffer.length;
+    expect(parser.push('id: ep-c:1\n:')).toEqual([]);
+    expect(bufferLen()).toBe(0);
+    expect(parser.push('x'.repeat(80))).toEqual([]);
+    expect(bufferLen()).toBe(0);
+    expect(parser.push('y'.repeat(80))).toEqual([]);
+    expect(bufferLen()).toBe(0);
+    expect((parser as unknown as { discardingEvent: boolean }).discardingEvent).toBe(false);
+    const frames = parser.push('\ndata: interleaved\n\n');
+    expect(frames).toEqual([{ id: 'ep-c:1', event: '', data: 'interleaved' }]);
+    expect(bufferLen()).toBe(0);
+  });
+
+  it('SseFrameParser does not clear discardingEvent on oversized comments (S1-R3-001)', () => {
+    const parser = new SseFrameParser(60);
+    const discardingEvent = () => (parser as unknown as { discardingEvent: boolean }).discardingEvent;
+    expect(parser.push(`data: ${'z'.repeat(80)}\n`)).toEqual([]);
+    expect(discardingEvent()).toBe(true);
+    expect(parser.push(`:${'x'.repeat(80)}\n`)).toEqual([]);
+    expect(discardingEvent()).toBe(true);
+    expect(parser.push(`:${'y'.repeat(80)}`)).toEqual([]);
+    expect(discardingEvent()).toBe(true);
+    expect(parser.push('\ndata: still-suppressed\n')).toEqual([]);
+    expect(discardingEvent()).toBe(true);
+    expect(parser.push('\n')).toEqual([]);
+    expect(discardingEvent()).toBe(false);
+    expect(parser.push('data: fresh\n\n')).toEqual([{ id: '', event: '', data: 'fresh' }]);
+  });
+
   it('LoopbackSseSubscriber cancels response body on every 401, 403 and 500 rejection', async () => {
     const statuses = [401, 403, 500];
     const spies: Array<() => number> = [];

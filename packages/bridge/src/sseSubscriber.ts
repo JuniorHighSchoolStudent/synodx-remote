@@ -76,6 +76,18 @@ export class SseFrameParser {
         chunk = chunk.slice(nl + 1);
         continue;
       }
+      // SSE comment lines (first char ':') are ignored regardless of size. Discard through
+      // '\n' in O(1) memory without touching discardingEvent, current bytes, or the in-progress event.
+      if ((this.lineBuffer.length === 0 && chunk[0] === ':') || this.lineBuffer.startsWith(':')) {
+        const nl = chunk.indexOf('\n');
+        this.lineBuffer = '';
+        if (nl === -1) {
+          this.discardingLine = true;
+          return frames;
+        }
+        chunk = chunk.slice(nl + 1);
+        continue;
+      }
       const nl = chunk.indexOf('\n');
       const combined = this.lineBuffer + (nl === -1 ? chunk : chunk.slice(0, nl + 1));
       // Hold back a trailing '\r' so a CRLF split across chunks is not measured prematurely.
