@@ -12,6 +12,7 @@ import type { NotificationDispatcher } from '@synodx/notifier';
 import { WebSocket } from 'ws';
 import type { HostBridgeStore } from './hostStore.js';
 import { LoopbackSynodxClient } from './localClient.js';
+import { LoopbackSseSubscriber } from './sseSubscriber.js';
 
 export interface HostOutboundBridgeOptions {
   relayWsUrl: string;
@@ -23,11 +24,18 @@ export interface HostOutboundBridgeOptions {
   initialBackoffMs?: number;
   maxBackoffMs?: number;
   fetchFn?: typeof fetch;
+  enableSseSubscription?: boolean;
+  sseAuthToken?: string;
+  sseAuthMode?: 'bearer' | 'session_token';
+  sseProjectId?: string;
+  sseTelemetryThrottleMs?: number;
+  sseMaxEventBytes?: number;
 }
 
 export class HostOutboundBridge {
   private readonly options: HostOutboundBridgeOptions;
   private readonly localClient: LoopbackSynodxClient;
+  private readonly sseSubscriber: LoopbackSseSubscriber | null;
   private readonly sessions = new Map<string, E2eeChannelSession>();
   private ws: WebSocket | null = null;
   private stopped = false;
@@ -38,12 +46,36 @@ export class HostOutboundBridge {
 
   constructor(options: HostOutboundBridgeOptions) {
     this.options = options;
-    this.localClient = new LoopbackSynodxClient(options.localSynodxUrl, options.fetchFn);
+    this.localClient = new LoopbackSynodxClient(options.localSynodxUrl, {
+      fetchFn: options.fetchFn,
+      hostId: options.store.hostId,
+      getLatestCursor: () => this.sseSubscriber?.getLatestCursor() ?? '',
+    });
+    this.sseSubscriber = options.enableSseSubscription ? this.createSseSubscriber() : null;
     this.backoffMs = options.initialBackoffMs ?? 500;
+  }
+
+  private createSseSubscriber(): LoopbackSseSubscriber {
+    const options = this.options;
+    return new LoopbackSseSubscriber({
+      localSynodxUrl: options.localSynodxUrl,
+      authToken: options.sseAuthToken,
+      authMode: options.sseAuthMode,
+      projectId: options.sseProjectId,
+      telemetryThrottleMs: options.sseTelemetryThrottleMs,
+      maxEventBytes: options.sseMaxEventBytes,
+      fetchFn: options.fetchFn,
+      onEvent: (evt, notify) => this.broadcastEvent(evt, notify),
+      onDeviceRevoked: (deviceId) => {
+        const dev = this.options.store.getDevice(deviceId);
+        if (dev && !dev.revoked) this.revokeDevice(deviceId);
+      },
+    });
   }
 
   start(): Promise<void> {
     this.stopped = false;
+    this.sseSubscriber?.start();
     return new Promise((resolve) => {
       this.connectedPromiseResolve = resolve;
       this.connect();
@@ -56,6 +88,7 @@ export class HostOutboundBridge {
     if (this.pingTimer) clearInterval(this.pingTimer);
     this.reconnectTimer = null;
     this.pingTimer = null;
+    await this.sseSubscriber?.stop();
     if (this.ws) {
       const sock = this.ws;
       this.ws = null;
