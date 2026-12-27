@@ -13,6 +13,7 @@ export interface HostBookMutationOptions {
   storage?: StorageLike;
   locks?: LockManagerLike;
   beforePersistHook?: () => Promise<void>;
+  shouldCommit?: () => boolean;
 }
 
 export async function withHostBookLock<T>(
@@ -266,6 +267,9 @@ async function persistLockedHostBook(
     if (current.revision !== stored.revision) throw new HostBookStorageError('host_book_stale_revision');
     const computed = compute(current);
     const next: HostProfileBook = { ...computed, revision: current.revision + 1 };
+    if (options?.shouldCommit && !options.shouldCommit()) {
+      throw new HostBookStorageError('host_book_mutation_aborted');
+    }
     saveHostProfileBook(next, target ?? undefined);
     return next;
   });
