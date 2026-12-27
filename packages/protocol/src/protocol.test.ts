@@ -8,10 +8,18 @@ import {
   E2eeSecurityError,
   encodePairingFragment,
   generateX25519KeyPair,
+  isSafeHostId,
+  isSafeProjectScopeId,
+  isSafeTargetId,
+  MAX_DEEP_LINK_FRAGMENT_LENGTH,
   MAX_PAIRING_INPUT_LENGTH,
   mintRelayTicket,
   PAIRING_BUNDLE_SCHEMA,
   parsePairingInput,
+  PATH_OR_SECRET_TEST_RE,
+  SAFE_HOST_ID_RE,
+  SAFE_PROJECT_ID_RE,
+  SAFE_TARGET_ID_RE,
   sanitizeNotifySummary,
   toBase64,
   toBase64Url,
@@ -366,5 +374,201 @@ describe('@synodx/protocol fragment-only pairing bundle', () => {
     expect(parsePairingInput(rawJson({ key_epoch: 0 })).ok).toBe(false);
     expect(parsePairingInput(rawJson({ host_pubkey: toBase64Url(new Uint8Array(10)) })).ok).toBe(false);
     expect(parsePairingInput(rawJson({ relay_ticket: 'invalid-ticket' })).ok).toBe(false);
+  });
+});
+
+describe('@synodx/protocol S3 multi-host deep-link sanitization', () => {
+  const SECRET = 'sk-secret123456789012345';
+
+  it('keeps project_id required with unknown-project default and redacts sk- tokens and paths', () => {
+    expect(sanitizeNotifySummary({}).project_id).toBe('unknown-project');
+    expect(sanitizeNotifySummary({ project_id: 123 }).project_id).toBe('unknown-project');
+    expect(sanitizeNotifySummary({ project_id: '   ' }).project_id).toBe('unknown-project');
+
+    const clean = sanitizeNotifySummary({
+      project_id: `proj ${SECRET} /Users/june/secret.txt`,
+      action_kind: 'help_request',
+    });
+    expect(clean.project_id).toBe('proj [redacted] [redacted]');
+    expect(clean.project_id).not.toContain(SECRET);
+    expect(clean.project_id).not.toContain('/Users/june/secret.txt');
+  });
+
+  it('never oscillates on regex lastIndex across repeated and interleaved valid/secret calls', () => {
+    expect(PATH_OR_SECRET_TEST_RE.global).toBe(false);
+    for (let i = 0; i < 6; i += 1) {
+      expect(isSafeProjectScopeId(SECRET)).toBe(false);
+      expect(isSafeProjectScopeId('proj-scope-1')).toBe(true);
+      expect(isSafeHostId(SECRET)).toBe(false);
+      expect(isSafeHostId('host-1')).toBe(true);
+      expect(isSafeTargetId(SECRET)).toBe(false);
+      expect(isSafeTargetId('help:17')).toBe(true);
+
+      const clean = sanitizeNotifySummary({
+        action_kind: 'help_request',
+        host_id: SECRET,
+        scope_project_id: SECRET,
+        target_id: SECRET,
+        expected_revision: 3,
+      });
+      expect(clean.host_id).toBeUndefined();
+      expect(clean.scope_project_id).toBeUndefined();
+      expect(clean.target_id).toBe('');
+      expect(clean.expected_revision).toBeUndefined();
+    }
+    // Four+ consecutive secret calls to each guard must all deterministically reject.
+    for (let i = 0; i < 5; i += 1) {
+      expect(isSafeProjectScopeId(SECRET)).toBe(false);
+    }
+    for (let i = 0; i < 5; i += 1) {
+      expect(isSafeHostId(SECRET)).toBe(false);
+    }
+    for (let i = 0; i < 5; i += 1) {
+      expect(isSafeTargetId(SECRET)).toBe(false);
+      expect(sanitizeNotifySummary({ action_kind: 'turn_approval', target_id: SECRET }).target_id).toBe('');
+    }
+  });
+
+  it('exports stateless identifier/fragment constants and guards', () => {
+    expect(SAFE_HOST_ID_RE.test('host-1')).toBe(true);
+    expect(SAFE_HOST_ID_RE.test('host:1')).toBe(false);
+    expect(SAFE_PROJECT_ID_RE.test('team:proj-1')).toBe(true);
+    expect(SAFE_TARGET_ID_RE.test('help:17')).toBe(true);
+    expect(MAX_DEEP_LINK_FRAGMENT_LENGTH).toBe(320);
+    expect(isSafeHostId(' host-1 ')).toBe(true);
+    expect(isSafeProjectScopeId(' proj:1 ')).toBe(true);
+    expect(isSafeTargetId(' help:17 ')).toBe(true);
+    expect(isSafeHostId('')).toBe(false);
+    expect(isSafeHostId('a'.repeat(65))).toBe(false);
+    expect(isSafeProjectScopeId('a'.repeat(65))).toBe(false);
+    expect(isSafeTargetId('a'.repeat(129))).toBe(false);
+  });
+
+  it('preserves valid host_id, scope_project_id, and expected_revision on help_request', () => {
+    const clean = sanitizeNotifySummary({
+      action_kind: 'help_request',
+      project_id: 'synodx',
+      host_id: '  pc-home  ',
+      scope_project_id: '  org:project-7  ',
+      target_id: '  help:17  ',
+      expected_revision: 42,
+    });
+    expect(clean.host_id).toBe('pc-home');
+    expect(clean.scope_project_id).toBe('org:project-7');
+    expect(clean.target_id).toBe('help:17');
+    expect(clean.expected_revision).toBe(42);
+  });
+
+  it('omits invalid/secret host_id and scope_project_id', () => {
+    const clean = sanitizeNotifySummary({
+      action_kind: 'help_request',
+      host_id: 'bad/host',
+      scope_project_id: 'Bearer abc1234567890',
+      target_id: 'help:17',
+      expected_revision: 5,
+    });
+    expect('host_id' in clean).toBe(false);
+    expect('scope_project_id' in clean).toBe(false);
+    expect(clean.expected_revision).toBe(5);
+  });
+
+  it('strips expected_revision on turn_approval, view_only, and invalid numbers', () => {
+    for (const action_kind of ['turn_approval', 'view_only'] as const) {
+      const clean = sanitizeNotifySummary({
+        action_kind,
+        target_id: 'help:17',
+        expected_revision: 9,
+      });
+      expect(clean.expected_revision).toBeUndefined();
+    }
+    for (const bad of [0, -1, 1.5, Number.NaN, Number.MAX_SAFE_INTEGER + 1, '9', null]) {
+      const clean = sanitizeNotifySummary({
+        action_kind: 'help_request',
+        target_id: 'help:17',
+        expected_revision: bad,
+      });
+      expect(clean.expected_revision).toBeUndefined();
+    }
+    const noTarget = sanitizeNotifySummary({
+      action_kind: 'help_request',
+      target_id: '',
+      expected_revision: 3,
+    });
+    expect(noTarget.expected_revision).toBeUndefined();
+  });
+
+  it('preserves colon target ID identically in target_id and deep_link_fragment', () => {
+    const fragment = '#/hosts/pc-home/projects/org:proj/approvals/help:17';
+    const clean = sanitizeNotifySummary({
+      action_kind: 'help_request',
+      host_id: 'pc-home',
+      scope_project_id: 'org:proj',
+      target_id: 'help:17',
+      deep_link_fragment: fragment,
+      expected_revision: 2,
+    });
+    expect(clean.target_id).toBe('help:17');
+    expect(clean.deep_link_fragment).toBe(fragment);
+    expect(clean.expected_revision).toBe(2);
+  });
+
+  it('survives the max-length 64/64/128 multi-host approval route intact', () => {
+    const hostId = 'h'.repeat(64);
+    const scopeProjectId = 'p'.repeat(64);
+    const targetId = 't'.repeat(128);
+    const fragment = `#/hosts/${hostId}/projects/${scopeProjectId}/approvals/${targetId}`;
+    expect(fragment.length).toBe(285);
+    expect(fragment.length).toBeLessThanOrEqual(MAX_DEEP_LINK_FRAGMENT_LENGTH);
+
+    const clean = sanitizeNotifySummary({
+      action_kind: 'help_request',
+      host_id: hostId,
+      scope_project_id: scopeProjectId,
+      target_id: targetId,
+      deep_link_fragment: fragment,
+      expected_revision: 7,
+    });
+    expect(clean.host_id).toBe(hostId);
+    expect(clean.scope_project_id).toBe(scopeProjectId);
+    expect(clean.target_id).toBe(targetId);
+    expect(clean.deep_link_fragment).toBe(fragment);
+    expect(clean.expected_revision).toBe(7);
+  });
+
+  it('fails closed on 129-char actionable target_id and secret-like target/fragment', () => {
+    const overLimit = sanitizeNotifySummary({
+      action_kind: 'help_request',
+      target_id: 't'.repeat(129),
+      deep_link_fragment: '#/feed',
+      expected_revision: 4,
+    });
+    expect(overLimit.target_id).toBe('');
+    expect(overLimit.expected_revision).toBeUndefined();
+
+    const secretTarget = sanitizeNotifySummary({
+      action_kind: 'turn_approval',
+      target_id: SECRET,
+      deep_link_fragment: `#/hosts/pc-home/projects/${SECRET}/approvals/1`,
+      expected_revision: 4,
+    });
+    expect(secretTarget.target_id).toBe('');
+    expect(secretTarget.deep_link_fragment).toBe('#/feed');
+    expect(secretTarget.expected_revision).toBeUndefined();
+  });
+
+  it('rejects .. traversal and oversized deep_link_fragment to #/feed', () => {
+    for (const bad of [
+      '#/hosts/a/../b/approvals/1',
+      '#/hosts/a/%2e%2e/b',
+      '#/feed?' + 'a'.repeat(400),
+      '#/feed\n#/other',
+      'javascript:alert(1)',
+      '',
+    ]) {
+      expect(sanitizeNotifySummary({ deep_link_fragment: bad }).deep_link_fragment).toBe('#/feed');
+    }
+    expect(sanitizeNotifySummary({ deep_link_fragment: '#/hosts/a/projects/b/approvals/1' }).deep_link_fragment).toBe(
+      '#/hosts/a/projects/b/approvals/1',
+    );
   });
 });
