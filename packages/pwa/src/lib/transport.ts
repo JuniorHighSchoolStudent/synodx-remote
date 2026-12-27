@@ -13,6 +13,7 @@ import {
   loadChannelWatermarks,
   reserveNextClientSendSeq,
   saveChannelWatermarks,
+  WatermarkStorageError,
   type StorageLike,
 } from './keyStore.js';
 
@@ -66,6 +67,7 @@ interface PendingRequest {
   reject(err: Error): void;
 }
 
+const WATERMARK_STORAGE_UNAVAILABLE_NOTE = '本地序列号存储不可用，无法安全续接会话';
 const inProcessChannelLocks = new Map<string, Promise<void>>();
 
 async function withInProcessChannelLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
@@ -193,11 +195,11 @@ export class E2eeWssTransport implements RemoteTransport {
   private initAndConnect(): Promise<void> {
     if (!this.initPromise) {
       this.initPromise = this.doInitAndConnect().catch((err: unknown) => {
-        this.emitStatus({
-          connected: false,
-          hostOnline: false,
-          note: `E2EE 初始化失败：${this.safeErrorLabel(err)}`,
-        });
+        this.emitStatus(
+          err instanceof WatermarkStorageError
+            ? { connected: false, hostOnline: false, note: WATERMARK_STORAGE_UNAVAILABLE_NOTE }
+            : { connected: false, hostOnline: false, note: `E2EE 初始化失败：${this.safeErrorLabel(err)}` },
+        );
         throw err;
       });
     }
@@ -239,7 +241,14 @@ export class E2eeWssTransport implements RemoteTransport {
     const delay = this.options.reconnectDelayMs ?? 2000;
     this.reconnectTimer = globalThis.setTimeout(() => {
       this.reconnectTimer = null;
-      if (!this.closed && this.session) this.connectSocket();
+      if (this.closed || !this.session) return;
+      try {
+        this.connectSocket();
+      } catch (err) {
+        if (err instanceof WatermarkStorageError) {
+          this.emitStatus({ connected: false, hostOnline: false, note: WATERMARK_STORAGE_UNAVAILABLE_NOTE });
+        }
+      }
     }, delay);
   }
 
@@ -322,7 +331,10 @@ export class E2eeWssTransport implements RemoteTransport {
         saveChannelWatermarks(this.channelKey, { lastRecvSeq: frame.seq }, this.storage);
         return opened;
       });
-    } catch {
+    } catch (err) {
+      if (err instanceof WatermarkStorageError) {
+        this.emitStatus({ connected: false, hostOnline: false, note: WATERMARK_STORAGE_UNAVAILABLE_NOTE });
+      }
       // Replayed, tampered, or stale frames are ignored without crashing the transport.
       return;
     }

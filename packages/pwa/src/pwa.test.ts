@@ -10,6 +10,7 @@ import {
   type ExportedX25519KeyPair,
   type MobileApprovalItem,
   type PairingBundleV1,
+  type RpcEventEnvelope,
   type RpcRequestEnvelope,
   type RpcResponseEnvelope,
   type E2eeWireFrame,
@@ -30,11 +31,13 @@ import {
   loadChannelWatermarks,
   loadOrCreateDeviceKeyPair,
   loadSavedProfile,
+  prepareProfileForSave,
   reconcileProfileWithDeviceKeys,
   reserveNextClientSendSeq,
   rotateDeviceKeyPair,
   saveChannelWatermarks,
   saveProfile,
+  WatermarkStorageError,
   type StorageLike,
 } from './lib/keyStore.js';
 import { consumePairingHash, importPairingBundle } from './lib/pairingImport.js';
@@ -316,6 +319,25 @@ function createMemoryStorage(initial: Record<string, string> = {}) {
   };
 }
 
+function createWatermarkStorage(initial: Record<string, string> = {}) {
+  const inner = createMemoryStorage(initial);
+  const fail = { getItem: false, setItem: false };
+  const storage: StorageLike = {
+    getItem(key: string) {
+      if (fail.getItem && key.startsWith('synodx_remote_seq_v1:')) throw new Error('storage_read_failed');
+      return inner.getItem(key);
+    },
+    setItem(key: string, value: string) {
+      if (fail.setItem && key.startsWith('synodx_remote_seq_v1:')) throw new Error('storage_write_failed');
+      inner.setItem(key, value);
+    },
+    removeItem(key: string): void {
+      inner.removeItem(key);
+    },
+  };
+  return { storage, map: inner.map, fail };
+}
+
 function makeProfile(overrides: Partial<ConnectionProfile> = {}): ConnectionProfile {
   return {
     mode: 'relay_e2ee',
@@ -421,9 +443,9 @@ describe('keyStore persistent device keys and per-channel watermarks', () => {
     expect(loadChannelWatermarks('chan-b', storage)).toEqual({ sendSeq: 0, lastRecvSeq: 0 });
 
     storage.setItem(channelSeqStorageKey('corrupt'), '{not json');
-    expect(loadChannelWatermarks('corrupt', storage)).toEqual({ sendSeq: 0, lastRecvSeq: 0 });
+    expect(() => loadChannelWatermarks('corrupt', storage)).toThrow(WatermarkStorageError);
     storage.setItem(channelSeqStorageKey('bad-values'), JSON.stringify({ sendSeq: -1, lastRecvSeq: 2.5 }));
-    expect(loadChannelWatermarks('bad-values', storage)).toEqual({ sendSeq: 0, lastRecvSeq: 0 });
+    expect(() => loadChannelWatermarks('bad-values', storage)).toThrow(WatermarkStorageError);
   });
 
   it('createDefaultProfile populates persistent keys with keyEpoch 1 in Node', async () => {
@@ -852,6 +874,267 @@ describe('E2eeWssTransport concurrent transport locking', () => {
       t1.close();
       t2.close();
     }
+  });
+});
+
+describe('fail-closed watermark storage primitives', () => {
+  function expectWatermarkError(fn: () => unknown, message: string): void {
+    try {
+      fn();
+      throw new Error('expected WatermarkStorageError');
+    } catch (err) {
+      expect(err).toBeInstanceOf(WatermarkStorageError);
+      expect((err as WatermarkStorageError).code).toBe('watermark_storage_error');
+      expect((err as WatermarkStorageError).message).toBe(message);
+    }
+  }
+
+  it('throws WatermarkStorageError on getItem failure, corrupt JSON, and invalid structure', () => {
+    const { storage, fail } = createWatermarkStorage();
+    expect(loadChannelWatermarks('chan', storage)).toEqual({ sendSeq: 0, lastRecvSeq: 0 });
+    expect(loadChannelWatermarks('chan', null)).toEqual({ sendSeq: 0, lastRecvSeq: 0 });
+
+    fail.getItem = true;
+    expectWatermarkError(() => loadChannelWatermarks('chan', storage), 'watermark_read_failed');
+    expectWatermarkError(() => saveChannelWatermarks('chan', { sendSeq: 1 }, storage), 'watermark_read_failed');
+    expectWatermarkError(() => reserveNextClientSendSeq('chan', storage), 'watermark_read_failed');
+    fail.getItem = false;
+
+    for (const raw of ['{not json', 'null', '[]', '{"sendSeq":1}', '{"sendSeq":-1,"lastRecvSeq":2.5}']) {
+      storage.setItem(channelSeqStorageKey('chan'), raw);
+      expectWatermarkError(() => loadChannelWatermarks('chan', storage), 'watermark_corrupt');
+    }
+    expectWatermarkError(() => reserveNextClientSendSeq('chan', storage), 'watermark_corrupt');
+
+    fail.setItem = true;
+    storage.removeItem(channelSeqStorageKey('chan'));
+    expectWatermarkError(() => saveChannelWatermarks('chan', { sendSeq: 1 }, storage), 'watermark_write_failed');
+    expectWatermarkError(() => reserveNextClientSendSeq('chan', storage), 'watermark_write_failed');
+  });
+});
+
+describe('fail-closed watermark storage outbound', () => {
+  it('rejects request() without sending a frame or advancing sendSeq when setItem throws', async () => {
+    const hostKeys = await generateX25519KeyPair();
+    const clientKeys = await generateX25519KeyPair();
+    const profile = makeProfile({
+      hostPublicKey: hostKeys.publicKey,
+      clientPrivateKeyPkcs8: clientKeys.privateKeyPkcs8,
+      clientPublicKey: clientKeys.publicKey,
+      relayTicket: 'secret-relay-ticket',
+    });
+    const hostSession = await deriveHostSession(hostKeys, clientKeys);
+    const relay = createHostRelayHarness(hostSession);
+    const { storage, fail } = createWatermarkStorage();
+    fail.setItem = true;
+    const transport = new E2eeWssTransport(profile, { storage, wsFactory: relay.wsFactory, rpcTimeoutMs: 2000 });
+    try {
+      await transport.ready();
+      await expect(transport.request('GET', '/api/v1/mobile/feed')).rejects.toBeInstanceOf(WatermarkStorageError);
+      expect(relay.frames).toHaveLength(0);
+      expect(relay.hostErrors).toEqual([]);
+      fail.setItem = false;
+      const res = await transport.request<{ seq: number }>('GET', '/api/v1/mobile/feed');
+      expect(res.body.seq).toBe(1);
+      expect(relay.frames.map((frame) => frame.seq)).toEqual([1]);
+    } finally {
+      transport.close();
+    }
+  });
+});
+
+describe('fail-closed watermark storage inbound and init', () => {
+  it('prevents pending resolution and onEvent dispatch when setItem throws on inbound receive', async () => {
+    const hostKeys = await generateX25519KeyPair();
+    const clientKeys = await generateX25519KeyPair();
+    const profile = makeProfile({
+      hostPublicKey: hostKeys.publicKey,
+      clientPrivateKeyPkcs8: clientKeys.privateKeyPkcs8,
+      clientPublicKey: clientKeys.publicKey,
+      relayTicket: 'secret-relay-ticket',
+    });
+    const hostSession = await deriveHostSession(hostKeys, clientKeys);
+    const relay = createHostRelayHarness(hostSession);
+    const { storage, fail } = createWatermarkStorage();
+    const wsFactory = (url: string): WebSocketLike => {
+      const socket = relay.wsFactory(url) as FakeSocket;
+      const baseSend = socket.send;
+      socket.send = (data: string): void => {
+        baseSend(data);
+        fail.setItem = true;
+      };
+      return socket;
+    };
+    const transport = new E2eeWssTransport(profile, { storage, wsFactory, rpcTimeoutMs: 2000 });
+    try {
+      await transport.ready();
+      const statuses: ConnectionStatus[] = [];
+      const events: RpcEventEnvelope[] = [];
+      transport.onStatus((st) => statuses.push(st));
+      transport.onEvent((evt) => events.push(evt));
+      let settled = false;
+      void transport.request('GET', '/api/v1/mobile/feed').then(
+        () => { settled = true; },
+        () => { settled = true; },
+      );
+      await flushAsync();
+      expect(settled).toBe(false);
+      const event: RpcEventEnvelope = {
+        schema: RPC_SCHEMA,
+        kind: 'event',
+        cursor_id: 'c-1',
+        event_type: 'feed_updated',
+        state_revision: 'r-1',
+        payload: { ok: true },
+      };
+      relay.sockets[0]!.deliver(await hostSession.seal(event));
+      await flushAsync();
+      expect(events).toEqual([]);
+      expect(statuses).toContainEqual({
+        connected: false,
+        hostOnline: false,
+        note: '本地序列号存储不可用，无法安全续接会话',
+      });
+      expect(JSON.stringify(statuses)).not.toContain('secret-relay-ticket');
+    } finally {
+      transport.close();
+    }
+  });
+
+  it('emits safe status and does not connect when watermark storage is unavailable at init', async () => {
+    const hostKeys = await generateX25519KeyPair();
+    const clientKeys = await generateX25519KeyPair();
+    const profile = makeProfile({
+      hostPublicKey: hostKeys.publicKey,
+      clientPrivateKeyPkcs8: clientKeys.privateKeyPkcs8,
+      clientPublicKey: clientKeys.publicKey,
+      relayTicket: 'secret-relay-ticket',
+    });
+    const { storage, fail } = createWatermarkStorage();
+    fail.getItem = true;
+    let socketsCreated = 0;
+    const wsFactory = (): WebSocketLike => {
+      socketsCreated += 1;
+      return { readyState: 0, send() {}, close() {}, onmessage: null, onclose: null, onerror: null, onopen: null };
+    };
+    const transport = new E2eeWssTransport(profile, { storage, wsFactory });
+    const statuses: ConnectionStatus[] = [];
+    transport.onStatus((st) => statuses.push(st));
+    await expect(transport.ready()).rejects.toBeInstanceOf(WatermarkStorageError);
+    expect(socketsCreated).toBe(0);
+    expect(statuses).toEqual([{
+      connected: false,
+      hostOnline: false,
+      note: '本地序列号存储不可用，无法安全续接会话',
+    }]);
+    expect(JSON.stringify(statuses)).not.toContain('secret-relay-ticket');
+    transport.close();
+  });
+});
+
+describe('serialized device identity initialization', () => {
+  it('returns the exact same keypair to concurrent first-load callers', async () => {
+    const storage = createMemoryStorage();
+    const locks = createSerialLockManager();
+    const results = await Promise.all([
+      loadOrCreateDeviceKeyPair(storage, locks),
+      loadOrCreateDeviceKeyPair(storage, locks),
+      loadOrCreateDeviceKeyPair(storage, locks),
+    ]);
+    expect(results[0]).toEqual(results[1]);
+    expect(results[1]).toEqual(results[2]);
+    expect(JSON.parse(storage.getItem('synodx_remote_device_keypair_v1')!)).toEqual(results[0]);
+  });
+
+  it('serializes concurrent first-load callers with the in-process mutex fallback', async () => {
+    const storage = createMemoryStorage();
+    const results = await Promise.all([
+      loadOrCreateDeviceKeyPair(storage),
+      loadOrCreateDeviceKeyPair(storage),
+      loadOrCreateDeviceKeyPair(storage),
+    ]);
+    expect(results[0]).toEqual(results[1]);
+    expect(results[1]).toEqual(results[2]);
+    expect(JSON.parse(storage.getItem('synodx_remote_device_keypair_v1')!)).toEqual(results[0]);
+  });
+
+  it('serializes rotation against first-time initialization under the same lock', async () => {
+    const storage = createMemoryStorage();
+    const locks = createSerialLockManager();
+    const [initial, rotated] = await Promise.all([
+      loadOrCreateDeviceKeyPair(storage, locks),
+      rotateDeviceKeyPair(storage, locks),
+    ]);
+    expect(rotated.publicKey).not.toBe(initial.publicKey);
+    expect(JSON.parse(storage.getItem('synodx_remote_device_keypair_v1')!)).toEqual(
+      await loadOrCreateDeviceKeyPair(storage, locks),
+    );
+  });
+});
+
+describe('legacy relay private key preservation on unchanged save', () => {
+  it('keeps pre-S2 relay private key after reconcile/save/reload and completes encrypted RPC', async () => {
+    const hostKeys = await generateX25519KeyPair();
+    const legacyKeys = await generateX25519KeyPair();
+    const storage = createMemoryStorage();
+    const deviceKeys = await loadOrCreateDeviceKeyPair(storage);
+    expect(deviceKeys.privateKeyPkcs8).not.toBe(legacyKeys.privateKeyPkcs8);
+
+    const legacyProfile = makeProfile({
+      hostPublicKey: hostKeys.publicKey,
+      clientPrivateKeyPkcs8: legacyKeys.privateKeyPkcs8,
+      clientPublicKey: undefined,
+      relayTicket: 'legacy-ticket',
+    });
+    saveProfile(legacyProfile, storage);
+    const seeded = loadSavedProfile(storage)!;
+    const reconciled = reconcileProfileWithDeviceKeys(seeded, deviceKeys);
+    expect(reconciled.clientPrivateKeyPkcs8).toBe(legacyKeys.privateKeyPkcs8);
+    expect(reconciled.clientPublicKey).toBeUndefined();
+    saveProfile(prepareProfileForSave(reconciled, deviceKeys), storage);
+    const reloaded = loadSavedProfile(storage)!;
+    expect(reloaded.clientPrivateKeyPkcs8).toBe(legacyKeys.privateKeyPkcs8);
+    expect(reloaded.clientPublicKey).toBeUndefined();
+
+    const hostSession = await deriveHostSession(hostKeys, legacyKeys);
+    const relay = createHostRelayHarness(hostSession);
+    const transport = new E2eeWssTransport(reloaded, { storage, wsFactory: relay.wsFactory, rpcTimeoutMs: 2000 });
+    try {
+      await transport.ready();
+      const res = await transport.request<{ ok: boolean; seq: number }>('GET', '/api/v1/mobile/feed');
+      expect(res.status).toBe(200);
+      expect(res.body.ok).toBe(true);
+      expect(res.body.seq).toBe(1);
+      expect(relay.hostErrors).toEqual([]);
+    } finally {
+      transport.close();
+    }
+  });
+
+  it('binds only when private key is absent or already matches device keys', async () => {
+    const deviceKeys = await generateX25519KeyPair();
+    const otherKeys = await generateX25519KeyPair();
+    const empty = prepareProfileForSave(makeProfile({ clientPrivateKeyPkcs8: '', clientPublicKey: undefined }), deviceKeys);
+    expect(empty.clientPrivateKeyPkcs8).toBe(deviceKeys.privateKeyPkcs8);
+    expect(empty.clientPublicKey).toBe(deviceKeys.publicKey);
+
+    const matching = prepareProfileForSave(makeProfile({
+      clientPrivateKeyPkcs8: deviceKeys.privateKeyPkcs8,
+      clientPublicKey: 'stale-pub',
+    }), deviceKeys);
+    expect(matching.clientPrivateKeyPkcs8).toBe(deviceKeys.privateKeyPkcs8);
+    expect(matching.clientPublicKey).toBe(deviceKeys.publicKey);
+
+    const legacy = prepareProfileForSave(makeProfile({
+      clientPrivateKeyPkcs8: otherKeys.privateKeyPkcs8,
+      clientPublicKey: undefined,
+    }), deviceKeys);
+    expect(legacy.clientPrivateKeyPkcs8).toBe(otherKeys.privateKeyPkcs8);
+    expect(legacy.clientPublicKey).toBeUndefined();
+
+    expect(prepareProfileForSave(makeProfile(), null).clientPrivateKeyPkcs8).toBe('client-priv');
+    expect(prepareProfileForSave(makeProfile({ mode: 'direct_http' }), deviceKeys).clientPrivateKeyPkcs8)
+      .toBe('client-priv');
   });
 });
 

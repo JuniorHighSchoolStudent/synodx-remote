@@ -33,8 +33,11 @@ import {
   LoopbackSseSubscriber,
   assertLoopbackBaseUrl,
   parseBridgeCliArgs,
+  readBridgeStateWithSig,
   resolveBridgeEnvDefaults,
   runBridgeCliCommand,
+  setBridgeStateReadHook,
+  statSig,
   withStateLock,
   type BridgeCliResult,
 } from './index.js';
@@ -1847,4 +1850,128 @@ const bridges: HostOutboundBridge[] = [];
     const byId = Object.fromEntries(list.devices.map((d) => [d.device_id, d]));
     expect(byId['dev-live']?.revoked).toBe(true);
     expect(byId['dev-keep']?.revoked).toBe(true);
+  });
+
+  it('binds cached devices to the exact fd stat signature across a concurrent atomic commit', async () => {
+    const dir = makeTempDir();
+    const earlyKeys = await generateX25519KeyPair();
+    const lateKeys = await generateX25519KeyPair();
+    const writer = await HostBridgeStore.open(dir, 'host-toctou');
+    writer.registerDevice({
+      deviceId: 'dev-early', deviceToken: 'tok-early', clientPublicKey: earlyKeys.publicKey, role: 'viewer',
+    });
+    const sigBefore = statSig(statePath(dir));
+    const separate = await HostBridgeStore.openExisting(dir, 'host-toctou');
+    let armed = true;
+    let committedSig: string | null = null;
+    setBridgeStateReadHook(() => {
+      if (!armed) return;
+      armed = false;
+      separate.registerDevice({
+        deviceId: 'dev-late', deviceToken: 'tok-late', clientPublicKey: lateKeys.publicKey, role: 'owner',
+      });
+      committedSig = statSig(statePath(dir));
+    });
+    try {
+      const reader = await HostBridgeStore.open(dir, 'host-toctou');
+      expect(armed).toBe(false);
+      expect(committedSig).not.toBeNull();
+      expect(committedSig).not.toBe(sigBefore);
+      expect(reader.getDevice('dev-early')?.deviceId).toBe('dev-early');
+      expect(reader.getDevice('dev-late')?.deviceId).toBe('dev-late');
+      expect(reader.listAllDevices().map((d) => d.deviceId).sort()).toEqual(['dev-early', 'dev-late']);
+      const direct = readBridgeStateWithSig(statePath(dir));
+      expect(direct?.sig).toBe(statSig(statePath(dir)));
+      expect(direct?.state.devices['dev-late']?.deviceId).toBe('dev-late');
+    } finally {
+      setBridgeStateReadHook(undefined);
+    }
+  });
+
+  it('fails closed with state_corrupt on malformed nested device entries and bad host key material, preserving bytes', async () => {
+    const host = await generateX25519KeyPair();
+    const device = await generateX25519KeyPair();
+    const validDevice = {
+      deviceId: 'dev-good', deviceToken: 'tok-good', clientPublicKey: device.publicKey,
+      role: 'viewer', keyEpoch: 1, revoked: false, pairedAt: 1700000000,
+    };
+    const shortKey = 'A'.repeat(14); // 10 decoded bytes
+    const badDevices: Record<string, unknown>[] = [
+      { 'dev-bad': null },
+      { 'dev-bad': [validDevice] },
+      { 'dev-bad': { ...validDevice, deviceId: 'mismatch' } },
+      { 'dev-bad': { ...validDevice, deviceId: 'dev-bad', role: 'admin' } },
+      { 'dev-bad': { ...validDevice, deviceId: 'dev-bad', deviceToken: '' } },
+      { 'dev-bad': { ...validDevice, deviceId: 'dev-bad', clientPublicKey: shortKey } },
+      { 'dev-bad': { ...validDevice, deviceId: 'dev-bad', keyEpoch: 0 } },
+      { 'dev-bad': { ...validDevice, deviceId: 'dev-bad', revoked: 'no' } },
+      { 'dev-bad': { ...validDevice, deviceId: 'dev-bad', pairedAt: -1 } },
+    ];
+    const makePayload = (hostKeyPair: unknown, devices: unknown): string => JSON.stringify({
+      schema: 'synodx-bridge-state/1', hostId: 'h', hostKeyPair, devices,
+    });
+    const payloads = [
+      makePayload({ publicKey: shortKey, privateKeyPkcs8: host.privateKeyPkcs8 }, {}),
+      makePayload({ publicKey: host.publicKey, privateKeyPkcs8: shortKey }, {}),
+      ...badDevices.map((devices) =>
+        makePayload({ publicKey: host.publicKey, privateKeyPkcs8: host.privateKeyPkcs8 }, devices)),
+    ];
+    for (const payload of payloads) {
+      const dir = makeTempDir();
+      writeFileSync(statePath(dir), payload, 'utf-8');
+      await expect(HostBridgeStore.open(dir, undefined, { fallbackHostId: 'x' })).rejects.toThrow('state_corrupt');
+      await expect(HostBridgeStore.openExisting(dir)).rejects.toThrow('state_corrupt');
+      await expect(HostBridgeStore.preparePairContext(dir, 'dev-corrupt', undefined, 'x')).rejects.toThrow('state_corrupt');
+      const res = await runBridgeCliCommand(
+        ['pair', '--device-id', 'dev-corrupt', '--client-pubkey', device.publicKey, '--state-dir', dir],
+        cliEnv(dir),
+      );
+      expect(res.exitCode).toBe(1);
+      expect(res.stderr).toContain('state_corrupt');
+      expect(readFileSync(statePath(dir), 'utf-8')).toBe(payload);
+    }
+  });
+
+  it('resolves run overrides with the same precedence as pair and opens the persisted host', async () => {
+    const dir = makeTempDir();
+    const hostId = 'override-host-s2';
+    const relayWsUrl = 'wss://relay.override.example/ws';
+    const pwaBaseUrl = 'https://pwa.override.example/synodx';
+    const keys = await generateX25519KeyPair();
+    const env = cliEnv(dir, {
+      SYNODX_HOST_ID: 'env-host-should-lose',
+      RELAY_WS_URL: 'wss://relay.env.example/ws',
+      PWA_BASE_URL: 'https://pwa.env.example/synodx',
+    });
+    const pairRes = await runBridgeCliCommand(
+      ['pair', '--device-id', 'dev-run', '--client-pubkey', keys.publicKey,
+        '--state-dir', dir, '--host-id', hostId, '--relay-ws-url', relayWsUrl],
+      env,
+    );
+    const paired = parseCliJson(pairRes) as unknown as CliPairOutput;
+    const runRes = await runBridgeCliCommand(
+      ['run', '--state-dir', dir, '--host-id', hostId, '--relay-ws-url', relayWsUrl, '--pwa-base-url', pwaBaseUrl],
+      env,
+    );
+    expect(runRes.exitCode).toBe(0);
+    expect(runRes.runDaemon).toBe(true);
+    const cfg = runRes.daemonConfig;
+    expect(cfg).toBeDefined();
+    const defaults = resolveBridgeEnvDefaults(env);
+    expect(cfg!.stateDir).toBe(dir);
+    expect(cfg!.explicitHostId).toBe(hostId);
+    expect(cfg!.relayWsUrl).toBe(paired.relay_ws_url);
+    expect(cfg!.pwaBaseUrl).toBe(pwaBaseUrl);
+    expect(cfg!.fallbackHostId).toBe(defaults.fallbackHostId);
+    expect(cfg!.localSynodxUrl).toBe(defaults.localSynodxUrl);
+    const store = await HostBridgeStore.open(cfg!.stateDir, undefined, {
+      explicitHostId: cfg!.explicitHostId,
+      fallbackHostId: cfg!.fallbackHostId,
+    });
+    expect(store.hostId).toBe(paired.host_id);
+    expect(store.hostPublicKey).toBe(paired.host_pubkey);
+    expect(store.getDevice('dev-run')?.deviceId).toBe('dev-run');
+    const badRun = await runBridgeCliCommand(['run', '--device-id', 'dev-run'], env);
+    expect(badRun.exitCode).toBe(1);
+    expect(badRun.stderr).toContain('unsupported_run_flag:--device-id');
   });

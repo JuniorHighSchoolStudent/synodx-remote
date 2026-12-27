@@ -1,6 +1,7 @@
 import {
   closeSync,
   existsSync,
+  fstatSync,
   mkdirSync,
   openSync,
   readFileSync,
@@ -14,10 +15,21 @@ import { randomBytes } from 'node:crypto';
 import path from 'node:path';
 import {
   channelWatermarkKey,
+  fromBase64Url,
   generateX25519KeyPair,
   type DeviceRole,
   type ExportedX25519KeyPair,
 } from '@synodx/protocol';
+
+const DEVICE_ID_RE = /^[A-Za-z0-9._-]{1,64}$/;
+const VALID_ROLES = new Set<DeviceRole>(['viewer', 'operator', 'owner']);
+
+let bridgeStateReadHook: (() => void) | undefined;
+
+/** Optional deterministic test hook invoked after closing a state fd read. */
+export function setBridgeStateReadHook(hook?: () => void): void {
+  bridgeStateReadHook = hook;
+}
 
 export interface PairedRemoteDevice {
   deviceId: string;
@@ -347,6 +359,21 @@ function normalizeHostId(value?: string): string | undefined {
   return trimmed.length > 0 ? trimmed : undefined;
 }
 
+function decodeKeyMaterial(value: unknown, exactBytes?: number): void {
+  if (typeof value !== 'string' || value.length === 0 || !/^[A-Za-z0-9_-]+$/.test(value)) {
+    throw new Error('state_corrupt');
+  }
+  let bytes: Uint8Array;
+  try {
+    bytes = fromBase64Url(value);
+  } catch {
+    throw new Error('state_corrupt');
+  }
+  if (exactBytes === undefined ? bytes.byteLength < 32 : bytes.byteLength !== exactBytes) {
+    throw new Error('state_corrupt');
+  }
+}
+
 function validateBridgeState(raw: unknown): HostBridgeState {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error('state_corrupt');
   const obj = raw as Record<string, unknown>;
@@ -355,12 +382,8 @@ function validateBridgeState(raw: unknown): HostBridgeState {
   const kp = obj.hostKeyPair;
   if (!kp || typeof kp !== 'object' || Array.isArray(kp)) throw new Error('state_corrupt');
   const kpObj = kp as Record<string, unknown>;
-  if (typeof kpObj.publicKey !== 'string' || !/^[A-Za-z0-9_-]+$/.test(kpObj.publicKey)) {
-    throw new Error('state_corrupt');
-  }
-  if (typeof kpObj.privateKeyPkcs8 !== 'string' || !/^[A-Za-z0-9_-]+$/.test(kpObj.privateKeyPkcs8)) {
-    throw new Error('state_corrupt');
-  }
+  decodeKeyMaterial(kpObj.publicKey, 32);
+  decodeKeyMaterial(kpObj.privateKeyPkcs8);
   if (!obj.devices || typeof obj.devices !== 'object' || Array.isArray(obj.devices)) {
     throw new Error('state_corrupt');
   }
@@ -371,30 +394,78 @@ function validateBridgeState(raw: unknown): HostBridgeState {
     }
     revision = obj.revision;
   }
+  const devices: Record<string, PairedRemoteDevice> = {};
+  for (const [key, value] of Object.entries(obj.devices as Record<string, unknown>)) {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('state_corrupt');
+    const entry = value as Record<string, unknown>;
+    if (
+      typeof entry.deviceId !== 'string' ||
+      entry.deviceId !== key ||
+      !DEVICE_ID_RE.test(entry.deviceId) ||
+      !VALID_ROLES.has(entry.role as DeviceRole) ||
+      typeof entry.deviceToken !== 'string' ||
+      entry.deviceToken.length === 0 ||
+      typeof entry.clientPublicKey !== 'string' ||
+      typeof entry.keyEpoch !== 'number' ||
+      !Number.isSafeInteger(entry.keyEpoch) ||
+      entry.keyEpoch < 1 ||
+      typeof entry.revoked !== 'boolean' ||
+      typeof entry.pairedAt !== 'number' ||
+      !Number.isFinite(entry.pairedAt) ||
+      entry.pairedAt < 0
+    ) {
+      throw new Error('state_corrupt');
+    }
+    decodeKeyMaterial(entry.clientPublicKey, 32);
+    devices[key] = {
+      deviceId: entry.deviceId,
+      deviceToken: entry.deviceToken,
+      clientPublicKey: entry.clientPublicKey,
+      role: entry.role as DeviceRole,
+      keyEpoch: entry.keyEpoch,
+      revoked: entry.revoked,
+      pairedAt: entry.pairedAt,
+    };
+  }
   return {
     schema: 'synodx-bridge-state/1',
     hostId: obj.hostId,
-    hostKeyPair: { publicKey: kpObj.publicKey, privateKeyPkcs8: kpObj.privateKeyPkcs8 },
-    devices: obj.devices as Record<string, PairedRemoteDevice>,
+    hostKeyPair: { publicKey: kpObj.publicKey as string, privateKeyPkcs8: kpObj.privateKeyPkcs8 as string },
+    devices,
     revision,
   };
 }
 
-function readBridgeStateIfExists(filePath: string): HostBridgeState | null {
-  let text: string;
+/** Reads state and its stat signature from the exact same open file descriptor. */
+export function readBridgeStateWithSig(filePath: string): { state: HostBridgeState; sig: string } | null {
+  let fd: number;
   try {
-    text = readFileSync(filePath, 'utf-8');
+    fd = openSync(filePath, 'r');
   } catch (err) {
     if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') return null;
     throw new Error('state_corrupt');
   }
-  let raw: unknown;
+  let result: { state: HostBridgeState; sig: string };
   try {
-    raw = JSON.parse(text);
-  } catch {
-    throw new Error('state_corrupt');
+    const st = fstatSync(fd);
+    const sig = `${st.ino}:${st.ctimeMs}:${st.mtimeMs}:${st.size}`;
+    const raw = readFileSync(fd, 'utf-8');
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      throw new Error('state_corrupt');
+    }
+    result = { state: validateBridgeState(parsed), sig };
+  } finally {
+    closeSync(fd);
   }
-  return validateBridgeState(raw);
+  bridgeStateReadHook?.();
+  return result;
+}
+
+function readBridgeStateIfExists(filePath: string): HostBridgeState | null {
+  return readBridgeStateWithSig(filePath)?.state ?? null;
 }
 
 function readBridgeStateRequired(filePath: string): HostBridgeState {
@@ -532,19 +603,19 @@ export class HostBridgeStore {
     }
     const explicitHostId = explicitFromOptions ?? explicitFromArg;
     const fallbackHostId = normalizeHostId(options?.fallbackHostId) ?? 'synodx-host';
-    const existing = readBridgeStateIfExists(filePath);
+    const existing = readBridgeStateWithSig(filePath);
     if (existing) {
-      if (explicitHostId && explicitHostId !== existing.hostId) throw new Error('host_id_mismatch');
-      return new HostBridgeStore(filePath, existing, statSig(filePath), options?.lockOptions);
+      if (explicitHostId && explicitHostId !== existing.state.hostId) throw new Error('host_id_mismatch');
+      return new HostBridgeStore(filePath, existing.state, existing.sig, options?.lockOptions);
     }
     mkdirSync(stateDir, { recursive: true });
     return withStateLock(
       lockPath,
       async (assertLockOwned) => {
-        const raced = readBridgeStateIfExists(filePath);
+        const raced = readBridgeStateWithSig(filePath);
         if (raced) {
-          if (explicitHostId && explicitHostId !== raced.hostId) throw new Error('host_id_mismatch');
-          return new HostBridgeStore(filePath, raced, statSig(filePath), options?.lockOptions);
+          if (explicitHostId && explicitHostId !== raced.state.hostId) throw new Error('host_id_mismatch');
+          return new HostBridgeStore(filePath, raced.state, raced.sig, options?.lockOptions);
         }
         const hostKeyPair = await generateX25519KeyPair();
         const fresh: HostBridgeState = {
@@ -555,7 +626,13 @@ export class HostBridgeStore {
           revision: 1,
         };
         writeJsonAtomic(filePath, fresh, assertLockOwned);
-        return new HostBridgeStore(filePath, fresh, statSig(filePath), options?.lockOptions);
+        const committed = readBridgeStateWithSig(filePath);
+        return new HostBridgeStore(
+          filePath,
+          committed?.state ?? fresh,
+          committed?.sig ?? statSig(filePath),
+          options?.lockOptions,
+        );
       },
       options?.lockOptions,
     );
@@ -567,10 +644,11 @@ export class HostBridgeStore {
     lockOptions?: StateLockOptions,
   ): Promise<HostBridgeStore> {
     const filePath = path.join(stateDir, 'bridge-state.json');
-    const state = readBridgeStateRequired(filePath);
+    const read = readBridgeStateWithSig(filePath);
+    if (!read) throw new Error('state_not_found');
     const explicit = normalizeHostId(explicitHostId);
-    if (explicit && explicit !== state.hostId) throw new Error('host_id_mismatch');
-    return new HostBridgeStore(filePath, state, statSig(filePath), lockOptions);
+    if (explicit && explicit !== read.state.hostId) throw new Error('host_id_mismatch');
+    return new HostBridgeStore(filePath, read.state, read.sig, lockOptions);
   }
 
   static async preparePairContext(
@@ -682,15 +760,20 @@ export class HostBridgeStore {
   }
 
   syncFromDisk(): void {
-    const sig = statSig(this.filePath);
-    if (sig === this.lastStatSig) return;
-    let disk: HostBridgeState;
+    let read: { state: HostBridgeState; sig: string } | null;
     try {
-      disk = readBridgeStateRequired(this.filePath);
+      read = readBridgeStateWithSig(this.filePath);
     } catch (err) {
       console.warn(`[synodx-bridge] refusing to reload state: ${err instanceof Error ? err.message : String(err)}`);
       return;
     }
+    if (!read) {
+      if (this.lastStatSig === null) return;
+      console.warn('[synodx-bridge] refusing to reload state: state_not_found');
+      return;
+    }
+    if (read.sig === this.lastStatSig) return;
+    const disk = read.state;
     if (disk.hostId !== this.state.hostId || disk.hostKeyPair.publicKey !== this.state.hostKeyPair.publicKey) {
       console.warn('[synodx-bridge] refusing to reload state with mismatched host identity');
       return;
@@ -702,7 +785,7 @@ export class HostBridgeStore {
       devices: disk.devices,
       revision: disk.revision ?? 0,
     };
-    this.lastStatSig = sig;
+    this.lastStatSig = read.sig;
   }
 
   getDevice(deviceId: string): PairedRemoteDevice | undefined {
@@ -791,7 +874,7 @@ export class HostBridgeStore {
 
   private applyWrittenState(next: HostBridgeState): void {
     this.state = next;
-    this.lastStatSig = statSig(this.filePath);
+    this.lastStatSig = readBridgeStateWithSig(this.filePath)?.sig ?? statSig(this.filePath);
   }
 
   loadChannelWatermarks(

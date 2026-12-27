@@ -24,6 +24,15 @@ export interface BridgeEnvDefaults {
   pwaBaseUrl?: string;
 }
 
+export interface ResolvedDaemonRunConfig {
+  stateDir: string;
+  explicitHostId?: string;
+  fallbackHostId: string;
+  localSynodxUrl: string;
+  relayWsUrl?: string;
+  pwaBaseUrl?: string;
+}
+
 export interface ParsedBridgeCliArgs {
   command: BridgeCliSubcommand;
   deviceId?: string;
@@ -45,6 +54,7 @@ export interface BridgeCliResult {
   stdout: string;
   stderr: string;
   runDaemon?: boolean;
+  daemonConfig?: ResolvedDaemonRunConfig;
 }
 
 const COMMANDS = new Set<BridgeCliSubcommand>([
@@ -67,6 +77,13 @@ const FLAG_NAMES = new Set([
   '--pwa-base-url',
   '--state-dir',
   '--host-id',
+]);
+
+const RUN_ALLOWED_FLAGS = new Set([
+  '--state-dir',
+  '--host-id',
+  '--relay-ws-url',
+  '--pwa-base-url',
 ]);
 
 const VALID_ROLES = new Set<DeviceRole>(['viewer', 'operator', 'owner']);
@@ -319,6 +336,26 @@ function resolveCommandContext(args: ParsedBridgeCliArgs, env: NodeJS.ProcessEnv
   return { stateDir, explicitHostId, defaults };
 }
 
+function resolveDaemonRunConfig(
+  args: ParsedBridgeCliArgs,
+  env: NodeJS.ProcessEnv,
+): ResolvedDaemonRunConfig {
+  for (const flag of Object.keys(args.flags)) {
+    const canonical = flag.startsWith('--') ? flag : `--${flag}`;
+    if (!RUN_ALLOWED_FLAGS.has(canonical)) throw new Error(`unsupported_run_flag:${canonical}`);
+  }
+  const { stateDir, explicitHostId, defaults } = resolveCommandContext(args, env);
+  const relayWsUrl = args.relayWsUrl ?? defaults.relayWsUrl;
+  return {
+    stateDir,
+    explicitHostId,
+    fallbackHostId: defaults.fallbackHostId,
+    localSynodxUrl: defaults.localSynodxUrl,
+    relayWsUrl: relayWsUrl === undefined ? undefined : assertValidRelayWsUrl(relayWsUrl),
+    pwaBaseUrl: normalizeOptionalPwaBaseUrl(args.pwaBaseUrl ?? defaults.pwaBaseUrl),
+  };
+}
+
 async function runInfoCommand(args: ParsedBridgeCliArgs, env: NodeJS.ProcessEnv): Promise<BridgeCliResult> {
   const { stateDir, explicitHostId } = resolveCommandContext(args, env);
   const store = await HostBridgeStore.openExisting(stateDir, explicitHostId);
@@ -460,8 +497,10 @@ export async function runBridgeCliCommand(
   if (args.errors.length > 0) return errorOutput(args.errors[0] ?? 'invalid_cli_args');
   try {
     switch (args.command) {
-      case 'run':
-        return { exitCode: 0, stdout: '', stderr: '', runDaemon: true };
+      case 'run': {
+        const daemonConfig = resolveDaemonRunConfig(args, env);
+        return { exitCode: 0, stdout: '', stderr: '', runDaemon: true, daemonConfig };
+      }
       case 'info':
         return await runInfoCommand(args, env);
       case 'list-devices':

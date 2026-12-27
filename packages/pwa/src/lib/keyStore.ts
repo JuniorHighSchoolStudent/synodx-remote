@@ -1,5 +1,5 @@
 import { generateX25519KeyPair, type ExportedX25519KeyPair } from '@synodx/protocol';
-import type { ConnectionProfile } from './transport.js';
+import type { ConnectionProfile, LockManagerLike } from './transport.js';
 
 export type StorageLike = Pick<Storage, 'getItem' | 'setItem' | 'removeItem'>;
 
@@ -8,15 +8,26 @@ export interface ChannelWatermarks {
   lastRecvSeq: number;
 }
 
+export class WatermarkStorageError extends Error {
+  readonly code = 'watermark_storage_error';
+
+  constructor(message: string) {
+    super(message);
+    this.name = 'WatermarkStorageError';
+  }
+}
+
 const STORAGE_KEY = 'synodx_remote_profile_v1';
 const DEVICE_KEYPAIR_STORAGE_KEY = 'synodx_remote_device_keypair_v1';
 const CHANNEL_SEQ_PREFIX = 'synodx_remote_seq_v1:';
+const DEVICE_IDENTITY_LOCK_NAME = 'synodx-remote-device-identity';
+const inProcessIdentityLocks = new Map<unknown, Promise<void>>();
 
 export function getDefaultStorage(): StorageLike | null {
   return typeof window !== 'undefined' && window.localStorage ? window.localStorage : null;
 }
 
-function resolveStorage(storage?: StorageLike): StorageLike | null {
+function resolveStorage(storage?: StorageLike | null): StorageLike | null {
   return storage ?? getDefaultStorage();
 }
 
@@ -82,54 +93,100 @@ function persistDeviceKeyPair(keys: ExportedX25519KeyPair, storage: StorageLike 
   }
 }
 
-export async function loadOrCreateDeviceKeyPair(storage?: StorageLike): Promise<ExportedX25519KeyPair> {
-  const target = resolveStorage(storage);
-  if (target) {
-    try {
-      const existing = parseDeviceKeyPair(target.getItem(DEVICE_KEYPAIR_STORAGE_KEY));
-      if (existing) return existing;
-    } catch {
-      // Fall through to regenerate when storage reads fail.
-    }
+async function withIdentityLock<T>(
+  target: StorageLike | null,
+  locks: LockManagerLike | undefined,
+  fn: () => Promise<T>,
+): Promise<T> {
+  const injected = locks ?? (globalThis as unknown as { navigator?: { locks?: LockManagerLike } }).navigator?.locks;
+  if (injected && typeof injected.request === 'function') {
+    return injected.request(DEVICE_IDENTITY_LOCK_NAME, fn);
   }
-  const created = await generateX25519KeyPair();
-  persistDeviceKeyPair(created, target);
-  return created;
+  const key = target ?? globalThis;
+  const previous = inProcessIdentityLocks.get(key) ?? Promise.resolve();
+  let release!: () => void;
+  const current = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const tail = previous.then(() => current);
+  inProcessIdentityLocks.set(key, tail);
+  await previous;
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (inProcessIdentityLocks.get(key) === tail) inProcessIdentityLocks.delete(key);
+  }
 }
 
-export async function rotateDeviceKeyPair(storage?: StorageLike): Promise<ExportedX25519KeyPair> {
+export async function loadOrCreateDeviceKeyPair(
+  storage?: StorageLike,
+  locks?: LockManagerLike,
+): Promise<ExportedX25519KeyPair> {
   const target = resolveStorage(storage);
-  const created = await generateX25519KeyPair();
-  persistDeviceKeyPair(created, target);
-  return created;
+  return withIdentityLock(target, locks, async () => {
+    if (target) {
+      try {
+        // Re-read inside the identity lock: a concurrent caller may have already persisted the keypair.
+        const existing = parseDeviceKeyPair(target.getItem(DEVICE_KEYPAIR_STORAGE_KEY));
+        if (existing) return existing;
+      } catch {
+        // Fall through to regenerate when storage reads fail.
+      }
+    }
+    const created = await generateX25519KeyPair();
+    persistDeviceKeyPair(created, target);
+    return created;
+  });
+}
+
+export async function rotateDeviceKeyPair(
+  storage?: StorageLike,
+  locks?: LockManagerLike,
+): Promise<ExportedX25519KeyPair> {
+  const target = resolveStorage(storage);
+  return withIdentityLock(target, locks, async () => {
+    const created = await generateX25519KeyPair();
+    persistDeviceKeyPair(created, target);
+    return created;
+  });
 }
 
 export function channelSeqStorageKey(channelKey: string): string {
   return `${CHANNEL_SEQ_PREFIX}${channelKey}`;
 }
 
-export function loadChannelWatermarks(channelKey: string, storage?: StorageLike): ChannelWatermarks {
+export function loadChannelWatermarks(channelKey: string, storage?: StorageLike | null): ChannelWatermarks {
   const target = resolveStorage(storage);
-  const fallback: ChannelWatermarks = { sendSeq: 0, lastRecvSeq: 0 };
-  if (!target) return fallback;
+  if (!target) return { sendSeq: 0, lastRecvSeq: 0 };
+  const key = channelSeqStorageKey(channelKey);
+  let raw: string | null;
   try {
-    const raw = target.getItem(channelSeqStorageKey(channelKey));
-    if (!raw) return fallback;
-    const parsed = JSON.parse(raw) as Record<string, unknown> | null;
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return fallback;
-    return {
-      sendSeq: isValidWatermarkValue(parsed.sendSeq) ? parsed.sendSeq : 0,
-      lastRecvSeq: isValidWatermarkValue(parsed.lastRecvSeq) ? parsed.lastRecvSeq : 0,
-    };
+    raw = target.getItem(key);
   } catch {
-    return fallback;
+    throw new WatermarkStorageError('watermark_read_failed');
   }
+  if (raw === null) return { sendSeq: 0, lastRecvSeq: 0 };
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw new WatermarkStorageError('watermark_corrupt');
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new WatermarkStorageError('watermark_corrupt');
+  }
+  const record = parsed as Record<string, unknown>;
+  if (!isValidWatermarkValue(record.sendSeq) || !isValidWatermarkValue(record.lastRecvSeq)) {
+    throw new WatermarkStorageError('watermark_corrupt');
+  }
+  return { sendSeq: record.sendSeq, lastRecvSeq: record.lastRecvSeq };
 }
 
 export function saveChannelWatermarks(
   channelKey: string,
   update: { sendSeq?: number; lastRecvSeq?: number },
-  storage?: StorageLike,
+  storage?: StorageLike | null,
 ): ChannelWatermarks {
   const current = loadChannelWatermarks(channelKey, storage);
   const next: ChannelWatermarks = {
@@ -141,13 +198,13 @@ export function saveChannelWatermarks(
     try {
       target.setItem(channelSeqStorageKey(channelKey), JSON.stringify(next));
     } catch {
-      // Ignore storage quota / private-mode failures.
+      throw new WatermarkStorageError('watermark_write_failed');
     }
   }
   return next;
 }
 
-export function reserveNextClientSendSeq(channelKey: string, storage?: StorageLike): number {
+export function reserveNextClientSendSeq(channelKey: string, storage?: StorageLike | null): number {
   const current = loadChannelWatermarks(channelKey, storage);
   const next = current.sendSeq + 1;
   saveChannelWatermarks(channelKey, { sendSeq: next, lastRecvSeq: current.lastRecvSeq }, storage);
@@ -208,4 +265,16 @@ export function bindProfileToDeviceKeys(
     clientPrivateKeyPkcs8: deviceKeys.privateKeyPkcs8,
     clientPublicKey: deviceKeys.publicKey,
   };
+}
+
+export function prepareProfileForSave(
+  draft: ConnectionProfile,
+  deviceKeys: ExportedX25519KeyPair | null,
+): ConnectionProfile {
+  if (draft.mode !== 'relay_e2ee' || !deviceKeys) return { ...draft };
+  if (!draft.clientPrivateKeyPkcs8 || draft.clientPrivateKeyPkcs8 === deviceKeys.privateKeyPkcs8) {
+    return bindProfileToDeviceKeys(draft, deviceKeys);
+  }
+  // Non-empty legacy pre-S2 relay private key: preserve it until explicit pairing import or key reset.
+  return { ...draft };
 }

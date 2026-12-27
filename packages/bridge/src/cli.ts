@@ -8,15 +8,15 @@ import { HostOutboundBridge } from './bridge.js';
 import { resolveBridgeEnvDefaults, runBridgeCliCommand } from './cliCommands.js';
 import { HostBridgeStore } from './hostStore.js';
 
-function buildNotifierFromEnv(): NotificationDispatcher | undefined {
+function buildNotifierFromEnv(pwaBaseUrl?: string): NotificationDispatcher | undefined {
   const channels: NotifierChannel[] = [];
-  const pwaBaseUrl = process.env.PWA_BASE_URL || 'https://localhost/synodx';
+  const baseUrl = pwaBaseUrl || process.env.PWA_BASE_URL || 'https://localhost/synodx';
   if (process.env.FEISHU_WEBHOOK_URL) {
     channels.push(
       new FeishuWebhookNotifier({
         webhookUrl: process.env.FEISHU_WEBHOOK_URL,
         signingSecret: process.env.FEISHU_WEBHOOK_SECRET || undefined,
-        pwaBaseUrl,
+        pwaBaseUrl: baseUrl,
       }),
     );
   }
@@ -27,7 +27,7 @@ function buildNotifierFromEnv(): NotificationDispatcher | undefined {
         corpSecret: process.env.WECOM_CORP_SECRET,
         agentId: Number.parseInt(process.env.WECOM_AGENT_ID, 10),
         toUser: process.env.WECOM_TO_USER,
-        pwaBaseUrl,
+        pwaBaseUrl: baseUrl,
         relayEgressUrl: process.env.RELAY_WECOM_EGRESS_URL || undefined,
         relayAuthToken: process.env.RELAY_HOST_SECRET || undefined,
       }),
@@ -43,23 +43,23 @@ async function main(): Promise<void> {
     if (result.stderr) process.stderr.write(result.stderr);
     process.exit(result.exitCode);
   }
-  const defaults = resolveBridgeEnvDefaults(process.env);
-  const relayWsUrl = defaults.relayWsUrl || '';
+  const cfg = result.daemonConfig ?? resolveBridgeEnvDefaults(process.env);
+  const relayWsUrl = cfg.relayWsUrl || '';
   const relayHostSecret = process.env.RELAY_HOST_SECRET || '';
   if (!relayWsUrl || !relayHostSecret) {
     throw new Error('RELAY_WS_URL and RELAY_HOST_SECRET are required');
   }
-  const store = await HostBridgeStore.open(defaults.stateDir, undefined, {
-    explicitHostId: defaults.explicitHostId,
-    fallbackHostId: defaults.fallbackHostId,
+  const store = await HostBridgeStore.open(cfg.stateDir, undefined, {
+    explicitHostId: cfg.explicitHostId,
+    fallbackHostId: cfg.fallbackHostId,
   });
   const enableSse = process.env.SYNODX_ENABLE_SSE === 'true' || process.env.SYNODX_ENABLE_SSE === '1';
   const bridge = new HostOutboundBridge({
     relayWsUrl,
     relayHostSecret,
-    localSynodxUrl: defaults.localSynodxUrl,
+    localSynodxUrl: cfg.localSynodxUrl,
     store,
-    notifier: buildNotifierFromEnv(),
+    notifier: buildNotifierFromEnv(cfg.pwaBaseUrl),
     enableSseSubscription: enableSse,
     sseAuthToken: process.env.SYNODX_SSE_TOKEN || undefined,
     sseAuthMode: process.env.SYNODX_SSE_AUTH_MODE === 'session_token' ? 'session_token' : 'bearer',

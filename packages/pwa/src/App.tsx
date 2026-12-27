@@ -12,6 +12,7 @@ import {
   createDefaultProfile,
   loadOrCreateDeviceKeyPair,
   loadSavedProfile,
+  prepareProfileForSave,
   reconcileProfileWithDeviceKeys,
   rotateDeviceKeyPair,
   saveProfile,
@@ -425,9 +426,7 @@ function useProfileActions(args: {
 
   const applyDraft = () => {
     if (!draft) return;
-    const next = draft.mode === 'relay_e2ee' && deviceKeys
-      ? bindProfileToDeviceKeys(draft, deviceKeys)
-      : draft;
+    const next = prepareProfileForSave(draft, deviceKeys);
     saveProfile(next);
     setProfile(next);
     setDraft(next);
