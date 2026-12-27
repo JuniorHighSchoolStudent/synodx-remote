@@ -32,6 +32,7 @@ export interface HostOutboundBridgeOptions {
   sseProjectId?: string;
   sseTelemetryThrottleMs?: number;
   sseMaxEventBytes?: number;
+  feishuLongConn?: { start(): void; stop(): Promise<void> };
   beforeSessionDeriveHook?: (device: PairedRemoteDevice) => Promise<void> | void;
   beforeBroadcastQueueHook?: (deviceId: string) => Promise<void> | void;
 }
@@ -86,13 +87,13 @@ export class HostOutboundBridge {
       authToken: options.sseAuthToken,
       authMode: options.sseAuthMode,
       projectId: options.sseProjectId,
+      hostId: options.store.hostId,
       telemetryThrottleMs: options.sseTelemetryThrottleMs,
       maxEventBytes: options.sseMaxEventBytes,
       fetchFn: options.fetchFn,
       onEvent: (evt, notify) => this.broadcastEvent(evt, notify),
-      onDeviceRevoked: (deviceId) => {
-        const dev = this.options.store.getDevice(deviceId);
-        if (dev && !dev.revoked) this.revokeDevice(deviceId);
+      onDeviceRevoked: async (deviceId) => {
+        await this.revokeDeviceAsync(deviceId);
       },
     });
   }
@@ -100,6 +101,7 @@ export class HostOutboundBridge {
   start(): Promise<void> {
     this.stopped = false;
     this.sseSubscriber?.start();
+    this.options.feishuLongConn?.start();
     return new Promise((resolve) => {
       this.connectedPromiseResolve = resolve;
       this.connect();
@@ -112,6 +114,7 @@ export class HostOutboundBridge {
     if (this.pingTimer) clearInterval(this.pingTimer);
     this.reconnectTimer = null;
     this.pingTimer = null;
+    await this.options.feishuLongConn?.stop();
     await this.sseSubscriber?.stop();
     if (this.ws) {
       const sock = this.ws;
@@ -351,6 +354,13 @@ export class HostOutboundBridge {
 
   revokeDevice(deviceId: string): boolean {
     const revoked = this.options.store.revokeDevice(deviceId);
+    this.sessions.delete(deviceId);
+    this.sendRevoke(deviceId);
+    return revoked;
+  }
+
+  async revokeDeviceAsync(deviceId: string): Promise<boolean> {
+    const revoked = await this.options.store.revokeDeviceAsync(deviceId);
     this.sessions.delete(deviceId);
     this.sendRevoke(deviceId);
     return revoked;

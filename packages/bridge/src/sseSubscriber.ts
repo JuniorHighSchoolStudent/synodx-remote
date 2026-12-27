@@ -1,4 +1,5 @@
 import {
+  isSafeProjectScopeId,
   sanitizeNotifySummary,
   type NotifySummary,
   type RpcEventEnvelope,
@@ -17,6 +18,7 @@ export interface LoopbackSseSubscriberOptions {
   authToken?: string;
   authMode?: 'bearer' | 'session_token';
   projectId?: string;
+  hostId?: string;
   initialBackoffMs?: number;
   maxBackoffMs?: number;
   maxEventBytes?: number;
@@ -26,7 +28,7 @@ export interface LoopbackSseSubscriberOptions {
     event: Omit<RpcEventEnvelope, 'schema' | 'kind'>,
     notifySummary?: NotifySummary,
   ) => Promise<void> | void;
-  onDeviceRevoked?: (deviceId: string) => void;
+  onDeviceRevoked?: (deviceId: string) => void | Promise<void>;
   onAuthError?: (status: number) => void;
 }
 
@@ -42,6 +44,20 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 function nonEmptyString(value: unknown): string {
   return typeof value === 'string' && value.trim() ? value : '';
+}
+
+/** Accepts only positive safe-integer numbers (>0) or strictly positive base-10 integer strings. */
+export function parsePositiveIntRevision(val: unknown): number | undefined {
+  let parsed: number;
+  if (typeof val === 'number') {
+    if (!Number.isSafeInteger(val) || val < 1) return undefined;
+    parsed = val;
+  } else if (typeof val === 'string' && /^[1-9]\d*$/.test(val)) {
+    parsed = Number(val);
+  } else {
+    return undefined;
+  }
+  return Number.isSafeInteger(parsed) && parsed >= 1 ? parsed : undefined;
 }
 
 function readJsonObject(text: string): Record<string, unknown> | null {
@@ -383,7 +399,7 @@ export class LoopbackSseSubscriber {
     }
     if (eventType === 'device_revoked') {
       const deviceId = nonEmptyString(rawPayload.device_id).trim();
-      if (deviceId) this.options.onDeviceRevoked?.(deviceId);
+      if (deviceId) await this.options.onDeviceRevoked?.(deviceId);
       await this.emitEvent(
         { cursor_id: rawCursor, event_type: eventType, state_revision: stateRevision, payload: {} },
         rawCursor,
@@ -425,20 +441,39 @@ export class LoopbackSseSubscriber {
     data: Record<string, unknown>,
     payload: Record<string, unknown>,
   ): NotifySummary | undefined {
+    const rawProject = payload.project_id ?? data.project_id ?? payload.project ?? data.project;
+    const eventProjectId = isSafeProjectScopeId(rawProject) ? rawProject.trim() : undefined;
+    if (eventProjectId && this.options.projectId && eventProjectId !== this.options.projectId) return undefined;
+    const scopeProjectId = eventProjectId;
     const rawTarget = payload.target_id ?? payload.help_id ?? payload.turn_id ?? data.target_id;
     const targetId = nonEmptyString(rawTarget).trim();
-    if (!targetId || !this.markNotificationSeen(`${eventType}:${targetId}`)) return undefined;
-    const rawProject = payload.project_id ?? data.project_id;
+    const dedupeKey = JSON.stringify([eventType, scopeProjectId ?? null, targetId]);
+    if (!targetId || !this.markNotificationSeen(dedupeKey)) return undefined;
+    const expectedRevision =
+      eventType === 'help_request_opened' && scopeProjectId
+        ? parsePositiveIntRevision(payload.expected_revision)
+          ?? parsePositiveIntRevision(payload.inbox_revision)
+          ?? parsePositiveIntRevision(data.inbox_revision)
+          ?? parsePositiveIntRevision(data.expected_revision)
+        : undefined;
+    const deepLinkFragment = this.options.hostId
+      ? scopeProjectId
+        ? `#/hosts/${this.options.hostId}/projects/${scopeProjectId}/approvals/${targetId}`
+        : `#/hosts/${this.options.hostId}/approvals/${targetId}`
+      : `#/approvals/${targetId}`;
     const rawTitle = payload.title ?? data.title;
     const rawSummary = payload.summary ?? payload.question ?? payload.prompt ?? data.summary;
     return sanitizeNotifySummary({
       severity: 'action_required',
-      project_id: nonEmptyString(rawProject) || 'unknown-project',
+      project_id: eventProjectId ?? 'unknown-project',
       title: nonEmptyString(rawTitle) || (eventType === 'help_request_opened' ? '待处理求助' : '待审批回合'),
       summary: nonEmptyString(rawSummary) || '请打开控制台查看详情',
       action_kind: eventType === 'help_request_opened' ? 'help_request' : 'turn_approval',
       target_id: targetId,
-      deep_link_fragment: `#/approvals/${targetId}`,
+      deep_link_fragment: deepLinkFragment,
+      host_id: this.options.hostId,
+      scope_project_id: scopeProjectId,
+      expected_revision: expectedRevision,
     });
   }
 
