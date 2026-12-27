@@ -1,5 +1,19 @@
-import { describe, expect, it } from 'vitest';
-import type { MobileApprovalItem } from '@synodx/protocol';
+import { describe, expect, it, vi } from 'vitest';
+import {
+  channelWatermarkKey,
+  deriveE2eeSession,
+  E2eeChannelSession,
+  encodePairingFragment,
+  generateX25519KeyPair,
+  PAIRING_BUNDLE_SCHEMA,
+  RPC_SCHEMA,
+  type ExportedX25519KeyPair,
+  type MobileApprovalItem,
+  type PairingBundleV1,
+  type RpcRequestEnvelope,
+  type RpcResponseEnvelope,
+  type E2eeWireFrame,
+} from '@synodx/protocol';
 import { buildVoiceTranscribePayload } from './lib/voicePayload.js';
 import {
   buildApprovalRequest,
@@ -9,6 +23,40 @@ import {
   runGuardedFeedRefresh,
   type ConnectionStatus,
 } from './lib/feedState.js';
+import {
+  bindProfileToDeviceKeys,
+  channelSeqStorageKey,
+  createDefaultProfile,
+  loadChannelWatermarks,
+  loadOrCreateDeviceKeyPair,
+  loadSavedProfile,
+  reconcileProfileWithDeviceKeys,
+  reserveNextClientSendSeq,
+  rotateDeviceKeyPair,
+  saveChannelWatermarks,
+  saveProfile,
+  type StorageLike,
+} from './lib/keyStore.js';
+import { consumePairingHash, importPairingBundle } from './lib/pairingImport.js';
+import {
+  E2eeWssTransport,
+  type ConnectionProfile,
+  type LockManagerLike,
+  type WebSocketLike,
+} from './lib/transport.js';
+import {
+  createSpeechRecognitionController,
+  isBrowserSpeechSupported,
+  type SpeechRecognitionErrorEventLike,
+  type SpeechRecognitionEventLike,
+  type SpeechRecognitionLike,
+} from './lib/speechRecognition.js';
+import {
+  createVoiceRecorderController,
+  type MediaRecorderLike,
+  type MediaStreamLike,
+  type MediaTrackLike,
+} from './lib/voiceRecorder.js';
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -249,5 +297,816 @@ describe('createProfileGenerationGuard / runGuardedFeedRefresh', () => {
       throw new Error('stale-failure');
     }, apply, onError)).toBe(false);
     expect(errors).toHaveLength(1);
+  });
+});
+
+function createMemoryStorage(initial: Record<string, string> = {}) {
+  const map = new Map<string, string>(Object.entries(initial));
+  return {
+    map,
+    getItem(key: string): string | null {
+      return map.has(key) ? map.get(key)! : null;
+    },
+    setItem(key: string, value: string): void {
+      map.set(key, value);
+    },
+    removeItem(key: string): void {
+      map.delete(key);
+    },
+  };
+}
+
+function makeProfile(overrides: Partial<ConnectionProfile> = {}): ConnectionProfile {
+  return {
+    mode: 'relay_e2ee',
+    hostId: 'host-1',
+    deviceId: 'dev-1',
+    relayWsUrl: 'wss://relay.example/ws',
+    relayTicket: 'abc123.XYZ_-9',
+    hostPublicKey: 'host-pub',
+    clientPrivateKeyPkcs8: 'client-priv',
+    clientPublicKey: 'client-pub',
+    keyEpoch: 1,
+    directBaseUrl: '',
+    directToken: '',
+    ...overrides,
+  };
+}
+
+function makePairingBundle(overrides: Partial<PairingBundleV1> = {}): PairingBundleV1 {
+  return {
+    schema: PAIRING_BUNDLE_SCHEMA,
+    v: 1,
+    mode: 'relay_e2ee',
+    host_id: 'host-1',
+    device_id: 'dev-1',
+    key_epoch: 1,
+    relay_ws_url: 'wss://relay.example/ws',
+    host_pubkey: 'B'.repeat(43),
+    relay_ticket: 'abc123.XYZ_-9',
+    ...overrides,
+  };
+}
+
+const flushAsync = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 20));
+
+describe('keyStore persistent device keys and per-channel watermarks', () => {
+  it('persists device keypair across loads and rotates to a fresh keypair', async () => {
+    const storage = createMemoryStorage();
+    const first = await loadOrCreateDeviceKeyPair(storage);
+    expect(first.publicKey.length).toBeGreaterThan(0);
+    expect(first.privateKeyPkcs8.length).toBeGreaterThan(0);
+    const stored = storage.getItem('synodx_remote_device_keypair_v1');
+    expect(stored).toBeTruthy();
+    expect(JSON.parse(stored!)).toEqual(first);
+
+    const second = await loadOrCreateDeviceKeyPair(storage);
+    expect(second).toEqual(first);
+
+    const rotated = await rotateDeviceKeyPair(storage);
+    expect(rotated.publicKey).not.toBe(first.publicKey);
+    expect(rotated.privateKeyPkcs8).not.toBe(first.privateKeyPkcs8);
+    expect(JSON.parse(storage.getItem('synodx_remote_device_keypair_v1')!)).toEqual(rotated);
+    expect(await loadOrCreateDeviceKeyPair(storage)).toEqual(rotated);
+  });
+
+  it('reconciles legacy profiles and binds manual drafts to device keys', async () => {
+    const deviceKeys = await generateX25519KeyPair();
+    const otherKeys = await generateX25519KeyPair();
+
+    const missingBoth = reconcileProfileWithDeviceKeys(
+      makeProfile({ clientPrivateKeyPkcs8: '', clientPublicKey: undefined }),
+      deviceKeys,
+    );
+    expect(missingBoth.clientPrivateKeyPkcs8).toBe(deviceKeys.privateKeyPkcs8);
+    expect(missingBoth.clientPublicKey).toBe(deviceKeys.publicKey);
+
+    const missingPublic = reconcileProfileWithDeviceKeys(
+      makeProfile({ clientPrivateKeyPkcs8: deviceKeys.privateKeyPkcs8, clientPublicKey: undefined }),
+      deviceKeys,
+    );
+    expect(missingPublic.clientPublicKey).toBe(deviceKeys.publicKey);
+
+    const stalePublic = reconcileProfileWithDeviceKeys(
+      makeProfile({ clientPrivateKeyPkcs8: deviceKeys.privateKeyPkcs8, clientPublicKey: 'stale-pub' }),
+      deviceKeys,
+    );
+    expect(stalePublic.clientPublicKey).toBe(deviceKeys.publicKey);
+
+    const legacyProfile = makeProfile({
+      clientPrivateKeyPkcs8: otherKeys.privateKeyPkcs8,
+      clientPublicKey: undefined,
+    });
+    const keptLegacy = reconcileProfileWithDeviceKeys(legacyProfile, deviceKeys);
+    expect(keptLegacy.clientPrivateKeyPkcs8).toBe(otherKeys.privateKeyPkcs8);
+    expect(keptLegacy.clientPublicKey).toBeUndefined();
+
+    const bound = bindProfileToDeviceKeys(legacyProfile, deviceKeys);
+    expect(bound.clientPrivateKeyPkcs8).toBe(deviceKeys.privateKeyPkcs8);
+    expect(bound.clientPublicKey).toBe(deviceKeys.publicKey);
+  });
+
+  it('isolates and monotonically updates per-channel watermarks with reserveNextClientSendSeq', () => {
+    const storage = createMemoryStorage();
+    expect(channelSeqStorageKey('chan-a')).toBe('synodx_remote_seq_v1:chan-a');
+    expect(loadChannelWatermarks('chan-a', storage)).toEqual({ sendSeq: 0, lastRecvSeq: 0 });
+
+    expect(saveChannelWatermarks('chan-a', { sendSeq: 3, lastRecvSeq: 5 }, storage)).toEqual({ sendSeq: 3, lastRecvSeq: 5 });
+    expect(saveChannelWatermarks('chan-a', { sendSeq: 2, lastRecvSeq: 4 }, storage)).toEqual({ sendSeq: 3, lastRecvSeq: 5 });
+    expect(saveChannelWatermarks('chan-a', { sendSeq: -1, lastRecvSeq: 1.5 }, storage)).toEqual({ sendSeq: 3, lastRecvSeq: 5 });
+    expect(saveChannelWatermarks('chan-a', { sendSeq: undefined, lastRecvSeq: undefined }, storage)).toEqual({ sendSeq: 3, lastRecvSeq: 5 });
+
+    expect(reserveNextClientSendSeq('chan-a', storage)).toBe(4);
+    expect(loadChannelWatermarks('chan-a', storage)).toEqual({ sendSeq: 4, lastRecvSeq: 5 });
+    expect(loadChannelWatermarks('chan-b', storage)).toEqual({ sendSeq: 0, lastRecvSeq: 0 });
+
+    storage.setItem(channelSeqStorageKey('corrupt'), '{not json');
+    expect(loadChannelWatermarks('corrupt', storage)).toEqual({ sendSeq: 0, lastRecvSeq: 0 });
+    storage.setItem(channelSeqStorageKey('bad-values'), JSON.stringify({ sendSeq: -1, lastRecvSeq: 2.5 }));
+    expect(loadChannelWatermarks('bad-values', storage)).toEqual({ sendSeq: 0, lastRecvSeq: 0 });
+  });
+
+  it('createDefaultProfile populates persistent keys with keyEpoch 1 in Node', async () => {
+    const storage = createMemoryStorage();
+    const profile = await createDefaultProfile(storage);
+    const keys = await loadOrCreateDeviceKeyPair(storage);
+    expect(profile.mode).toBe('relay_e2ee');
+    expect(profile.clientPrivateKeyPkcs8).toBe(keys.privateKeyPkcs8);
+    expect(profile.clientPublicKey).toBe(keys.publicKey);
+    expect(profile.keyEpoch).toBe(1);
+  });
+});
+
+describe('per-channel interleaved two-context watermarks', () => {
+  it('keeps distinct channelKeys isolated and monotonic across interleaved updates', () => {
+    const storage = createMemoryStorage();
+    const channelA = 'host-1:hostPubA:dev-1:clientA:1';
+    const channelB = 'host-1:hostPubB:dev-1:clientB:1';
+
+    expect(reserveNextClientSendSeq(channelA, storage)).toBe(1);
+    saveChannelWatermarks(channelA, { lastRecvSeq: 5 }, storage);
+    expect(reserveNextClientSendSeq(channelB, storage)).toBe(1);
+    saveChannelWatermarks(channelB, { lastRecvSeq: 3 }, storage);
+    expect(reserveNextClientSendSeq(channelA, storage)).toBe(2);
+    saveChannelWatermarks(channelB, { lastRecvSeq: 7 }, storage);
+    expect(saveChannelWatermarks(channelA, { lastRecvSeq: 4 }, storage)).toEqual({ sendSeq: 2, lastRecvSeq: 5 });
+    expect(saveChannelWatermarks(channelB, { sendSeq: 0, lastRecvSeq: 6 }, storage)).toEqual({ sendSeq: 1, lastRecvSeq: 7 });
+
+    expect(loadChannelWatermarks(channelA, storage)).toEqual({ sendSeq: 2, lastRecvSeq: 5 });
+    expect(loadChannelWatermarks(channelB, storage)).toEqual({ sendSeq: 1, lastRecvSeq: 7 });
+    expect(storage.map.has(channelSeqStorageKey(channelA))).toBe(true);
+    expect(storage.map.has(channelSeqStorageKey(channelB))).toBe(true);
+    expect(channelSeqStorageKey(channelA)).not.toBe(channelSeqStorageKey(channelB));
+  });
+});
+
+describe('consumePairingHash and importPairingBundle', () => {
+  it('consumes valid #pair= fragments, scrubs the URL, and returns the bundle', async () => {
+    const hostKeys = await generateX25519KeyPair();
+    const bundle = makePairingBundle({ host_pubkey: hostKeys.publicKey });
+    const fragment = encodePairingFragment(bundle);
+    const replaced: string[] = [];
+    const result = consumePairingHash(
+      { pathname: '/app/', search: '?tab=connect', hash: fragment },
+      (url) => replaced.push(url),
+    );
+    expect(result).toEqual({ found: true, ok: true, bundle });
+    expect(replaced).toEqual(['/app/?tab=connect']);
+  });
+
+  it('still scrubs malformed #pair= fragments and leaves saved profile untouched', () => {
+    const storage = createMemoryStorage();
+    const existing = makeProfile();
+    saveProfile(existing, storage);
+    const replaced: string[] = [];
+    const result = consumePairingHash(
+      { pathname: '/app', search: '', hash: '#pair=!!!' },
+      (url) => replaced.push(url),
+    );
+    expect(result.found).toBe(true);
+    if (result.found) expect(result.ok).toBe(false);
+    expect(replaced).toEqual(['/app']);
+    expect(loadSavedProfile(storage)).toEqual(existing);
+  });
+
+  it('ignores unrelated route hashes without calling replaceState', () => {
+    const replaced: string[] = [];
+    const result = consumePairingHash(
+      { pathname: '/app', search: '', hash: '#/approvals/t1' },
+      (url) => replaced.push(url),
+    );
+    expect(result).toEqual({ found: false });
+    expect(replaced).toEqual([]);
+  });
+
+  it('rejects all-zero host keys and #-fragment relay URLs fail-closed without overwriting profile', async () => {
+    const deviceKeys = await generateX25519KeyPair();
+    const storage = createMemoryStorage();
+    const existing = makeProfile();
+    saveProfile(existing, storage);
+
+    const zeroKeyBundle = makePairingBundle({ host_pubkey: 'A'.repeat(43) });
+    await expect(importPairingBundle(zeroKeyBundle, deviceKeys, existing)).rejects.toMatchObject({
+      code: 'invalid_channel_key',
+    });
+    expect(loadSavedProfile(storage)).toEqual(existing);
+
+    const fragmentUrlBundle = makePairingBundle({ relay_ws_url: 'wss://relay.example/ws#frag' });
+    await expect(importPairingBundle(fragmentUrlBundle, deviceKeys, existing)).rejects.toThrow('invalid_relay_ws_url');
+    expect(loadSavedProfile(storage)).toEqual(existing);
+  });
+
+  it('accepts a valid bundle, preserves device keys, and keeps existing direct settings', async () => {
+    const hostKeys = await generateX25519KeyPair();
+    const deviceKeys = await generateX25519KeyPair();
+    const existing = makeProfile({ directBaseUrl: 'https://host.ts.net', directToken: 'direct-token' });
+    const bundle = makePairingBundle({
+      host_id: 'host-9',
+      device_id: 'dev-9',
+      key_epoch: 2,
+      host_pubkey: hostKeys.publicKey,
+      relay_ticket: 'newticket.sig_1',
+    });
+    const merged = await importPairingBundle(bundle, deviceKeys, existing);
+    expect(merged).toEqual({
+      mode: 'relay_e2ee',
+      hostId: 'host-9',
+      deviceId: 'dev-9',
+      keyEpoch: 2,
+      relayWsUrl: 'wss://relay.example/ws',
+      hostPublicKey: hostKeys.publicKey,
+      relayTicket: 'newticket.sig_1',
+      clientPrivateKeyPkcs8: deviceKeys.privateKeyPkcs8,
+      clientPublicKey: deviceKeys.publicKey,
+      directBaseUrl: 'https://host.ts.net',
+      directToken: 'direct-token',
+    });
+  });
+});
+
+interface FakeSocket extends WebSocketLike {
+  url: string;
+  sent: E2eeWireFrame[];
+  closed: boolean;
+  deliver(frame: unknown): void;
+}
+
+interface HostRelayHarness {
+  wsFactory: (url: string) => WebSocketLike;
+  sockets: FakeSocket[];
+  frames: E2eeWireFrame[];
+  responses: E2eeWireFrame[];
+  hostErrors: unknown[];
+}
+
+function createHostRelayHarness(hostSession: E2eeChannelSession): HostRelayHarness {
+  const sockets: FakeSocket[] = [];
+  const frames: E2eeWireFrame[] = [];
+  const responses: E2eeWireFrame[] = [];
+  const hostErrors: unknown[] = [];
+  let queue: Promise<void> = Promise.resolve();
+  const wsFactory = (url: string): WebSocketLike => {
+    const send = (data: string): void => {
+      const frame = JSON.parse(data) as E2eeWireFrame;
+      socket.sent.push(frame);
+      frames.push(frame);
+      queue = queue.then(async () => {
+        try {
+          const opened = await hostSession.open<RpcRequestEnvelope>(frame);
+          const response: RpcResponseEnvelope = {
+            schema: RPC_SCHEMA,
+            kind: 'res',
+            req_id: opened.req_id,
+            status: 200,
+            body: { ok: true, seq: frame.seq, path: opened.path, req_id: opened.req_id },
+          };
+          const sealed = await hostSession.seal(response);
+          responses.push(sealed);
+          socket.deliver(sealed);
+        } catch (err) {
+          hostErrors.push(err);
+        }
+      });
+    };
+    const socket: FakeSocket = {
+      url,
+      readyState: 1,
+      sent: [],
+      closed: false,
+      onmessage: null,
+      onclose: null,
+      onerror: null,
+      onopen: null,
+      send,
+      close() {
+        socket.readyState = 3;
+        socket.closed = true;
+      },
+      deliver(frame: unknown) {
+        socket.onmessage?.({ data: JSON.stringify(frame) });
+      },
+    };
+    sockets.push(socket);
+    return socket;
+  };
+  return { wsFactory, sockets, frames, responses, hostErrors };
+}
+
+async function deriveHostSession(
+  hostKeys: ExportedX25519KeyPair,
+  clientKeys: ExportedX25519KeyPair,
+  overrides: { keyEpoch?: number; initialSendSeq?: number; initialLastRecvSeq?: number } = {},
+): Promise<E2eeChannelSession> {
+  return deriveE2eeSession({
+    hostId: 'host-1',
+    channelId: 'dev-1',
+    role: 'host',
+    localPrivateKeyPkcs8: hostKeys.privateKeyPkcs8,
+    peerPublicKey: clientKeys.publicKey,
+    keyEpoch: overrides.keyEpoch ?? 1,
+    initialSendSeq: overrides.initialSendSeq,
+    initialLastRecvSeq: overrides.initialLastRecvSeq,
+  });
+}
+
+function createSerialLockManager(): LockManagerLike {
+  const chains = new Map<string, Promise<void>>();
+  return {
+    request<T>(name: string, callback: () => Promise<T>): Promise<T> {
+      const previous = chains.get(name) ?? Promise.resolve();
+      let release!: () => void;
+      const current = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      chains.set(name, previous.then(() => current));
+      return previous.then(async () => {
+        try {
+          return await callback();
+        } finally {
+          release();
+        }
+      });
+    },
+  };
+}
+
+function watermarkKeyFor(profile: ConnectionProfile): string {
+  return channelWatermarkKey({
+    hostId: profile.hostId,
+    hostPublicKey: profile.hostPublicKey,
+    deviceId: profile.deviceId,
+    clientPublicKey: profile.clientPublicKey ?? 'legacy',
+    keyEpoch: profile.keyEpoch ?? 1,
+  });
+}
+
+describe('E2eeWssTransport keyEpoch round-trip', () => {
+  it('completes encrypted RPC round-trip when keyEpoch > 1', async () => {
+    const hostKeys = await generateX25519KeyPair();
+    const clientKeys = await generateX25519KeyPair();
+    const storage = createMemoryStorage();
+    const profile = makeProfile({
+      hostPublicKey: hostKeys.publicKey,
+      clientPrivateKeyPkcs8: clientKeys.privateKeyPkcs8,
+      clientPublicKey: clientKeys.publicKey,
+      keyEpoch: 3,
+    });
+    const hostSession = await deriveHostSession(hostKeys, clientKeys, { keyEpoch: 3 });
+    const relay = createHostRelayHarness(hostSession);
+    const transport = new E2eeWssTransport(profile, { storage, wsFactory: relay.wsFactory, rpcTimeoutMs: 2000 });
+    try {
+      await transport.ready();
+      const res = await transport.request<{ ok: boolean; seq: number; path: string; req_id: string }>('GET', '/api/v1/mobile/feed');
+      expect(res.status).toBe(200);
+      expect(res.body.ok).toBe(true);
+      expect(res.body.seq).toBe(1);
+      expect(res.body.path).toBe('/api/v1/mobile/feed');
+      expect(relay.frames).toHaveLength(1);
+      expect(relay.frames[0]?.key_epoch).toBe(3);
+      expect(relay.frames[0]?.seq).toBe(1);
+      expect(relay.hostErrors).toEqual([]);
+    } finally {
+      transport.close();
+    }
+  });
+
+});
+
+describe('E2eeWssTransport same-epoch reload continuity', () => {
+  it('continues watermarks across same-epoch reload and rejects replayed old responses', async () => {
+    const hostKeys = await generateX25519KeyPair();
+    const clientKeys = await generateX25519KeyPair();
+    const storage = createMemoryStorage();
+    const profile = makeProfile({
+      hostPublicKey: hostKeys.publicKey,
+      clientPrivateKeyPkcs8: clientKeys.privateKeyPkcs8,
+      clientPublicKey: clientKeys.publicKey,
+      keyEpoch: 1,
+    });
+    const hostSession = await deriveHostSession(hostKeys, clientKeys);
+    const relay = createHostRelayHarness(hostSession);
+    const channelKey = watermarkKeyFor(profile);
+    const t1 = new E2eeWssTransport(profile, { storage, wsFactory: relay.wsFactory, rpcTimeoutMs: 2000 });
+    await t1.ready();
+    const first = await t1.request<{ ok: boolean; seq: number; req_id: string }>('GET', '/api/v1/mobile/feed');
+    expect(first.body.seq).toBe(1);
+    t1.close();
+    expect(loadChannelWatermarks(channelKey, storage)).toEqual({ sendSeq: 1, lastRecvSeq: 1 });
+
+    const openSpy = vi.spyOn(E2eeChannelSession.prototype, 'open');
+    const t2 = new E2eeWssTransport(profile, { storage, wsFactory: relay.wsFactory, rpcTimeoutMs: 2000 });
+    try {
+      await t2.ready();
+      const oldResponse = relay.responses[0]!;
+      relay.sockets[1]!.deliver(oldResponse);
+      await flushAsync();
+      const outcomes = await Promise.all(
+        openSpy.mock.results
+          .map((result, index) => ({
+            role: (openSpy.mock.contexts[index] as E2eeChannelSession).role,
+            promise: result.value as Promise<unknown>,
+          }))
+          .filter((entry) => entry.role === 'client')
+          .map((entry) => entry.promise.then(
+            () => ({ ok: true as const }),
+            (error: unknown) => ({ ok: false as const, error }),
+          )),
+      );
+      expect(outcomes.length).toBeGreaterThan(0);
+      for (const outcome of outcomes) {
+        expect(outcome.ok).toBe(false);
+        if (!outcome.ok) expect(outcome.error).toMatchObject({ code: 'e2ee_replay_detected' });
+      }
+
+      const second = await t2.request<{ ok: boolean; seq: number; req_id: string }>('GET', '/api/v1/mobile/feed');
+      expect(second.body.seq).toBe(2);
+      expect(second.body.req_id).not.toBe('r-1');
+      expect(second.body.req_id).not.toBe(first.body.req_id);
+      expect(relay.frames.map((frame) => frame.seq)).toEqual([1, 2]);
+      expect(loadChannelWatermarks(channelKey, storage)).toEqual({ sendSeq: 2, lastRecvSeq: 2 });
+    } finally {
+      openSpy.mockRestore();
+      t2.close();
+    }
+  });
+
+});
+
+describe('E2eeWssTransport host-state wipe re-pair isolation', () => {
+  it('isolates watermarks after host state wipe and epoch-1 re-pair with new hostPublicKey', async () => {
+    const hostAKeys = await generateX25519KeyPair();
+    const hostBKeys = await generateX25519KeyPair();
+    const clientKeys = await generateX25519KeyPair();
+    const storage = createMemoryStorage();
+    const profileA = makeProfile({
+      hostPublicKey: hostAKeys.publicKey,
+      clientPrivateKeyPkcs8: clientKeys.privateKeyPkcs8,
+      clientPublicKey: clientKeys.publicKey,
+      keyEpoch: 1,
+    });
+    const hostA = await deriveHostSession(hostAKeys, clientKeys, { keyEpoch: 1 });
+    const relayA = createHostRelayHarness(hostA);
+    const tA = new E2eeWssTransport(profileA, { storage, wsFactory: relayA.wsFactory, rpcTimeoutMs: 2000 });
+    await tA.ready();
+    const resA = await tA.request<{ seq: number }>('GET', '/api/v1/mobile/feed');
+    expect(resA.body.seq).toBe(1);
+    tA.close();
+    const keyA = watermarkKeyFor(profileA);
+    expect(loadChannelWatermarks(keyA, storage)).toEqual({ sendSeq: 1, lastRecvSeq: 1 });
+
+    const bundleB = makePairingBundle({
+      host_id: 'host-1',
+      device_id: 'dev-1',
+      key_epoch: 1,
+      host_pubkey: hostBKeys.publicKey,
+    });
+    const profileB = await importPairingBundle(bundleB, clientKeys, profileA);
+    expect(profileB.hostPublicKey).toBe(hostBKeys.publicKey);
+    expect(profileB.keyEpoch).toBe(1);
+    const keyB = watermarkKeyFor(profileB);
+    expect(keyB).not.toBe(keyA);
+    expect(loadChannelWatermarks(keyB, storage)).toEqual({ sendSeq: 0, lastRecvSeq: 0 });
+
+    const hostB = await deriveHostSession(hostBKeys, clientKeys, { keyEpoch: 1 });
+    const relayB = createHostRelayHarness(hostB);
+    const tB = new E2eeWssTransport(profileB, { storage, wsFactory: relayB.wsFactory, rpcTimeoutMs: 2000 });
+    try {
+      await tB.ready();
+      const resB = await tB.request<{ seq: number }>('GET', '/api/v1/mobile/feed');
+      expect(resB.body.seq).toBe(1);
+      expect(relayB.frames[0]?.seq).toBe(1);
+      expect(relayB.frames[0]?.key_epoch).toBe(1);
+      expect(loadChannelWatermarks(keyB, storage)).toEqual({ sendSeq: 1, lastRecvSeq: 1 });
+      expect(loadChannelWatermarks(keyA, storage)).toEqual({ sendSeq: 1, lastRecvSeq: 1 });
+    } finally {
+      tB.close();
+    }
+  });
+
+});
+
+describe('E2eeWssTransport concurrent transport locking', () => {
+  it('serializes concurrent outbound and inbound watermarks across two transports', async () => {
+    const hostKeys = await generateX25519KeyPair();
+    const clientKeys = await generateX25519KeyPair();
+    const storage = createMemoryStorage();
+    const profile = makeProfile({
+      hostPublicKey: hostKeys.publicKey,
+      clientPrivateKeyPkcs8: clientKeys.privateKeyPkcs8,
+      clientPublicKey: clientKeys.publicKey,
+      keyEpoch: 1,
+    });
+    const hostSession = await deriveHostSession(hostKeys, clientKeys);
+    const relay = createHostRelayHarness(hostSession);
+    const locks = createSerialLockManager();
+    const gate = deferred<void>();
+    let hookCalls = 0;
+    const beforeSealHook = async () => {
+      hookCalls += 1;
+      if (hookCalls === 1) await gate.promise;
+    };
+    const t1 = new E2eeWssTransport(profile, { storage, wsFactory: relay.wsFactory, locks, beforeSealHook, rpcTimeoutMs: 2000 });
+    const t2 = new E2eeWssTransport(profile, { storage, wsFactory: relay.wsFactory, locks, beforeSealHook, rpcTimeoutMs: 2000 });
+    try {
+      await Promise.all([t1.ready(), t2.ready()]);
+      const p1 = t1.request<{ seq: number }>('GET', '/api/v1/mobile/feed');
+      const p2 = t2.request<{ seq: number }>('GET', '/api/v1/mobile/feed');
+      await flushAsync();
+      expect(relay.frames).toHaveLength(0);
+      gate.resolve();
+      const [r1, r2] = await Promise.all([p1, p2]);
+      expect(r1.body.seq).toBe(1);
+      expect(r2.body.seq).toBe(2);
+      expect(relay.frames.map((frame) => frame.seq)).toEqual([1, 2]);
+      expect(relay.hostErrors).toEqual([]);
+      const channelKey = watermarkKeyFor(profile);
+      expect(loadChannelWatermarks(channelKey, storage)).toEqual({ sendSeq: 2, lastRecvSeq: 2 });
+
+      t1.close();
+      const r3 = await t2.request<{ seq: number }>('GET', '/api/v1/mobile/feed');
+      expect(r3.body.seq).toBe(3);
+      expect(relay.frames.map((frame) => frame.seq)).toEqual([1, 2, 3]);
+      expect(loadChannelWatermarks(channelKey, storage)).toEqual({ sendSeq: 3, lastRecvSeq: 3 });
+    } finally {
+      gate.resolve();
+      t1.close();
+      t2.close();
+    }
+  });
+});
+
+class FakeSpeechRecognition implements SpeechRecognitionLike {
+  static instances: FakeSpeechRecognition[] = [];
+  lang = '';
+  interimResults = false;
+  continuous = false;
+  onresult: ((ev: SpeechRecognitionEventLike) => void) | null = null;
+  onerror: ((ev: SpeechRecognitionErrorEventLike) => void) | null = null;
+  onend: (() => void) | null = null;
+  started = false;
+  stopCalls = 0;
+  abortCalls = 0;
+  start(): void {
+    this.started = true;
+    FakeSpeechRecognition.instances.push(this);
+  }
+  stop(): void {
+    this.stopCalls += 1;
+  }
+  abort(): void {
+    this.abortCalls += 1;
+  }
+}
+
+describe('speechRecognition controller', () => {
+  it('detects unsupported browsers and supports both SpeechRecognition constructors', () => {
+    FakeSpeechRecognition.instances = [];
+    expect(isBrowserSpeechSupported({})).toBe(false);
+    expect(isBrowserSpeechSupported({ SpeechRecognition: 'nope' })).toBe(false);
+    expect(isBrowserSpeechSupported({ SpeechRecognition: FakeSpeechRecognition })).toBe(true);
+    expect(isBrowserSpeechSupported({ webkitSpeechRecognition: FakeSpeechRecognition })).toBe(true);
+
+    const transcripts: Array<[string, boolean]> = [];
+    const controller = createSpeechRecognitionController({
+      win: { webkitSpeechRecognition: FakeSpeechRecognition },
+      locale: 'en-US',
+      onTranscript: (text, isFinal) => transcripts.push([text, isFinal]),
+    });
+    expect(controller.start()).toBe(true);
+    const instance = FakeSpeechRecognition.instances[0]!;
+    expect(instance.lang).toBe('en-US');
+    expect(instance.interimResults).toBe(true);
+    expect(instance.continuous).toBe(false);
+    instance.onresult?.({
+      resultIndex: 0,
+      results: [{ isFinal: false, 0: { transcript: 'hello' } }],
+    });
+    expect(transcripts).toEqual([['hello', false]]);
+    controller.dispose();
+  });
+
+  it('maps speech errors to zh-CN notices and keeps abort/dispose idempotent', () => {
+    FakeSpeechRecognition.instances = [];
+    const errors: string[] = [];
+    const state: boolean[] = [];
+    const controller = createSpeechRecognitionController({
+      win: { SpeechRecognition: FakeSpeechRecognition },
+      onTranscript: () => undefined,
+      onStateChange: (listening) => state.push(listening),
+      onError: (message) => errors.push(message),
+    });
+    expect(controller.start()).toBe(true);
+    const instance = FakeSpeechRecognition.instances[0]!;
+    const expectedCodes: Array<[string, string]> = [
+      ['not-allowed', '权限'],
+      ['no-speech', '未检测到语音'],
+      ['network', '网络'],
+      ['audio-capture', '麦克风'],
+      ['aborted', '取消'],
+    ];
+    for (const [code, keyword] of expectedCodes) {
+      instance.onerror?.({ error: code });
+      expect(errors[errors.length - 1]).toContain(keyword);
+      expect(errors[errors.length - 1]).toMatch(/[\u4e00-\u9fff]/);
+    }
+    expect(controller.isListening()).toBe(false);
+    expect(() => {
+      controller.stop();
+      controller.stop();
+      controller.abort();
+      controller.abort();
+      controller.dispose();
+      controller.dispose();
+    }).not.toThrow();
+    expect(controller.start()).toBe(false);
+    instance.onresult?.({ resultIndex: 0, results: [{ isFinal: true, 0: { transcript: 'late' } }] });
+    instance.onerror?.({ error: 'network' });
+    instance.onend?.();
+    expect(errors).toHaveLength(expectedCodes.length);
+    expect(state.every((value) => typeof value === 'boolean')).toBe(true);
+  });
+});
+
+class FakeTrack implements MediaTrackLike {
+  stopCalls = 0;
+  stop(): void {
+    this.stopCalls += 1;
+  }
+}
+
+class FakeStream implements MediaStreamLike {
+  constructor(readonly tracks: FakeTrack[]) {}
+  getTracks(): MediaTrackLike[] {
+    return this.tracks;
+  }
+}
+
+class FakeRecorder implements MediaRecorderLike {
+  mimeType = 'audio/webm';
+  ondataavailable: ((ev: { data: { size: number } }) => void) | null = null;
+  onstop: (() => void) | null = null;
+  onerror: ((ev: unknown) => void) | null = null;
+  startCalls = 0;
+  stopCalls = 0;
+  startShouldThrow = false;
+  start(): void {
+    this.startCalls += 1;
+    if (this.startShouldThrow) throw new Error('recorder_start_failed');
+  }
+  stop(): void {
+    this.stopCalls += 1;
+  }
+  emitData(size: number): void {
+    this.ondataavailable?.({ data: { size } });
+  }
+  emitStop(): void {
+    this.onstop?.();
+  }
+}
+
+describe('voiceRecorder dispose guards', () => {
+  it('stops late-resolved tracks after dispose and never starts the recorder', async () => {
+    const pendingMedia = deferred<MediaStreamLike>();
+    const stream = new FakeStream([new FakeTrack(), new FakeTrack()]);
+    let createCalls = 0;
+    let clipCalls = 0;
+    const errors: string[] = [];
+    const controller = createVoiceRecorderController({
+      getUserMedia: () => pendingMedia.promise,
+      createRecorder: () => {
+        createCalls += 1;
+        return new FakeRecorder();
+      },
+      onClipReady: () => {
+        clipCalls += 1;
+      },
+      onError: (message) => errors.push(message),
+    });
+    const startPromise = controller.start();
+    controller.dispose();
+    pendingMedia.resolve(stream);
+    await startPromise;
+    expect(stream.tracks.map((track) => track.stopCalls)).toEqual([1, 1]);
+    expect(createCalls).toBe(0);
+    expect(clipCalls).toBe(0);
+    expect(errors).toEqual([]);
+  });
+
+});
+
+describe('voiceRecorder start failure handling', () => {
+  it('releases tracks and emits the zh-CN error when recorder start fails', async () => {
+    const stream = new FakeStream([new FakeTrack(), new FakeTrack()]);
+    const recorder = new FakeRecorder();
+    recorder.startShouldThrow = true;
+    const errors: string[] = [];
+    const states: boolean[] = [];
+    const controller = createVoiceRecorderController({
+      getUserMedia: async () => stream,
+      createRecorder: () => recorder,
+      onClipReady: () => undefined,
+      onStateChange: (recording) => states.push(recording),
+      onError: (message) => errors.push(message),
+    });
+    await controller.start();
+    expect(stream.tracks.map((track) => track.stopCalls)).toEqual([1, 1]);
+    expect(errors).toEqual(['麦克风不可用，请直接使用输入法语音键盘']);
+    expect(controller.isRecording()).toBe(false);
+    expect(states).not.toContain(true);
+  });
+
+});
+
+describe('voiceRecorder onstop suppression', () => {
+  it('suppresses onClipReady when disposed before or during onstop processing', async () => {
+    const stream1 = new FakeStream([new FakeTrack()]);
+    const recorder1 = new FakeRecorder();
+    const clips: Uint8Array[] = [];
+    const controller1 = createVoiceRecorderController({
+      getUserMedia: async () => stream1,
+      createRecorder: () => recorder1,
+      buildBytes: async () => new Uint8Array([1, 2, 3]),
+      onClipReady: (bytes) => {
+        clips.push(bytes);
+      },
+    });
+    await controller1.start();
+    expect(controller1.isRecording()).toBe(true);
+    const savedOnStop1 = recorder1.onstop!;
+    controller1.dispose();
+    savedOnStop1();
+    await flushAsync();
+    expect(clips).toEqual([]);
+    expect(stream1.tracks[0]?.stopCalls).toBeGreaterThanOrEqual(1);
+
+    const stream2 = new FakeStream([new FakeTrack()]);
+    const recorder2 = new FakeRecorder();
+    const buildGate = deferred<Uint8Array>();
+    let buildStarted = false;
+    const controller2 = createVoiceRecorderController({
+      getUserMedia: async () => stream2,
+      createRecorder: () => recorder2,
+      buildBytes: async () => {
+        buildStarted = true;
+        return buildGate.promise;
+      },
+      onClipReady: (bytes) => {
+        clips.push(bytes);
+      },
+    });
+    await controller2.start();
+    const savedOnStop2 = recorder2.onstop!;
+    savedOnStop2();
+    expect(buildStarted).toBe(true);
+    controller2.dispose();
+    buildGate.resolve(new Uint8Array([9]));
+    await flushAsync();
+    expect(clips).toEqual([]);
+    expect(stream2.tracks[0]?.stopCalls).toBeGreaterThanOrEqual(1);
+  });
+
+});
+
+describe('voiceRecorder normal stop path', () => {
+  it('delivers the clip once on the normal stop path', async () => {
+    const stream = new FakeStream([new FakeTrack()]);
+    const recorder = new FakeRecorder();
+    const clips: Array<{ size: number; mimeType: string }> = [];
+    const controller = createVoiceRecorderController({
+      getUserMedia: async () => stream,
+      createRecorder: () => recorder,
+      buildBytes: async () => new Uint8Array([7, 8]),
+      onClipReady: (bytes, mimeType) => {
+        clips.push({ size: bytes.byteLength, mimeType });
+      },
+    });
+    await controller.start();
+    recorder.emitData(4);
+    controller.stop();
+    recorder.emitStop();
+    await flushAsync();
+    expect(clips).toEqual([{ size: 2, mimeType: 'audio/webm' }]);
+    expect(stream.tracks[0]?.stopCalls).toBe(1);
+    expect(controller.isRecording()).toBe(false);
   });
 });
