@@ -47,12 +47,17 @@ async function main(): Promise<void> {
     throw new Error('RELAY_WS_URL and RELAY_HOST_SECRET are required');
   }
   const store = await HostBridgeStore.open(stateDir, hostId);
+  const enableSse = process.env.SYNODX_ENABLE_SSE === 'true' || process.env.SYNODX_ENABLE_SSE === '1';
   const bridge = new HostOutboundBridge({
     relayWsUrl,
     relayHostSecret,
     localSynodxUrl,
     store,
     notifier: buildNotifierFromEnv(),
+    enableSseSubscription: enableSse,
+    sseAuthToken: process.env.SYNODX_SSE_TOKEN || undefined,
+    sseAuthMode: process.env.SYNODX_SSE_AUTH_MODE === 'session_token' ? 'session_token' : 'bearer',
+    sseProjectId: process.env.SYNODX_PROJECT_ID || undefined,
   });
   await bridge.start();
   console.log(JSON.stringify({ ok: true, host_id: store.hostId, host_pubkey: store.hostPublicKey, relay: relayWsUrl }));
