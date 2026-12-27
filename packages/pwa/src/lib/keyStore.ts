@@ -182,20 +182,21 @@ export async function markHostBookClearComplete(
   expectedPublicKey: string,
   storage?: StorageLike,
   locks?: LockManagerLike,
-): Promise<void> {
+): Promise<boolean> {
   const target = resolveStorage(storage);
-  await withIdentityLock(target, locks, async () => {
-    if (!target) return;
+  return withIdentityLock(target, locks, async () => {
+    if (!target) return false;
     const record = readRawDeviceKeyRecord(target);
-    if (!record || record.pendingHostBookClear !== true) return;
-    let keys: ExportedX25519KeyPair | null;
-    try {
-      keys = readStoredDeviceKeyPair(target);
-    } catch {
-      return;
+    if (!record) return false;
+    const persisted = readPersistedDeviceKeyPair(target);
+    if (!persisted || persisted.publicKey !== expectedPublicKey) return false;
+    if (record.pendingHostBookClear === true) {
+      persistDeviceKeyPair(
+        { publicKey: persisted.publicKey, privateKeyPkcs8: persisted.privateKeyPkcs8 },
+        target,
+      );
     }
-    if (!keys || keys.publicKey !== expectedPublicKey) return;
-    persistDeviceKeyPair(keys, target);
+    return true;
   });
 }
 
@@ -265,10 +266,15 @@ export async function rotateDeviceKeyPair(
 export async function executeResetDeviceKeys(
   options: { storage?: StorageLike; locks?: LockManagerLike } = {},
 ): Promise<{ nextKeys: ExportedX25519KeyPair; nextDraft: ConnectionProfile }> {
-  const nextKeys = await resetDeviceKeyPair(options.storage, options.locks, { pendingHostBookClear: true });
-  await clearHostProfileBookLocked({ storage: options.storage, locks: options.locks });
-  await markHostBookClearComplete(nextKeys.publicKey, options.storage, options.locks);
-  return { nextKeys, nextDraft: buildDefaultProfileForKeys(nextKeys) };
+  const keys = await resetDeviceKeyPair(options.storage, options.locks, { pendingHostBookClear: true });
+  await clearHostProfileBookLocked({
+    storage: options.storage,
+    locks: options.locks,
+    shouldCommit: () => readPersistedDeviceKeyPair(options.storage)?.publicKey === keys.publicKey,
+  });
+  const completed = await markHostBookClearComplete(keys.publicKey, options.storage, options.locks);
+  if (!completed) throw new DeviceIdentityStorageError('device_identity_superseded');
+  return { nextKeys: keys, nextDraft: buildDefaultProfileForKeys(keys) };
 }
 
 export function channelSeqStorageKey(channelKey: string): string {

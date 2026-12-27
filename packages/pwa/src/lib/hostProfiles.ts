@@ -355,6 +355,9 @@ export async function clearHostProfileBookLocked(
       activeId: null,
       hosts: [],
     };
+    if (options.shouldCommit && !options.shouldCommit()) {
+      throw new HostBookStorageError('host_book_mutation_aborted');
+    }
     saveHostProfileBook(cleared, target ?? undefined);
     try {
       target?.removeItem(LEGACY_PROFILE_STORAGE_KEY);
