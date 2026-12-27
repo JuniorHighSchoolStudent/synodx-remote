@@ -449,12 +449,10 @@ export class LoopbackSseSubscriber {
     const targetId = nonEmptyString(rawTarget).trim();
     const dedupeKey = JSON.stringify([eventType, scopeProjectId ?? null, targetId]);
     if (!targetId || !this.markNotificationSeen(dedupeKey)) return undefined;
+    const rawRev = payload.expected_revision ?? payload.inbox_revision ?? data.inbox_revision ?? data.expected_revision;
     const expectedRevision =
       eventType === 'help_request_opened' && scopeProjectId
-        ? parsePositiveIntRevision(payload.expected_revision)
-          ?? parsePositiveIntRevision(payload.inbox_revision)
-          ?? parsePositiveIntRevision(data.inbox_revision)
-          ?? parsePositiveIntRevision(data.expected_revision)
+        ? parsePositiveIntRevision(rawRev)
         : undefined;
     const deepLinkFragment = this.options.hostId
       ? scopeProjectId

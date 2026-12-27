@@ -47,6 +47,7 @@ import {
 } from './lib/keyStore.js';
 import { consumePairingHash, importPairingBundle } from './lib/pairingImport.js';
 import {
+  assertFreshBookRevision,
   clearHostProfileBook,
   deriveHostEntryId,
   getActiveHostProfile,
@@ -68,14 +69,25 @@ import {
 } from './lib/deepLink.js';
 import {
   App,
+  applyDeepLinkHashForBook,
+  applyHostBookStorageSync,
+  applyManualHostSwitch,
+  canSubmitApprovalDecision,
   canSubmitDecisionForProject,
   decisionRequestOptions,
+  executeGuardedApprovalDecision,
+  executeGuardedFeedRefresh,
   projectQueryFor,
+  validateFeedProvenance,
+  type AmbiguousDeepLink,
+  type AppStateSetters,
+  type Tab,
 } from './App.js';
 import {
   E2eeWssTransport,
   type ConnectionProfile,
   type LockManagerLike,
+  type RemoteTransport,
   type WebSocketLike,
 } from './lib/transport.js';
 import {
@@ -1602,7 +1614,7 @@ describe('voiceRecorder normal stop path', () => {
 });
 
 describe('S3 host profile book storage', () => {
-  const emptyBook = (): HostProfileBook => ({ schema: HOST_BOOK_SCHEMA, activeId: null, hosts: [] });
+  const emptyBook = (): HostProfileBook => ({ schema: HOST_BOOK_SCHEMA, revision: 0, activeId: null, hosts: [] });
 
   it('migrates legacy profile once while preserving clientPrivateKeyPkcs8 and never resurrecting after authoritative empty', () => {
     const storage = createMemoryStorage();
@@ -1720,11 +1732,11 @@ describe('S3 host profile book storage', () => {
       },
     };
     const cleared = clearHostProfileBook(throwingRemoveStorage);
-    expect(cleared).toEqual(emptyBook());
-    expect(JSON.parse(inner.map.get(HOST_BOOK_STORAGE_KEY)!)).toEqual(emptyBook());
+    expect(cleared).toEqual({ ...emptyBook(), revision: 1 });
+    expect(JSON.parse(inner.map.get(HOST_BOOK_STORAGE_KEY)!)).toEqual({ ...emptyBook(), revision: 1 });
     expect(removeCalls).toBe(1);
     expect(inner.map.has('synodx_remote_profile_v1')).toBe(true);
-    expect(loadHostProfileBook(throwingRemoveStorage)).toEqual(emptyBook());
+    expect(loadHostProfileBook(throwingRemoveStorage)).toEqual({ ...emptyBook(), revision: 1 });
 
     const resetStorageInner = createMemoryStorage();
     saveProfile(makeProfile({ hostId: 'legacy-host' }), resetStorageInner);
@@ -1738,7 +1750,7 @@ describe('S3 host profile book storage', () => {
     const oldKeys = await loadOrCreateDeviceKeyPair(resetStorageInner);
     const { nextKeys } = await executeResetDeviceKeys({ storage: resetStorage });
     expect(nextKeys.publicKey).not.toBe(oldKeys.publicKey);
-    expect(loadHostProfileBook(resetStorage)).toEqual(emptyBook());
+    expect(loadHostProfileBook(resetStorage)).toEqual({ ...emptyBook(), revision: 1 });
     expect(getActiveHostProfile(loadHostProfileBook(resetStorage))).toBeNull();
   });
 
@@ -1853,7 +1865,7 @@ describe('S3 multi-host E2EE transport isolation', () => {
 
 describe('S3 deep-link parsing and host-aware resolution', () => {
   function twoHostBook(): HostProfileBook {
-    let book: HostProfileBook = { schema: HOST_BOOK_SCHEMA, activeId: null, hosts: [] };
+    let book: HostProfileBook = { schema: HOST_BOOK_SCHEMA, revision: 0, activeId: null, hosts: [] };
     const storage = createMemoryStorage();
     book = upsertHostProfile(book, makeProfile({ hostId: 'host-a', hostPublicKey: 'pub-a' }), { storage, nowMs: 1 });
     book = upsertHostProfile(book, makeProfile({ hostId: 'host-b', hostPublicKey: 'pub-b' }), { storage, nowMs: 2 });
@@ -1938,7 +1950,7 @@ describe('S3 deep-link parsing and host-aware resolution', () => {
       targetId: 'help:17',
       tab: 'approvals',
     });
-    const single: HostProfileBook = { schema: HOST_BOOK_SCHEMA, activeId: book.activeId, hosts: [book.hosts[0]!] };
+    const single: HostProfileBook = { schema: HOST_BOOK_SCHEMA, revision: book.revision, activeId: book.activeId, hosts: [book.hosts[0]!] };
     expect(resolveDeepLinkForHostBook({ tab: 'feed', projectId: 'proj-b' }, single)).toEqual({
       kind: 'active_host', projectId: 'proj-b', tab: 'feed',
     });
@@ -1978,7 +1990,7 @@ describe('S3 default-project compatibility and scoped project decisions', () => 
   });
 
   it('scopes explicit proj-b route to feed+intents, blocks mismatched/stale feeds, and leaves default untouched', async () => {
-    let book: HostProfileBook = { schema: HOST_BOOK_SCHEMA, activeId: null, hosts: [] };
+    let book: HostProfileBook = { schema: HOST_BOOK_SCHEMA, revision: 0, activeId: null, hosts: [] };
     const storage = createMemoryStorage();
     book = upsertHostProfile(book, makeProfile({ hostId: 'host-a', hostPublicKey: 'pub-a' }), { storage, nowMs: 1 });
     const route = parseDeepLinkHash('#/hosts/host-a/projects/proj-b/approvals/help:17')!;
@@ -2040,5 +2052,515 @@ describe('S3 default-project compatibility and scoped project decisions', () => 
     pendingDefault.resolve({ status: 200, body: defaultFeed });
     await expect(pDefault).resolves.toBe(false);
     expect(appliedProject).toBe('proj-b');
+  });
+});
+
+describe('S3 R1->R2 behavioral PWA routing, provenance, and revision guard', () => {
+  type MemoryStorage = ReturnType<typeof createMemoryStorage>;
+
+  interface RecordedCall {
+    hostId: string;
+    method: 'GET' | 'POST';
+    path: string;
+    options?: { query?: Record<string, string>; body?: Record<string, unknown> };
+  }
+
+  function makeFeed(hostId: string, projectId: string, inboxRevision = 1): MobileFeedSnapshot {
+    return {
+      schema: 'synodx-mobile-feed/1',
+      host_id: hostId,
+      project_id: projectId,
+      dispatch_state: 'idle',
+      inbox_revision: inboxRevision,
+      pending_approvals: [makeItem({ id: 'help:17' })],
+      active_tasks: [],
+      latest_cursor: `c-${projectId}`,
+    };
+  }
+
+  function makeInboxTransport(hostId: string, options: {
+    defaultFeed: MobileFeedSnapshot;
+    projBFeed: MobileFeedSnapshot;
+    feedOverride?: (project: string | undefined) => MobileFeedSnapshot;
+    responseOverride?: (call: RecordedCall) => Promise<{ status: number; body: MobileFeedSnapshot }> | null;
+  }) {
+    const calls: RecordedCall[] = [];
+    const defaultInbox = new Map<string, string>([['help:17', 'open']]);
+    const projBInbox = new Map<string, string>([['help:17', 'open']]);
+    const templateFor = (project: string | undefined) => (project === 'proj-b' ? options.projBFeed : options.defaultFeed);
+    const transport: RemoteTransport = {
+      mode: 'relay_e2ee',
+      request: async <T = unknown>(method: 'GET' | 'POST', path: string, requestOptions?: {
+        query?: Record<string, string>;
+        body?: Record<string, unknown>;
+      }): Promise<{ status: number; body: T }> => {
+        const call: RecordedCall = { hostId, method, path, options: requestOptions };
+        calls.push(call);
+        const override = options.responseOverride?.(call);
+        if (override) return (await override) as { status: number; body: T };
+        const project = requestOptions?.query?.project;
+        if (method === 'GET' && path === '/api/v1/mobile/feed') {
+          const body = options.feedOverride?.(project) ?? { ...templateFor(project), host_id: hostId };
+          return { status: 200, body: body as T };
+        }
+        if (method === 'POST' && path === '/api/v1/intents') {
+          const payload = requestOptions?.body?.payload as Record<string, unknown> | undefined;
+          const helpId = String(payload?.help_id ?? '');
+          const inbox = project === 'proj-b' ? projBInbox : defaultInbox;
+          const existed = inbox.has(helpId);
+          if (existed) inbox.set(helpId, 'approved');
+          return { status: existed ? 200 : 409, body: { ...templateFor(project), host_id: hostId } as T };
+        }
+        throw new Error(`unexpected ${method} ${path}`);
+      },
+      onEvent: () => () => undefined,
+      onStatus: () => () => undefined,
+      close: () => undefined,
+    };
+    return { transport, calls, defaultInbox, projBInbox };
+  }
+
+  function installMockWindow(storage: StorageLike, initialHash: string) {
+    const listeners = new Map<string, Set<(event: { type: string; key?: string | null }) => void>>();
+    const location = { hash: initialHash, protocol: 'https:', host: 'pwa.example', origin: 'https://pwa.example' };
+    const mockWindow = {
+      location,
+      localStorage: storage,
+      addEventListener(type: string, fn: (event: { type: string; key?: string | null }) => void) {
+        if (!listeners.has(type)) listeners.set(type, new Set());
+        listeners.get(type)!.add(fn);
+      },
+      removeEventListener(type: string, fn: (event: { type: string; key?: string | null }) => void) {
+        listeners.get(type)?.delete(fn);
+      },
+      dispatchEvent(event: { type: string; key?: string | null }) {
+        for (const fn of listeners.get(event.type) ?? []) fn(event);
+      },
+    };
+    const previous = Object.getOwnPropertyDescriptor(globalThis, 'window');
+    Object.defineProperty(globalThis, 'window', { value: mockWindow, configurable: true, writable: true });
+    return {
+      window: mockWindow,
+      dispose() {
+        if (previous) Object.defineProperty(globalThis, 'window', previous);
+        else delete (globalThis as { window?: unknown }).window;
+      },
+    };
+  }
+
+  function createHarness(options: {
+    storage: MemoryStorage;
+    initialHash: string;
+    transportFor: (profile: ConnectionProfile) => RemoteTransport;
+  }) {
+    const state = {
+      hostBook: loadHostProfileBook(options.storage),
+      profile: null as ConnectionProfile | null,
+      transport: null as RemoteTransport | null,
+      feed: null as MobileFeedSnapshot | null,
+      notice: null as string | null,
+      tab: 'feed' as Tab,
+      activeProjectId: null as string | null,
+      highlightedApprovalId: null as string | null,
+      ambiguousDeepLink: null as AmbiguousDeepLink | null,
+      generation: 0,
+    };
+    state.profile = getActiveHostProfile(state.hostBook);
+    state.transport = state.profile ? options.transportFor(state.profile) : null;
+    const guard = {
+      current: () => state.generation,
+      advance: () => {
+        state.generation += 1;
+        return state.generation;
+      },
+      isCurrent: (gen: number) => gen === state.generation,
+    };
+    const actions: AppStateSetters = {
+      setHostBook: (book) => { state.hostBook = book; },
+      setProfile: (profile) => {
+        state.profile = profile;
+        state.transport = profile ? options.transportFor(profile) : null;
+        guard.advance();
+      },
+      setDraft: () => undefined,
+      setTab: (tab) => { state.tab = tab; },
+      setNotice: (notice) => { state.notice = notice; },
+      setActiveProjectId: (id) => { state.activeProjectId = id; },
+      setHighlightedApprovalId: (id) => { state.highlightedApprovalId = id; },
+      setAmbiguousDeepLink: (link) => { state.ambiguousDeepLink = link; },
+      advanceGeneration: () => { guard.advance(); },
+    };
+    const win = installMockWindow(options.storage, options.initialHash);
+    const onHashChange = () => {
+      applyDeepLinkHashForBook(win.window.location.hash, state.hostBook, actions, options.storage);
+    };
+    const onStorage = (event: { key?: string | null }) => {
+      if (event.key !== HOST_BOOK_STORAGE_KEY && event.key !== null) return;
+      applyHostBookStorageSync(actions, options.storage);
+    };
+    win.window.addEventListener('hashchange', onHashChange);
+    win.window.addEventListener('storage', onStorage);
+    onHashChange();
+    const refreshFeed = async (gen = guard.current()): Promise<boolean> => {
+      if (!state.transport) return false;
+      return executeGuardedFeedRefresh({
+        transport: state.transport,
+        guard,
+        gen,
+        profile: state.profile,
+        activeProjectId: state.activeProjectId,
+        onApply: (body) => { state.feed = body; },
+        onClear: () => { state.feed = null; },
+        onNotice: (notice) => { state.notice = notice; },
+      });
+    };
+    const handleDecision = async (item: MobileApprovalItem, decision: 'approve' | 'reject'): Promise<boolean> => {
+      if (!state.transport) return false;
+      return executeGuardedApprovalDecision({
+        transport: state.transport,
+        guard,
+        gen: guard.current(),
+        item,
+        decision,
+        feed: state.feed,
+        profile: state.profile,
+        activeProjectId: state.activeProjectId,
+        ambiguousDeepLink: state.ambiguousDeepLink,
+        onNotice: (notice) => { state.notice = notice; },
+        onRefresh: () => refreshFeed(),
+      });
+    };
+    return {
+      state,
+      guard,
+      refreshFeed,
+      handleDecision,
+      switchHost: (entryId: string) =>
+        applyManualHostSwitch(entryId, loadHostProfileBook(options.storage), actions, options.storage),
+      pickAmbiguousHost: (entryId: string) => {
+        const ambiguous = state.ambiguousDeepLink;
+        if (!ambiguous) return;
+        const nextBook = switchActiveHost(loadHostProfileBook(options.storage), entryId, options.storage);
+        const nextProfile = getActiveHostProfile(nextBook);
+        actions.setHostBook(nextBook);
+        actions.setProfile(nextProfile);
+        state.activeProjectId = ambiguous.projectId ?? null;
+        state.highlightedApprovalId = ambiguous.targetId ?? null;
+        state.ambiguousDeepLink = null;
+        state.tab = ambiguous.tab;
+        state.notice = '已选择主机，请手动确认审批';
+      },
+      setHash: (hash: string) => {
+        win.window.location.hash = hash;
+        win.window.dispatchEvent({ type: 'hashchange' });
+      },
+      emitStorage: (key: string | null) => win.window.dispatchEvent({ type: 'storage', key }),
+      dispose() {
+        win.window.removeEventListener('hashchange', onHashChange);
+        win.window.removeEventListener('storage', onStorage);
+        win.dispose();
+      },
+    };
+  }
+
+  function twoHostStorage(): { storage: MemoryStorage; entryA: string; entryB: string } {
+    const storage = createMemoryStorage();
+    let book: HostProfileBook = { schema: HOST_BOOK_SCHEMA, revision: 0, activeId: null, hosts: [] };
+    book = upsertHostProfile(book, makeProfile({ hostId: 'host-a', hostPublicKey: 'pub-a' }), { storage, nowMs: 1 });
+    book = upsertHostProfile(book, makeProfile({ hostId: 'host-b', hostPublicKey: 'pub-b' }), { storage, nowMs: 2 });
+    const entryA = book.hosts.find((e) => e.profile.hostId === 'host-a')!.id;
+    const entryB = book.hosts.find((e) => e.profile.hostId === 'host-b')!.id;
+    book = switchActiveHost(book, entryA, storage);
+    return { storage, entryA, entryB };
+  }
+
+  function singleHostStorage(hostId: string, hostPublicKey: string): { storage: MemoryStorage; entryId: string } {
+    const storage = createMemoryStorage();
+    const book = upsertHostProfile(
+      { schema: HOST_BOOK_SCHEMA, revision: 0, activeId: null, hosts: [] },
+      makeProfile({ hostId, hostPublicKey }),
+      { storage, nowMs: 1 },
+    );
+    return { storage, entryId: book.activeId! };
+  }
+
+  it('mount + hashchange switches Host A -> Host B scoped proj-b with zero default-inbox requests or mutations', async () => {
+    const { storage, entryB } = twoHostStorage();
+    const feeds = {
+      defaultFeed: makeFeed('host-a', 'default', 1),
+      projBFeed: makeFeed('host-b', 'proj-b', 2),
+    };
+    const hostA = makeInboxTransport('host-a', feeds);
+    const hostB = makeInboxTransport('host-b', feeds);
+    const harness = createHarness({
+      storage,
+      initialHash: '#/hosts/host-a/feed',
+      transportFor: (profile) => (profile.hostId === 'host-a' ? hostA.transport : hostB.transport),
+    });
+    try {
+      expect(harness.state.profile?.hostId).toBe('host-a');
+      expect(harness.state.activeProjectId).toBeNull();
+      expect(await harness.refreshFeed()).toBe(true);
+      expect(harness.state.feed?.project_id).toBe('default');
+      expect(hostA.calls[0]).toMatchObject({ hostId: 'host-a', method: 'GET', path: '/api/v1/mobile/feed', options: undefined });
+
+      const genBefore = harness.guard.current();
+      harness.setHash('#/hosts/host-b/projects/proj-b/approvals/help:17');
+      expect(harness.guard.current()).toBeGreaterThan(genBefore);
+      expect(harness.state.hostBook.activeId).toBe(entryB);
+      expect(harness.state.profile?.hostId).toBe('host-b');
+      expect(harness.state.activeProjectId).toBe('proj-b');
+      expect(harness.state.highlightedApprovalId).toBe('help:17');
+      expect(harness.state.tab).toBe('approvals');
+      expect(harness.state.ambiguousDeepLink).toBeNull();
+
+      expect(await harness.refreshFeed()).toBe(true);
+      expect(harness.state.feed?.host_id).toBe('host-b');
+      expect(harness.state.feed?.project_id).toBe('proj-b');
+      expect(hostB.calls[0]!.options).toEqual({ query: { project: 'proj-b' } });
+
+      expect(await harness.handleDecision(makeItem({ id: 'help:17' }), 'approve')).toBe(true);
+      const postB = hostB.calls.find((c) => c.method === 'POST' && c.path === '/api/v1/intents');
+      expect(postB?.options?.query).toEqual({ project: 'proj-b' });
+      expect(hostB.projBInbox.get('help:17')).toBe('approved');
+      expect(hostB.defaultInbox.get('help:17')).toBe('open');
+
+      expect(hostA.calls.filter((c) => c.method === 'POST')).toEqual([]);
+      expect(hostA.calls.every((c) => c.options?.query?.project === undefined)).toBe(true);
+      expect(hostA.defaultInbox.get('help:17')).toBe('open');
+
+      harness.setHash('#pair=ignored');
+      expect(harness.state.activeProjectId).toBe('proj-b');
+      expect(harness.state.profile?.hostId).toBe('host-b');
+    } finally {
+      harness.dispose();
+    }
+  });
+
+  it('blocks decisions under unresolved ambiguity (omitted host + duplicate hostId) until explicit pick', async () => {
+    const feeds = {
+      defaultFeed: makeFeed('host-a', 'default', 1),
+      projBFeed: makeFeed('host-b', 'proj-b', 2),
+    };
+    const hostA = makeInboxTransport('host-a', feeds);
+    const hostB = makeInboxTransport('host-b', feeds);
+    const { storage, entryB } = twoHostStorage();
+    const harness = createHarness({
+      storage,
+      initialHash: '#/approvals/help:17',
+      transportFor: (profile) => (profile.hostId === 'host-a' ? hostA.transport : hostB.transport),
+    });
+    try {
+      expect(harness.state.ambiguousDeepLink?.kind).toBe('ambiguous_host');
+      expect(harness.state.ambiguousDeepLink?.candidates).toHaveLength(2);
+      expect(harness.state.activeProjectId).toBeNull();
+      expect(harness.state.highlightedApprovalId).toBeNull();
+      expect(canSubmitApprovalDecision({
+        ambiguousDeepLink: harness.state.ambiguousDeepLink,
+        feed: makeFeed('host-a', 'default'),
+        profile: harness.state.profile,
+        activeProjectId: harness.state.activeProjectId,
+      })).toEqual({ ok: false, reason: 'ambiguous_host' });
+
+      harness.state.feed = makeFeed('host-a', 'default');
+      expect(await harness.handleDecision(makeItem({ id: 'help:17' }), 'approve')).toBe(false);
+      expect(harness.state.notice).toBe('请先选择目标主机后再审批');
+      expect([...hostA.calls, ...hostB.calls].filter((c) => c.method === 'POST')).toEqual([]);
+
+      harness.pickAmbiguousHost(entryB);
+      expect(harness.state.ambiguousDeepLink).toBeNull();
+      expect(harness.state.profile?.hostId).toBe('host-b');
+      expect(harness.state.highlightedApprovalId).toBe('help:17');
+      expect(harness.state.tab).toBe('approvals');
+      expect(await harness.refreshFeed()).toBe(true);
+      expect(await harness.handleDecision(makeItem({ id: 'help:17' }), 'approve')).toBe(true);
+      expect(hostB.calls.filter((c) => c.method === 'POST')).toHaveLength(1);
+      expect(hostA.calls.filter((c) => c.method === 'POST')).toHaveLength(0);
+    } finally {
+      harness.dispose();
+    }
+
+    const dupStorage = createMemoryStorage();
+    let dupBook: HostProfileBook = { schema: HOST_BOOK_SCHEMA, revision: 0, activeId: null, hosts: [] };
+    dupBook = upsertHostProfile(dupBook, makeProfile({ hostId: 'pc-home', hostPublicKey: 'pub-primary-1111' }), {
+      storage: dupStorage, nowMs: 1,
+    });
+    dupBook = upsertHostProfile(dupBook, makeProfile({ hostId: 'pc-home', hostPublicKey: 'pub-secondary-2222' }), {
+      storage: dupStorage, nowMs: 2,
+    });
+    const route = parseDeepLinkHash('#/hosts/pc-home/approvals/help:17')!;
+    const resolved = resolveDeepLinkForHostBook(route, dupBook);
+    expect(resolved.kind).toBe('ambiguous_host');
+    if (resolved.kind !== 'ambiguous_host') throw new Error('expected ambiguous_host');
+    expect(resolved.candidates.map((c) => c.profile.hostPublicKey)).toEqual(['pub-secondary-2222', 'pub-primary-1111']);
+    expect(new Set(resolved.candidates.map((c) => c.profile.hostPublicKey)).size).toBe(2);
+
+    const dupA = makeInboxTransport('pc-home', feeds);
+    const dupB = makeInboxTransport('pc-home', feeds);
+    let transportIndex = 0;
+    const dupHarness = createHarness({
+      storage: dupStorage,
+      initialHash: '#/hosts/pc-home/approvals/help:17',
+      transportFor: () => (++transportIndex === 1 ? dupA.transport : dupB.transport),
+    });
+    try {
+      expect(dupHarness.state.ambiguousDeepLink?.kind).toBe('ambiguous_host');
+      expect(dupHarness.state.ambiguousDeepLink?.candidates).toHaveLength(2);
+      dupHarness.state.feed = makeFeed('pc-home', 'default');
+      expect(await dupHarness.handleDecision(makeItem({ id: 'help:17' }), 'approve')).toBe(false);
+      expect([...dupA.calls, ...dupB.calls].filter((c) => c.method === 'POST')).toEqual([]);
+      dupHarness.pickAmbiguousHost(dupHarness.state.ambiguousDeepLink!.candidates[0]!.id);
+      expect(await dupHarness.handleDecision(makeItem({ id: 'help:17' }), 'approve')).toBe(true);
+      expect([...dupA.calls, ...dupB.calls].filter((c) => c.method === 'POST')).toHaveLength(1);
+    } finally {
+      dupHarness.dispose();
+    }
+  });
+
+  it('rejects cross-host feed on refresh and zero POSTs on decision when feed host_id != profile.hostId', async () => {
+    const storage = createMemoryStorage();
+    let book: HostProfileBook = { schema: HOST_BOOK_SCHEMA, revision: 0, activeId: null, hosts: [] };
+    book = upsertHostProfile(book, makeProfile({ hostId: 'alpha', hostPublicKey: 'pub-alpha' }), { storage, nowMs: 1 });
+    const foreignFeed = makeFeed('beta', 'proj-b', 2);
+    const alpha = makeInboxTransport('alpha', {
+      defaultFeed: makeFeed('alpha', 'default', 1),
+      projBFeed: makeFeed('alpha', 'proj-b', 2),
+      feedOverride: () => foreignFeed,
+    });
+    const harness = createHarness({
+      storage,
+      initialHash: '#/hosts/alpha/projects/proj-b/approvals/help:17',
+      transportFor: () => alpha.transport,
+    });
+    try {
+      expect(validateFeedProvenance(foreignFeed, harness.state.profile, 'proj-b')).toEqual({ ok: false, reason: 'host_mismatch' });
+      expect(validateFeedProvenance(foreignFeed, harness.state.profile, null)).toEqual({ ok: false, reason: 'host_mismatch' });
+      expect(validateFeedProvenance(makeFeed('alpha', 'default'), harness.state.profile, 'proj-b')).toEqual({ ok: false, reason: 'project_mismatch' });
+      expect(validateFeedProvenance(null, harness.state.profile, null)).toEqual({ ok: false, reason: 'missing_feed' });
+      expect(validateFeedProvenance(makeFeed('alpha', 'proj-b'), harness.state.profile, 'proj-b')).toEqual({ ok: true });
+      expect(validateFeedProvenance(makeFeed('alpha', 'default'), harness.state.profile, null)).toEqual({ ok: true });
+
+      expect(await harness.refreshFeed()).toBe(false);
+      expect(harness.state.feed).toBeNull();
+      expect(harness.state.notice).toContain('主机来源不匹配');
+
+      harness.state.feed = foreignFeed;
+      expect(await harness.handleDecision(makeItem({ id: 'help:17' }), 'approve')).toBe(false);
+      expect(harness.state.notice).toBe('主机来源不匹配，已阻止审批');
+      expect(alpha.calls.filter((c) => c.method === 'POST')).toEqual([]);
+    } finally {
+      harness.dispose();
+    }
+  });
+
+  it('approves default project, resets scope on manual switch back, and ignores stale-generation feed responses', async () => {
+    const feeds = {
+      defaultFeed: makeFeed('host-a', 'default', 1),
+      projBFeed: makeFeed('host-b', 'proj-b', 2),
+    };
+    const hostA = makeInboxTransport('host-a', feeds);
+    const hostB = makeInboxTransport('host-b', feeds);
+    const { storage, entryId: entryA } = singleHostStorage('host-a', 'pub-a');
+    const harness = createHarness({
+      storage,
+      initialHash: '#/feed',
+      transportFor: (profile) => (profile.hostId === 'host-a' ? hostA.transport : hostB.transport),
+    });
+    try {
+      expect(harness.state.activeProjectId).toBeNull();
+      expect(await harness.refreshFeed()).toBe(true);
+      expect(harness.state.feed?.host_id).toBe('host-a');
+      expect(harness.state.feed?.project_id).toBe('default');
+      expect(await harness.handleDecision(makeItem({ id: 'help:17' }), 'approve')).toBe(true);
+      expect(hostA.calls.find((c) => c.method === 'POST')?.options?.query).toBeUndefined();
+      expect(hostA.defaultInbox.get('help:17')).toBe('approved');
+
+      upsertHostProfile(loadHostProfileBook(storage), makeProfile({ hostId: 'host-b', hostPublicKey: 'pub-b' }), {
+        storage, nowMs: 2,
+      });
+      harness.emitStorage(HOST_BOOK_STORAGE_KEY);
+      harness.setHash('#/hosts/host-b/projects/proj-b/approvals/help:17');
+      expect(await harness.refreshFeed()).toBe(true);
+      expect(await harness.handleDecision(makeItem({ id: 'help:17' }), 'approve')).toBe(true);
+      expect(hostB.projBInbox.get('help:17')).toBe('approved');
+
+      expect(harness.switchHost(entryA), `notice=${harness.state.notice}`).toBe(true);
+      expect(harness.state.activeProjectId).toBeNull();
+      expect(harness.state.highlightedApprovalId).toBeNull();
+      expect(harness.state.ambiguousDeepLink).toBeNull();
+      expect(await harness.refreshFeed()).toBe(true);
+      expect(harness.state.feed?.project_id).toBe('default');
+      expect(await harness.handleDecision(makeItem({ id: 'help:17' }), 'approve')).toBe(true);
+      expect(hostA.defaultInbox.get('help:17')).toBe('approved');
+
+      const delayed = deferred<{ status: number; body: MobileFeedSnapshot }>();
+      const staleHarnessTransport = makeInboxTransport('host-a', {
+        ...feeds,
+        responseOverride: (call) => (call.method === 'GET' ? delayed.promise : null),
+      });
+      const staleHarness = createHarness({
+        storage,
+        initialHash: '#/hosts/host-a/feed',
+        transportFor: () => staleHarnessTransport.transport,
+      });
+      try {
+        const staleGen = staleHarness.guard.current();
+        const pendingRefresh = staleHarness.refreshFeed(staleGen);
+        staleHarness.setHash('#/hosts/host-b/projects/proj-b/approvals');
+        staleHarness.state.feed = null;
+        delayed.resolve({ status: 200, body: makeFeed('host-a', 'default', 9) });
+        expect(await pendingRefresh).toBe(false);
+        expect(staleHarness.state.feed).toBeNull();
+      } finally {
+        staleHarness.dispose();
+      }
+    } finally {
+      harness.dispose();
+    }
+  });
+
+  it('rejects stale-snapshot resurrection after clearHostProfileBook and syncs cross-tab storage events', () => {
+    const { storage, entryA } = twoHostStorage();
+    const stale = loadHostProfileBook(storage);
+    expect(stale.hosts).toHaveLength(2);
+    const harness = createHarness({
+      storage,
+      initialHash: '#/approvals/help:17',
+      transportFor: () => makeInboxTransport('host-a', {
+        defaultFeed: makeFeed('host-a', 'default'),
+        projBFeed: makeFeed('host-b', 'proj-b'),
+      }).transport,
+    });
+    try {
+      expect(harness.state.ambiguousDeepLink?.kind).toBe('ambiguous_host');
+      assertFreshBookRevision(stale.revision, storage);
+      const cleared = clearHostProfileBook(storage);
+      expect(cleared.hosts).toEqual([]);
+      expect(cleared.revision).toBe(stale.revision + 1);
+      expect(loadHostProfileBook(storage).hosts).toEqual([]);
+
+      expect(() => switchActiveHost(stale, entryA, storage)).toThrow(new HostBookStorageError('host_book_stale_revision'));
+      expect(() => removeHostProfile(stale, entryA, storage)).toThrow(new HostBookStorageError('host_book_stale_revision'));
+      expect(() => upsertHostProfile(stale, makeProfile({ hostId: 'host-a', hostPublicKey: 'pub-a' }), { storage }))
+        .toThrow(new HostBookStorageError('host_book_stale_revision'));
+      expect(loadHostProfileBook(storage).hosts).toEqual([]);
+
+      const genBefore = harness.guard.current();
+      harness.emitStorage('synodx_remote_device_keypair_v1');
+      expect(harness.guard.current()).toBe(genBefore);
+      harness.emitStorage(HOST_BOOK_STORAGE_KEY);
+      expect(harness.guard.current()).toBeGreaterThan(genBefore);
+      expect(harness.state.hostBook.hosts).toEqual([]);
+      expect(harness.state.profile).toBeNull();
+      expect(harness.state.activeProjectId).toBeNull();
+      expect(harness.state.ambiguousDeepLink).toBeNull();
+      expect(harness.state.highlightedApprovalId).toBeNull();
+
+      const anotherTab = loadHostProfileBook(storage);
+      expect(() => switchActiveHost(anotherTab, entryA, storage)).toThrow(HostBookStorageError);
+      expect(loadHostProfileBook(storage).hosts).toEqual([]);
+    } finally {
+      harness.dispose();
+    }
   });
 });

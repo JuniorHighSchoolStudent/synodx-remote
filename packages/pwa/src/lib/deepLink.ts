@@ -82,14 +82,23 @@ export function resolveDeepLinkForHostBook(route: DeepLinkRoute, book: HostProfi
     if (matches.length === 0) {
       return { kind: 'host_not_found', hostId: route.hostId, ...projectPart, ...targetPart };
     }
-    const chosen = matches.find((entry) => entry.id === book.activeId) ?? matches[0]!;
+    const resolvedTab = route.tab === 'feed' ? 'feed' : 'approvals';
+    if (matches.length > 1) {
+      return {
+        kind: 'ambiguous_host',
+        candidates: matches,
+        ...projectPart,
+        tab: resolvedTab,
+        ...targetPart,
+      };
+    }
     return {
       kind: 'switch_and_highlight',
-      entryId: chosen.id,
+      entryId: matches[0]!.id,
       hostId: route.hostId,
       ...projectPart,
       ...targetPart,
-      tab: route.tab,
+      tab: resolvedTab,
     };
   }
   if (route.tab === 'connect') {

@@ -17,7 +17,7 @@ import {
   type FeishuPbFrame,
   type FeishuWsDataResponse,
 } from '@synodx/notifier';
-import { RPC_SCHEMA, type RpcRequestEnvelope, type RpcResponseEnvelope } from '@synodx/protocol';
+import { fromBase64Url, RPC_SCHEMA, type RpcRequestEnvelope, type RpcResponseEnvelope } from '@synodx/protocol';
 import { WebSocket } from 'ws';
 import type { HostBridgeState, PairedRemoteDevice } from './hostStore.js';
 import type { LoopbackSynodxClient } from './localClient.js';
@@ -26,8 +26,11 @@ export const DEFAULT_CALLBACK_DEADLINE_MS = 2200;
 export const MAX_CALLBACK_DEADLINE_MS = 2500;
 
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);
+const DEVICE_ID_RE = /^[A-Za-z0-9._-]{1,64}$/;
 const VALID_ROLES = new Set(['owner', 'operator', 'viewer']);
 const DEFAULT_MAX_FRAME_BYTES = 262_144;
+const EXPIRED_MESSAGE_TTL_MS = 30_000;
+const MAX_EXPIRED_MESSAGES = 256;
 
 export interface FeishuLongConnClientOptions {
   appId: string;
@@ -82,37 +85,60 @@ function parseHeaderInt(frame: FeishuPbFrame, key: string, fallback: number): nu
   return Number.isSafeInteger(value) ? value : fallback;
 }
 
+function decodeKeyMaterial(value: unknown, exactBytes?: number): void {
+  if (typeof value !== 'string' || value.length === 0 || !/^[A-Za-z0-9_-]+$/.test(value)) {
+    throw new Error('state_corrupt');
+  }
+  let bytes: Uint8Array;
+  try {
+    bytes = fromBase64Url(value);
+  } catch {
+    throw new Error('state_corrupt');
+  }
+  if (exactBytes === undefined ? bytes.byteLength < 32 : bytes.byteLength !== exactBytes) {
+    throw new Error('state_corrupt');
+  }
+}
+
+/** Mirrors hostStore.ts:377-437 so pre-S2 state (absent revision) stays compatible. */
 function validateAuthoritativeState(raw: unknown): HostBridgeState {
   if (!isRecord(raw) || raw.schema !== 'synodx-bridge-state/1') throw new Error('state_corrupt');
   if (!nonEmptyString(raw.hostId)) throw new Error('state_corrupt');
   const kp = raw.hostKeyPair;
-  if (!isRecord(kp) || !nonEmptyString(kp.publicKey) || !nonEmptyString(kp.privateKeyPkcs8)) {
-    throw new Error('state_corrupt');
-  }
-  if (typeof raw.revision !== 'number' || !Number.isSafeInteger(raw.revision) || raw.revision < 1) {
-    throw new Error('state_corrupt');
-  }
+  if (!isRecord(kp)) throw new Error('state_corrupt');
+  decodeKeyMaterial(kp.publicKey, 32);
+  decodeKeyMaterial(kp.privateKeyPkcs8);
   if (!isRecord(raw.devices)) throw new Error('state_corrupt');
+  let revision = 0;
+  if (raw.revision !== undefined) {
+    if (typeof raw.revision !== 'number' || !Number.isSafeInteger(raw.revision) || raw.revision < 0) {
+      throw new Error('state_corrupt');
+    }
+    revision = raw.revision;
+  }
   const devices: Record<string, PairedRemoteDevice> = {};
   for (const [key, value] of Object.entries(raw.devices)) {
     if (!isRecord(value)) throw new Error('state_corrupt');
     if (
       value.deviceId !== key ||
-      !nonEmptyString(value.deviceId) ||
-      !nonEmptyString(value.deviceToken) ||
-      !nonEmptyString(value.clientPublicKey) ||
+      typeof value.deviceId !== 'string' ||
+      !DEVICE_ID_RE.test(value.deviceId) ||
       typeof value.role !== 'string' ||
       !VALID_ROLES.has(value.role) ||
-      typeof value.revoked !== 'boolean' ||
+      typeof value.deviceToken !== 'string' ||
+      value.deviceToken.length === 0 ||
+      typeof value.clientPublicKey !== 'string' ||
       typeof value.keyEpoch !== 'number' ||
       !Number.isSafeInteger(value.keyEpoch) ||
       value.keyEpoch < 1 ||
+      typeof value.revoked !== 'boolean' ||
       typeof value.pairedAt !== 'number' ||
       !Number.isFinite(value.pairedAt) ||
       value.pairedAt < 0
     ) {
       throw new Error('state_corrupt');
     }
+    decodeKeyMaterial(value.clientPublicKey, 32);
     devices[key] = {
       deviceId: value.deviceId,
       deviceToken: value.deviceToken,
@@ -126,9 +152,9 @@ function validateAuthoritativeState(raw: unknown): HostBridgeState {
   return {
     schema: 'synodx-bridge-state/1',
     hostId: raw.hostId,
-    hostKeyPair: { publicKey: kp.publicKey, privateKeyPkcs8: kp.privateKeyPkcs8 },
+    hostKeyPair: { publicKey: kp.publicKey as string, privateKeyPkcs8: kp.privateKeyPkcs8 as string },
     devices,
-    revision: raw.revision,
+    revision,
   };
 }
 
@@ -181,6 +207,7 @@ export class FeishuLongConnClient {
   private readonly deduper: BoundedEventDeduper;
   private readonly readAuthoritativeState: () => Promise<HostBridgeState | null>;
   private readonly pendingLifecycles = new Map<string, CallbackLifecycle>();
+  private readonly expiredMessageIds = new Map<string, number>();
   private readonly activePromises = new Set<Promise<void>>();
   private readonly stopWaiters = new Set<() => void>();
   private ws: WebSocket | null = null;
@@ -370,9 +397,35 @@ export class FeishuLongConnClient {
     this.ws.send(Buffer.from(bytes));
   }
 
+  /** Bounded TTL quarantine for multipart messageIds whose lifecycle already expired. */
+  private markMessageExpired(messageId: string): void {
+    const now = Date.now();
+    for (const [id, atMs] of this.expiredMessageIds) {
+      if (now - atMs > EXPIRED_MESSAGE_TTL_MS) this.expiredMessageIds.delete(id);
+    }
+    if (!this.expiredMessageIds.has(messageId)) {
+      if (this.expiredMessageIds.size >= MAX_EXPIRED_MESSAGES) {
+        const oldest = this.expiredMessageIds.keys().next().value;
+        if (oldest !== undefined) this.expiredMessageIds.delete(oldest);
+      }
+      this.expiredMessageIds.set(messageId, now);
+    }
+  }
+
+  private isExpiredMessageId(key: string): boolean {
+    const atMs = this.expiredMessageIds.get(key);
+    if (atMs === undefined) return false;
+    if (Date.now() - atMs > EXPIRED_MESSAGE_TTL_MS) {
+      this.expiredMessageIds.delete(key);
+      return false;
+    }
+    return true;
+  }
+
   private sendOutcomeToast(lifecycle: CallbackLifecycle, toast: FeishuCardActionToast): void {
     if (this.stopped || this.ws?.readyState !== WebSocket.OPEN) return;
-    const response: FeishuWsDataResponse = { code: 0, data: { toast } };
+    // Official Feishu WS SDK expects HTTP-style code: 200 for handled callbacks.
+    const response: FeishuWsDataResponse = { code: 200, data: { toast } };
     const bizRtMs = Math.max(0, this.nowMs() - lifecycle.firstReceivedAtMs);
     this.sendBinary(buildFeishuDataResponseFrame(lifecycle.firstFrame, response, bizRtMs));
   }
@@ -390,12 +443,12 @@ export class FeishuLongConnClient {
     }
     if (frame.method !== 1) return;
     const sum = parseHeaderInt(frame, 'sum', 1);
-    const seq = parseHeaderInt(frame, 'seq', 0);
     const messageId = getFeishuHeader(frame, 'message_id') ?? '';
     const key = sum > 1 && messageId ? messageId : `frame:${this.nextFrameKey++}`;
+    if (sum > 1 && this.isExpiredMessageId(key)) return;
     let lifecycle = sum > 1 ? this.pendingLifecycles.get(key) : undefined;
     if (!lifecycle) {
-      if (sum > 1 && (!messageId || seq !== 0)) return;
+      if (sum > 1 && !messageId) return;
       lifecycle = this.createLifecycle(frame, key, sum > 1 ? messageId : undefined);
     }
     if ((frame.payload?.byteLength ?? 0) > this.maxFrameBytes) {
@@ -494,7 +547,10 @@ export class FeishuLongConnClient {
     if (lifecycle.settled) return;
     lifecycle.settled = true;
     clearTimeout(lifecycle.timer);
-    if (lifecycle.messageId) this.assembler.drop(lifecycle.messageId);
+    if (lifecycle.messageId) {
+      this.assembler.drop(lifecycle.messageId);
+      this.markMessageExpired(lifecycle.messageId);
+    }
     this.pendingLifecycles.delete(key);
     lifecycle.controller.abort();
     if (lifecycle.eventId && lifecycle.attemptId !== undefined) {

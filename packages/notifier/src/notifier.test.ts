@@ -476,7 +476,7 @@ describe('feishuWsCodec', () => {
     });
 
     const response = {
-      code: 0,
+      code: 200,
       headers: { 'X-Request-Id': 'rid-1' },
       data: { toast: { type: 'success', content: '批准成功' } },
     };
@@ -491,7 +491,7 @@ describe('feishuWsCodec', () => {
       headers: Record<string, string>;
       data: string;
     };
-    expect(body.code).toBe(0);
+    expect(body.code).toBe(200);
     expect(body.headers).toEqual({ 'X-Request-Id': 'rid-1' });
     expect(JSON.parse(Buffer.from(body.data, 'base64').toString('utf-8'))).toEqual(response.data);
 
@@ -669,6 +669,17 @@ function outcome(code: string, content: string, ok = false): FeishuActionOutcome
   return { ok, status: 409, code, toast: { type: 'error', content } };
 }
 
+function acquireAndCommit(
+  deduper: BoundedEventDeduper,
+  eventId: string,
+  result: FeishuActionOutcome,
+  nowMs: number,
+): boolean {
+  const begun = deduper.begin(eventId, nowMs);
+  if (begun.status !== 'acquired') throw new Error(`expected acquired for ${eventId}: ${begun.status}`);
+  return deduper.commit(eventId, result, begun.attemptId, nowMs);
+}
+
 describe('BoundedEventDeduper', () => {
   it('tracks in-flight, saturated, committed replay, and sanitizes toast content', () => {
     const deduper = new BoundedEventDeduper({ maxInFlight: 1, maxEntries: 2 });
@@ -676,7 +687,7 @@ describe('BoundedEventDeduper', () => {
     expect(b1.status).toBe('acquired');
     expect(deduper.begin('e1', 1001)).toEqual({ status: 'in_flight' });
     expect(deduper.begin('e2', 1001)).toEqual({ status: 'saturated' });
-    expect(deduper.commit('e1', outcome('conflict', 'a'.repeat(250) + '\nline2'), b1.status === 'acquired' ? b1.attemptId : undefined, 1002)).toBe(true);
+    expect(deduper.commit('e1', outcome('conflict', 'a'.repeat(250) + '\nline2'), b1.status === 'acquired' ? b1.attemptId : -1, 1002)).toBe(true);
     expect(deduper.inFlightCount).toBe(0);
     expect(deduper.committedCount).toBe(1);
     const replay = deduper.begin('e1', 1003);
@@ -706,11 +717,36 @@ describe('BoundedEventDeduper', () => {
     expect(deduper.begin('e1', 1005)).toMatchObject({ status: 'committed', outcome: { code: 'final' } });
   });
 
+  it('requires an owned, non-expired attemptId on abort and commit', () => {
+    const deduper = new BoundedEventDeduper({ inFlightTtlMs: 100 });
+    const begun = deduper.begin('e-active', 1000);
+    expect(begun.status).toBe('acquired');
+    if (begun.status !== 'acquired') return;
+    const attemptId = begun.attemptId;
+
+    expect(deduper.abort('e-active', undefined as unknown as number)).toBe(false);
+    expect(deduper.commit('e-active', outcome('bad', 'bad'), undefined as unknown as number, 1001)).toBe(false);
+    expect(deduper.abort('e-active', attemptId + 999)).toBe(false);
+    expect(deduper.commit('e-active', outcome('bad', 'bad'), attemptId + 999, 1001)).toBe(false);
+    expect(deduper.abort('e-missing', attemptId)).toBe(false);
+    expect(deduper.commit('e-missing', outcome('bad', 'bad'), attemptId, 1001)).toBe(false);
+    expect(deduper.inFlightCount).toBe(1);
+    expect(deduper.committedCount).toBe(0);
+    expect(deduper.begin('e-active', 1002)).toEqual({ status: 'in_flight' });
+
+    // Expired in-flight attempt cannot be committed or aborted by its old attemptId.
+    expect(deduper.commit('e-active', outcome('stale', 'stale'), attemptId, 1101)).toBe(false);
+    expect(deduper.abort('e-active', attemptId)).toBe(false);
+    expect(deduper.committedCount).toBe(0);
+    expect(acquireAndCommit(deduper, 'e-active', outcome('final', 'final'), 1102)).toBe(true);
+    expect(deduper.begin('e-active', 1103)).toMatchObject({ status: 'committed', outcome: { code: 'final' } });
+  });
+
   it('prunes expired committed/in-flight entries and evicts oldest committed when full', () => {
     const deduper = new BoundedEventDeduper({ maxEntries: 2, ttlMs: 1000, inFlightTtlMs: 500 });
-    deduper.commit('e1', outcome('c1', 'one'), undefined, 1000);
-    deduper.commit('e2', outcome('c2', 'two'), undefined, 1100);
-    deduper.commit('e3', outcome('c3', 'three'), undefined, 1200);
+    expect(acquireAndCommit(deduper, 'e1', outcome('c1', 'one'), 1000)).toBe(true);
+    expect(acquireAndCommit(deduper, 'e2', outcome('c2', 'two'), 1100)).toBe(true);
+    expect(acquireAndCommit(deduper, 'e3', outcome('c3', 'three'), 1200)).toBe(true);
     expect(deduper.committedCount).toBe(2);
     expect(deduper.begin('e1', 1200).status).toBe('acquired');
     expect(deduper.begin('e2', 2100).status).toBe('committed');

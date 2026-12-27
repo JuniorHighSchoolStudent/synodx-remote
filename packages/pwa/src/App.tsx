@@ -14,9 +14,11 @@ import {
   loadOrCreateDeviceKeyPair,
   prepareProfileForSave,
   reconcileProfileWithDeviceKeys,
+  type StorageLike,
 } from './lib/keyStore.js';
 import {
   getActiveHostProfile,
+  HOST_BOOK_STORAGE_KEY,
   loadHostProfileBook,
   removeHostProfile,
   switchActiveHost,
@@ -49,7 +51,7 @@ import {
   type RemoteTransport,
 } from './lib/transport.js';
 
-type Tab = 'feed' | 'approvals' | 'connect';
+export type Tab = 'feed' | 'approvals' | 'connect';
 
 export type AmbiguousDeepLink = Extract<ResolvedDeepLink, { kind: 'ambiguous_host' }>;
 
@@ -95,6 +97,211 @@ export function decisionRequestOptions(
   body: Record<string, unknown>,
 ): { query: { project: string } | undefined; body: Record<string, unknown> } {
   return { query: projectQueryFor(activeProjectId)?.query, body };
+}
+
+export type FeedProvenanceResult =
+  | { ok: true }
+  | { ok: false; reason: 'missing_feed' | 'host_mismatch' | 'project_mismatch' };
+
+export function validateFeedProvenance(
+  feed: MobileFeedSnapshot | null,
+  profile: ConnectionProfile | null,
+  activeProjectId: string | null,
+): FeedProvenanceResult {
+  if (!feed || !profile) return { ok: false, reason: 'missing_feed' };
+  if (feed.host_id !== profile.hostId) return { ok: false, reason: 'host_mismatch' };
+  if (activeProjectId !== null && feed.project_id !== activeProjectId) return { ok: false, reason: 'project_mismatch' };
+  return { ok: true };
+}
+
+export type ApprovalDecisionBlockReason = 'ambiguous_host' | 'missing_feed' | 'host_mismatch' | 'project_mismatch';
+
+export function canSubmitApprovalDecision(args: {
+  ambiguousDeepLink: AmbiguousDeepLink | null;
+  feed: MobileFeedSnapshot | null;
+  profile: ConnectionProfile | null;
+  activeProjectId: string | null;
+}): { ok: true } | { ok: false; reason: ApprovalDecisionBlockReason } {
+  if (args.ambiguousDeepLink) return { ok: false, reason: 'ambiguous_host' };
+  const provenance = validateFeedProvenance(args.feed, args.profile, args.activeProjectId);
+  return provenance.ok ? { ok: true } : { ok: false, reason: provenance.reason };
+}
+
+function noticeForDecisionBlock(reason: ApprovalDecisionBlockReason): string {
+  if (reason === 'ambiguous_host') return '请先选择目标主机后再审批';
+  if (reason === 'missing_feed') return '当前无有效进度，已阻止审批';
+  if (reason === 'host_mismatch') return '主机来源不匹配，已阻止审批';
+  return '项目不匹配，已阻止审批';
+}
+
+export interface AppStateSetters {
+  setHostBook: (book: HostProfileBook) => void;
+  setProfile: (profile: ConnectionProfile | null) => void;
+  setDraft: (profile: ConnectionProfile | null) => void;
+  setTab: (tab: Tab) => void;
+  setNotice: (notice: string | null) => void;
+  setActiveProjectId: (projectId: string | null) => void;
+  setHighlightedApprovalId: (id: string | null) => void;
+  setAmbiguousDeepLink: (link: AmbiguousDeepLink | null) => void;
+  advanceGeneration: () => void;
+}
+
+export function applyDeepLinkHashForBook(
+  rawHash: string,
+  book: HostProfileBook,
+  actions: AppStateSetters,
+  storage?: StorageLike,
+): void {
+  const trimmed = typeof rawHash === 'string' ? rawHash.trim() : '';
+  if (!trimmed || trimmed.startsWith('#pair=')) return;
+  const route = parseDeepLinkHash(trimmed);
+  if (!route) return;
+  const resolved = resolveDeepLinkForHostBook(route, book);
+  if (resolved.kind === 'switch_and_highlight') {
+    try {
+      const nextBook = switchActiveHost(book, resolved.entryId, storage);
+      const nextProfile = getActiveHostProfile(nextBook);
+      actions.setHostBook(nextBook);
+      actions.setProfile(nextProfile);
+      actions.setDraft(nextProfile);
+    } catch {
+      actions.setNotice('切换主机失败：本地存储不可用');
+      return;
+    }
+    actions.setActiveProjectId(resolved.projectId ?? null);
+    actions.setHighlightedApprovalId(resolved.targetId ?? null);
+    actions.setAmbiguousDeepLink(null);
+    actions.setTab(resolved.tab);
+    actions.advanceGeneration();
+    return;
+  }
+  if (resolved.kind === 'host_not_found') {
+    actions.setNotice(`未找到目标主机：${resolved.hostId}`);
+    actions.setActiveProjectId(null);
+    actions.setHighlightedApprovalId(null);
+    actions.setAmbiguousDeepLink(null);
+    return;
+  }
+  if (resolved.kind === 'ambiguous_host') {
+    actions.setAmbiguousDeepLink(resolved);
+    actions.setActiveProjectId(null);
+    actions.setHighlightedApprovalId(null);
+    actions.setTab(resolved.tab);
+    actions.setNotice('检测到多个主机，请选择要打开的主机');
+    return;
+  }
+  actions.setAmbiguousDeepLink(null);
+  actions.setActiveProjectId(resolved.projectId ?? null);
+  actions.setHighlightedApprovalId(resolved.targetId ?? null);
+  actions.setTab(resolved.tab);
+}
+
+export function applyHostBookStorageSync(actions: AppStateSetters, storage?: StorageLike): void {
+  const fresh = loadHostProfileBook(storage);
+  const nextProfile = getActiveHostProfile(fresh);
+  actions.advanceGeneration();
+  actions.setHostBook(fresh);
+  actions.setProfile(nextProfile);
+  actions.setDraft(nextProfile);
+  actions.setActiveProjectId(null);
+  actions.setHighlightedApprovalId(null);
+  actions.setAmbiguousDeepLink(null);
+}
+
+export function applyManualHostSwitch(
+  entryId: string,
+  book: HostProfileBook,
+  actions: AppStateSetters,
+  storage?: StorageLike,
+): boolean {
+  try {
+    const nextBook = switchActiveHost(book, entryId, storage);
+    const nextProfile = getActiveHostProfile(nextBook);
+    actions.setHostBook(nextBook);
+    actions.setProfile(nextProfile);
+    actions.setDraft(nextProfile);
+    actions.setActiveProjectId(null);
+    actions.setHighlightedApprovalId(null);
+    actions.setAmbiguousDeepLink(null);
+    const entry = nextBook.hosts.find((host) => host.id === entryId);
+    actions.advanceGeneration();
+    actions.setNotice(`已切换到主机：${entry?.label ?? entryId}`);
+    return true;
+  } catch {
+    actions.setNotice('切换主机失败：本地存储不可用');
+    return false;
+  }
+}
+
+export interface GuardedFeedRefreshArgs {
+  transport: RemoteTransport;
+  guard: ProfileGenerationGuard;
+  gen: number;
+  profile: ConnectionProfile | null;
+  activeProjectId: string | null;
+  onApply: (feed: MobileFeedSnapshot) => void;
+  onClear: () => void;
+  onNotice: (notice: string) => void;
+}
+
+export async function executeGuardedFeedRefresh(args: GuardedFeedRefreshArgs): Promise<boolean> {
+  let provenanceOk = false;
+  const applied = await runGuardedFeedRefresh<MobileFeedSnapshot>(
+    args.guard,
+    args.gen,
+    () => args.transport.request<MobileFeedSnapshot>('GET', '/api/v1/mobile/feed', projectQueryFor(args.activeProjectId)),
+    (body) => {
+      const check = validateFeedProvenance(body, args.profile, args.activeProjectId);
+      if (!check.ok) {
+        args.onClear();
+        args.onNotice(check.reason === 'host_mismatch' ? '主机来源不匹配，已拒绝显示进度' : '进度来源不匹配，已拒绝显示进度');
+        return;
+      }
+      provenanceOk = true;
+      args.onApply(body);
+    },
+    (err) => args.onNotice(err instanceof Error ? err.message : '拉取进度失败'),
+  );
+  return applied && provenanceOk;
+}
+
+export interface GuardedApprovalDecisionArgs {
+  transport: RemoteTransport;
+  guard: ProfileGenerationGuard;
+  gen: number;
+  item: MobileApprovalItem;
+  decision: 'approve' | 'reject';
+  feed: MobileFeedSnapshot | null;
+  profile: ConnectionProfile | null;
+  activeProjectId: string | null;
+  ambiguousDeepLink: AmbiguousDeepLink | null;
+  onNotice: (notice: string) => void;
+  onRefresh: () => Promise<boolean>;
+}
+
+export async function executeGuardedApprovalDecision(args: GuardedApprovalDecisionArgs): Promise<boolean> {
+  const eligibility = canSubmitApprovalDecision({
+    ambiguousDeepLink: args.ambiguousDeepLink,
+    feed: args.feed,
+    profile: args.profile,
+    activeProjectId: args.activeProjectId,
+  });
+  if (!eligibility.ok) {
+    args.onNotice(noticeForDecisionBlock(eligibility.reason));
+    return false;
+  }
+  const req = buildApprovalRequest(args.item, args.decision, args.feed!.inbox_revision ?? 1, `pwa-${args.item.id}-${Date.now()}`);
+  if (!req) return false;
+  try {
+    const res = await args.transport.request(req.method, req.path, decisionRequestOptions(args.activeProjectId, req.body));
+    if (!args.guard.isCurrent(args.gen)) return false;
+    args.onNotice(res.status === 200 ? `已提交：${args.decision === 'approve' ? '批准' : '打回'}` : `审批失败 (${res.status})`);
+    await args.onRefresh();
+    return res.status === 200;
+  } catch (err) {
+    if (args.guard.isCurrent(args.gen)) args.onNotice(err instanceof Error ? err.message : '审批失败');
+    return false;
+  }
 }
 
 function FeedPanel({ feed, approvalsCount, onRefresh }: {
@@ -316,6 +523,12 @@ function TopbarHostSwitcher({ hosts, activeId, onSwitch }: {
   );
 }
 
+function ambiguousCandidateLabel(host: SavedHostEntry): string {
+  const endpoint = host.profile.mode === 'direct_http' ? host.profile.directBaseUrl : host.profile.relayWsUrl;
+  const fingerprint = host.profile.hostPublicKey ? host.profile.hostPublicKey.slice(0, 8) : '无公钥';
+  return `${host.label} · ${host.profile.hostId} · ${host.profile.mode} · ${endpoint} · ${fingerprint}`;
+}
+
 function AmbiguousHostPicker({ ambiguous, onPick }: {
   ambiguous: AmbiguousDeepLink;
   onPick: (entryId: string) => void;
@@ -326,7 +539,7 @@ function AmbiguousHostPicker({ ambiguous, onPick }: {
       <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
         {ambiguous.candidates.map((host) => (
           <button key={host.id} className="btn" onClick={() => onPick(host.id)}>
-            {host.label} ({host.profile.hostId})
+            {ambiguousCandidateLabel(host)}
           </button>
         ))}
       </div>
@@ -391,7 +604,7 @@ function AppView(props: AppViewProps) {
         {tab === 'feed' && (
           <FeedPanel feed={feed} approvalsCount={approvalsCount} onRefresh={props.onRefresh} />
         )}
-        {tab === 'approvals' && (
+        {tab === 'approvals' && !props.ambiguousDeepLink && (
           <ApprovalsPanel
             approvals={feed?.pending_approvals ?? []}
             highlightedApprovalId={props.highlightedApprovalId}
@@ -432,6 +645,7 @@ function AppView(props: AppViewProps) {
 function useConnectionSession(
   profile: ConnectionProfile | null,
   activeProjectId: string | null,
+  ambiguousDeepLink: AmbiguousDeepLink | null,
   setTab: (tab: Tab) => void,
   setDraft: (profile: ConnectionProfile | null) => void,
 ) {
@@ -446,14 +660,17 @@ function useConnectionSession(
     gen = generationRef.current.current(),
     projectId: string | null = activeProjectId,
   ) => {
-    if (!active) return;
-    await runGuardedFeedRefresh<MobileFeedSnapshot>(
-      generationRef.current,
+    if (!active) return false;
+    return executeGuardedFeedRefresh({
+      transport: active,
+      guard: generationRef.current,
       gen,
-      () => active.request<MobileFeedSnapshot>('GET', '/api/v1/mobile/feed', projectQueryFor(projectId)),
-      (body) => setFeed(body),
-      (err) => setNotice(err instanceof Error ? err.message : '拉取进度失败'),
-    );
+      profile,
+      activeProjectId: projectId,
+      onApply: (body) => setFeed(body),
+      onClear: () => setFeed(null),
+      onNotice: (text) => setNotice(text),
+    });
   };
 
   useEffect(() => {
@@ -493,24 +710,20 @@ function useConnectionSession(
 
   const handleDecision = async (item: MobileApprovalItem, decision: 'approve' | 'reject') => {
     const active = transport;
-    if (!active) return;
-    if (!canSubmitDecisionForProject(activeProjectId, feed)) {
-      setNotice('项目不匹配，已阻止审批');
-      return;
-    }
-    const req = buildApprovalRequest(item, decision, feed?.inbox_revision ?? 1, `pwa-${item.id}-${Date.now()}`);
-    if (!req) return;
-    const gen = generationRef.current.current();
-    try {
-      const res = await active.request(req.method, req.path, decisionRequestOptions(activeProjectId, req.body));
-      if (!generationRef.current.isCurrent(gen)) return;
-      setNotice(res.status === 200 ? `已提交：${decision === 'approve' ? '批准' : '打回'}` : `审批失败 (${res.status})`);
-      await refreshFeed(active, gen, activeProjectId);
-    } catch (err) {
-      if (generationRef.current.isCurrent(gen)) {
-        setNotice(err instanceof Error ? err.message : '审批失败');
-      }
-    }
+    if (!active) return false;
+    return executeGuardedApprovalDecision({
+      transport: active,
+      guard: generationRef.current,
+      gen: generationRef.current.current(),
+      item,
+      decision,
+      feed,
+      profile,
+      activeProjectId,
+      ambiguousDeepLink,
+      onNotice: (text) => setNotice(text),
+      onRefresh: () => refreshFeed(active, generationRef.current.current(), activeProjectId),
+    });
   };
 
   return { transport, connState, feed, notice, setNotice, generationRef, refreshFeed, handleDecision };
@@ -754,6 +967,7 @@ interface HostControlsArgs {
   setActiveProjectId: (projectId: string | null) => void;
   setHighlightedApprovalId: (id: string | null) => void;
   setAmbiguousDeepLink: (deepLink: AmbiguousDeepLink | null) => void;
+  advanceGeneration: () => void;
 }
 
 function useHostBookControls(args: HostControlsArgs) {
@@ -769,23 +983,21 @@ function useHostBookControls(args: HostControlsArgs) {
     setActiveProjectId,
     setHighlightedApprovalId,
     setAmbiguousDeepLink,
+    advanceGeneration,
   } = args;
 
   const switchHost = (entryId: string) => {
-    try {
-      const nextBook = switchActiveHost(hostBook, entryId);
-      const nextProfile = getActiveHostProfile(nextBook);
-      setHostBook(nextBook);
-      setProfile(nextProfile);
-      setDraft(nextProfile);
-      setActiveProjectId(null);
-      setHighlightedApprovalId(null);
-      setAmbiguousDeepLink(null);
-      const entry = nextBook.hosts.find((host) => host.id === entryId);
-      setNotice(`已切换到主机：${entry?.label ?? entryId}`);
-    } catch {
-      setNotice('切换主机失败：本地存储不可用');
-    }
+    applyManualHostSwitch(entryId, hostBook, {
+      setHostBook,
+      setProfile,
+      setDraft,
+      setTab,
+      setNotice,
+      setActiveProjectId,
+      setHighlightedApprovalId,
+      setAmbiguousDeepLink,
+      advanceGeneration,
+    });
   };
 
   const removeHost = (entryId: string) => {
@@ -824,74 +1036,35 @@ function useHostBookControls(args: HostControlsArgs) {
   return { switchHost, removeHost, pickAmbiguousHost };
 }
 
-interface DeepLinkRoutingArgs {
-  hostBook: HostProfileBook;
-  setHostBook: (book: HostProfileBook) => void;
-  setProfile: (profile: ConnectionProfile | null) => void;
-  setDraft: (profile: ConnectionProfile | null) => void;
-  setTab: (tab: Tab) => void;
-  setNotice: (notice: string | null) => void;
-  setActiveProjectId: (projectId: string | null) => void;
-  setHighlightedApprovalId: (id: string | null) => void;
-  setAmbiguousDeepLink: (deepLink: AmbiguousDeepLink | null) => void;
-}
-
-function useDeepLinkRouting(args: DeepLinkRoutingArgs) {
-  const {
-    hostBook,
-    setHostBook,
-    setProfile,
-    setDraft,
-    setTab,
-    setNotice,
-    setActiveProjectId,
-    setHighlightedApprovalId,
-    setAmbiguousDeepLink,
-  } = args;
-  const processedRef = useRef(false);
+function useDeepLinkRouting(hostBook: HostProfileBook, actions: AppStateSetters) {
+  const actionsRef = useRef(actions);
+  actionsRef.current = actions;
+  const hostBookRef = useRef(hostBook);
+  hostBookRef.current = hostBook;
 
   useEffect(() => {
-    if (processedRef.current) return;
-    processedRef.current = true;
-    if (typeof window === 'undefined' || !window.location) return;
-    const rawHash = window.location.hash ?? '';
-    if (rawHash.trim().startsWith('#pair=')) return;
-    const route = parseDeepLinkHash(rawHash);
-    if (!route) return;
-    const resolved = resolveDeepLinkForHostBook(route, hostBook);
-    if (resolved.kind === 'switch_and_highlight') {
-      try {
-        const nextBook = switchActiveHost(hostBook, resolved.entryId);
-        const nextProfile = getActiveHostProfile(nextBook);
-        setHostBook(nextBook);
-        setProfile(nextProfile);
-        setDraft(nextProfile);
-      } catch {
-        setNotice('切换主机失败：本地存储不可用');
-        return;
-      }
-      setActiveProjectId(resolved.projectId ?? null);
-      setHighlightedApprovalId(resolved.targetId ?? null);
-      setAmbiguousDeepLink(null);
-      setTab(resolved.tab);
-      return;
-    }
-    if (resolved.kind === 'host_not_found') {
-      setNotice(`未找到目标主机：${resolved.hostId}`);
-      return;
-    }
-    if (resolved.kind === 'ambiguous_host') {
-      setAmbiguousDeepLink(resolved);
-      setActiveProjectId(resolved.projectId ?? null);
-      setHighlightedApprovalId(resolved.targetId ?? null);
-      setTab(resolved.tab);
-      setNotice('检测到多个主机，请选择要打开的主机');
-      return;
-    }
-    setAmbiguousDeepLink(null);
-    setActiveProjectId(resolved.projectId ?? null);
-    setHighlightedApprovalId(resolved.targetId ?? null);
-    setTab(resolved.tab);
+    if (typeof window === 'undefined' || !window.addEventListener) return;
+    const onHashChange = () => {
+      applyDeepLinkHashForBook(window.location?.hash ?? '', hostBookRef.current, actionsRef.current);
+    };
+    onHashChange();
+    window.addEventListener('hashchange', onHashChange);
+    return () => window.removeEventListener('hashchange', onHashChange);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+}
+
+function useHostBookStorageSync(actions: AppStateSetters) {
+  const actionsRef = useRef(actions);
+  actionsRef.current = actions;
+  useEffect(() => {
+    if (typeof window === 'undefined' || !window.addEventListener) return;
+    const onStorage = (event: StorageEvent) => {
+      if (event.key !== HOST_BOOK_STORAGE_KEY && event.key !== null) return;
+      applyHostBookStorageSync(actionsRef.current);
+    };
+    window.addEventListener('storage', onStorage);
+    return () => window.removeEventListener('storage', onStorage);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 }
@@ -906,7 +1079,7 @@ export function App() {
   const [activeProjectId, setActiveProjectId] = useState<string | null>(null);
   const [highlightedApprovalId, setHighlightedApprovalId] = useState<string | null>(null);
   const [ambiguousDeepLink, setAmbiguousDeepLink] = useState<AmbiguousDeepLink | null>(null);
-  const session = useConnectionSession(profile, activeProjectId, setTab, setDraft);
+  const session = useConnectionSession(profile, activeProjectId, ambiguousDeepLink, setTab, setDraft);
   const bootstrap = useDeviceBootstrap({
     setHostBook,
     setProfile,
@@ -932,6 +1105,20 @@ export function App() {
     setHighlightedApprovalId,
     setAmbiguousDeepLink,
   });
+  const advanceGeneration = () => {
+    session.generationRef.current.advance();
+  };
+  const appActions: AppStateSetters = {
+    setHostBook,
+    setProfile,
+    setDraft,
+    setTab,
+    setNotice: session.setNotice,
+    setActiveProjectId,
+    setHighlightedApprovalId,
+    setAmbiguousDeepLink,
+    advanceGeneration,
+  };
   const controls = useHostBookControls({
     hostBook,
     ambiguousDeepLink,
@@ -944,18 +1131,10 @@ export function App() {
     setActiveProjectId,
     setHighlightedApprovalId,
     setAmbiguousDeepLink,
+    advanceGeneration,
   });
-  useDeepLinkRouting({
-    hostBook,
-    setHostBook,
-    setProfile,
-    setDraft,
-    setTab,
-    setNotice: session.setNotice,
-    setActiveProjectId,
-    setHighlightedApprovalId,
-    setAmbiguousDeepLink,
-  });
+  useDeepLinkRouting(hostBook, appActions);
+  useHostBookStorageSync(appActions);
   return (
     <AppView
       tab={tab}

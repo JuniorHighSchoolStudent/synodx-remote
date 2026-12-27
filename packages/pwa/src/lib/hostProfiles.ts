@@ -25,12 +25,15 @@ export interface SavedHostEntry {
 
 export interface HostProfileBook {
   schema: typeof HOST_BOOK_SCHEMA;
+  revision: number;
   activeId: string | null;
   hosts: SavedHostEntry[];
 }
 
+type StoredHostProfileBook = Omit<HostProfileBook, 'revision'> & { revision?: number };
+
 function emptyHostProfileBook(): HostProfileBook {
-  return { schema: HOST_BOOK_SCHEMA, activeId: null, hosts: [] };
+  return { schema: HOST_BOOK_SCHEMA, revision: 0, activeId: null, hosts: [] };
 }
 
 export function deriveHostEntryId(profile: ConnectionProfile): string {
@@ -73,10 +76,13 @@ function isSavedHostEntry(value: unknown): value is SavedHostEntry {
   return isConnectionProfile(record.profile);
 }
 
-function isHostProfileBook(value: unknown): value is HostProfileBook {
+function isHostProfileBook(value: unknown): value is StoredHostProfileBook {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
   const record = value as Record<string, unknown>;
   if (record.schema !== HOST_BOOK_SCHEMA) return false;
+  if (record.revision !== undefined && (typeof record.revision !== 'number' || !Number.isFinite(record.revision) || record.revision < 0)) {
+    return false;
+  }
   if (record.activeId !== null && typeof record.activeId !== 'string') return false;
   if (!Array.isArray(record.hosts) || !record.hosts.every(isSavedHostEntry)) return false;
   if (record.activeId !== null && !record.hosts.some((entry) => entry.id === record.activeId)) return false;
@@ -93,7 +99,7 @@ function loadLegacyHostBook(storage: StorageLike): HostProfileBook {
     profile,
     lastUsedAt: Date.now(),
   };
-  return { schema: HOST_BOOK_SCHEMA, activeId: entry.id, hosts: [entry] };
+  return { schema: HOST_BOOK_SCHEMA, revision: 0, activeId: entry.id, hosts: [entry] };
 }
 
 export function loadHostProfileBook(storage?: StorageLike): HostProfileBook {
@@ -112,7 +118,31 @@ export function loadHostProfileBook(storage?: StorageLike): HostProfileBook {
   } catch {
     return emptyHostProfileBook();
   }
-  return isHostProfileBook(parsed) ? parsed : emptyHostProfileBook();
+  return isHostProfileBook(parsed) ? { ...parsed, revision: parsed.revision ?? 0 } : emptyHostProfileBook();
+}
+
+export function assertFreshBookRevision(expectedRevision: number, storage?: StorageLike): void {
+  const target = storage ?? getDefaultStorage();
+  if (!target) return;
+  let raw: string | null;
+  try {
+    raw = target.getItem(HOST_BOOK_STORAGE_KEY);
+  } catch {
+    return;
+  }
+  if (raw === null) return;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return;
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return;
+  const stored = parsed as Record<string, unknown>;
+  if (typeof stored.revision !== 'number' || !Number.isFinite(stored.revision)) return;
+  if (stored.revision !== expectedRevision) {
+    throw new HostBookStorageError('host_book_stale_revision');
+  }
 }
 
 export function saveHostProfileBook(book: HostProfileBook, storage?: StorageLike): void {
@@ -163,22 +193,25 @@ export function upsertHostProfile(
     if (evictIndex < 0) break;
     hosts.splice(evictIndex, 1);
   }
-  const next: HostProfileBook = { schema: HOST_BOOK_SCHEMA, activeId: id, hosts };
+  assertFreshBookRevision(book.revision, options.storage);
+  const next: HostProfileBook = { schema: HOST_BOOK_SCHEMA, revision: book.revision + 1, activeId: id, hosts };
   saveHostProfileBook(next, options.storage);
   return next;
 }
 
 export function switchActiveHost(book: HostProfileBook, entryId: string, storage?: StorageLike): HostProfileBook {
+  assertFreshBookRevision(book.revision, storage);
   const targetEntry = book.hosts.find((entry) => entry.id === entryId);
   if (!targetEntry) throw new HostBookStorageError('host_entry_not_found');
   const nowMs = Date.now();
   const hosts = book.hosts.map((entry) => (entry.id === entryId ? { ...entry, lastUsedAt: nowMs } : entry));
-  const next: HostProfileBook = { schema: HOST_BOOK_SCHEMA, activeId: entryId, hosts };
+  const next: HostProfileBook = { schema: HOST_BOOK_SCHEMA, revision: book.revision + 1, activeId: entryId, hosts };
   saveHostProfileBook(next, storage);
   return next;
 }
 
 export function removeHostProfile(book: HostProfileBook, entryId: string, storage?: StorageLike): HostProfileBook {
+  assertFreshBookRevision(book.revision, storage);
   const hosts = book.hosts.filter((entry) => entry.id !== entryId);
   let activeId = book.activeId;
   if (activeId === entryId) {
@@ -188,19 +221,25 @@ export function removeHostProfile(book: HostProfileBook, entryId: string, storag
     }
     activeId = mostRecent ? mostRecent.id : null;
   }
-  const next: HostProfileBook = { schema: HOST_BOOK_SCHEMA, activeId, hosts };
+  const next: HostProfileBook = { schema: HOST_BOOK_SCHEMA, revision: book.revision + 1, activeId, hosts };
   saveHostProfileBook(next, storage);
   return next;
 }
 
 export function clearHostProfileBook(storage?: StorageLike): HostProfileBook {
   const target = storage ?? getDefaultStorage();
-  const empty = emptyHostProfileBook();
-  saveHostProfileBook(empty, target ?? undefined);
+  const currentRev = loadHostProfileBook(target ?? undefined).revision;
+  const cleared: HostProfileBook = {
+    schema: HOST_BOOK_SCHEMA,
+    revision: currentRev + 1,
+    activeId: null,
+    hosts: [],
+  };
+  saveHostProfileBook(cleared, target ?? undefined);
   try {
     target?.removeItem(LEGACY_PROFILE_STORAGE_KEY);
   } catch {
     // The authoritative empty book already guarantees legacy profiles cannot resurrect.
   }
-  return empty;
+  return cleared;
 }

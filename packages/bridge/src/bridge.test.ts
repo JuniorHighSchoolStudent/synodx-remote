@@ -2193,6 +2193,11 @@ describe('WP-S3-1 Part B: @synodx/bridge longconn + multihost deeplink', () => {
     }).toast;
   }
 
+  function responseCode(rec: BinaryFrameRecord): number | undefined {
+    const raw = rec.frame.payload ? Buffer.from(rec.frame.payload).toString('utf-8') : '';
+    return (JSON.parse(raw) as { code?: number }).code;
+  }
+
   function isResponseToast(rec: BinaryFrameRecord, content?: string): boolean {
     if (rec.frame.method !== 1) return false;
     const toast = frameToast(rec);
@@ -2470,6 +2475,40 @@ describe('WP-S3-1 Part B: @synodx/bridge longconn + multihost deeplink', () => {
     ]);
   });
 
+  it('1b. mixed-source SSE revision precedence fails closed on malformed payload.expected_revision', async () => {
+    const sse = await createSseTestServer('ep-s3-mixed:99');
+    cleanups.push(() => sse.close());
+    const capture = createFeishuAppCapture();
+    const summaries: NotifySummary[] = [];
+    const subscriber = new LoopbackSseSubscriber({
+      localSynodxUrl: sse.url,
+      hostId: HOST_A,
+      projectId: PROJ_B,
+      onEvent: (_evt, notify) => {
+        if (!notify) return Promise.resolve();
+        summaries.push(notify);
+        return capture.notifier.dispatch(notify).then(() => undefined);
+      },
+    });
+    subscriber.start();
+    cleanups.push(() => subscriber.stop());
+
+    const delta = (id: string, payload: Record<string, unknown>) =>
+      `id: ep-s3-mixed:${id}\nevent: delta\ndata: ${JSON.stringify({
+        event_type: 'help_request_opened', state_revision: '99', inbox_revision: 15, payload,
+      })}\n\n`;
+    sse.push(
+      delta('1', { project_id: PROJ_B, help_id: 'help:mixed-zero', expected_revision: 0, title: '零来源' })
+      + delta('2', { project_id: PROJ_B, help_id: 'help:mixed-bad', expected_revision: 'bad', title: '坏来源' }),
+    );
+    await waitFor(() => summaries.length >= 2, 4000);
+    expect(summaries.map((s) => s.expected_revision)).toEqual([undefined, undefined]);
+    expect(summaries.every((s) => s.scope_project_id === PROJ_B)).toBe(true);
+    for (const card of capture.sentCards) {
+      expect(cardActions(card).filter((b) => b.value && (b.value as Record<string, unknown>).decision)).toHaveLength(0);
+    }
+  });
+
   it('2. official pbbp2 binary WS + Schema 2.0 E2E: discovery, ping/pong, single + 2-part callbacks, text drop', async () => {
     const harness = await createFeishuWsHarness(100, 1);
     cleanups.push(() => harness.close());
@@ -2518,6 +2557,7 @@ describe('WP-S3-1 Part B: @synodx/bridge longconn + multihost deeplink', () => {
     harness.sendBinary(dataFrame(callback, harness.serviceId));
 
     const singleToast = await harness.waitForBinary((rec) => isResponseToast(rec, '审批已提交'), 2000);
+    expect(responseCode(singleToast)).toBe(200);
     expect(singleToast.frame).toMatchObject({ seqId: 42n, logId: 7n, service: 100, method: 1 });
     expect(core.rpcs).toHaveLength(1);
     expect(core.rpcs[0]?.method).toBe('POST');
@@ -2537,7 +2577,8 @@ describe('WP-S3-1 Part B: @synodx/bridge longconn + multihost deeplink', () => {
     const mid = Math.floor(chunked.length / 2);
     harness.sendBinary(chunkFrame(harness.serviceId, 'msg-chunked', 2, 0, chunked.slice(0, mid), 101n));
     harness.sendBinary(chunkFrame(harness.serviceId, 'msg-chunked', 2, 1, chunked.slice(mid), 102n));
-    await harness.waitForBinary((rec) => isResponseToast(rec, '审批已提交') && rec.frame.seqId === 101n, 2000);
+    const chunkedToast = await harness.waitForBinary((rec) => isResponseToast(rec, '审批已提交') && rec.frame.seqId === 101n, 2000);
+    expect(responseCode(chunkedToast)).toBe(200);
     expect(core.rpcs).toHaveLength(2);
     expect(core.rpcs[1]?.body).toMatchObject({
       idempotency_key: 'feishu:dev-owner:evt-chunked',
@@ -2551,6 +2592,53 @@ describe('WP-S3-1 Part B: @synodx/bridge longconn + multihost deeplink', () => {
     expect(core.rpcs).toHaveLength(2);
     expect(harness.binaryFrames).toHaveLength(0);
     expect(harness.textFrames).toEqual([]);
+  });
+
+  it('2b. reversed-order [1,0] multipart succeeds and late fragment after expiry is isolated', async () => {
+    const harness = await createFeishuWsHarness(100, 120);
+    cleanups.push(() => harness.close());
+    const core = createIntentCore(200);
+    const state = await createStateHost(HOST_A);
+    cleanups.push(() => rmSync(state.dir, { recursive: true, force: true }));
+    const client = new FeishuLongConnClient({
+      appId: 'cli_app', appSecret: 'cli_secret',
+      hostId: HOST_A, hostPublicKey: state.store.hostPublicKey,
+      stateFilePath: state.stateFilePath,
+      localClient: core.client, bindings: BINDINGS,
+      projectId: PROJ_B, verificationToken: 'verify-token',
+      apiBaseUrl: harness.apiBaseUrl, allowLoopbackPlainWs: true,
+      callbackDeadlineMs: 200, nowMs: () => FEISHU_NOW_MS,
+      initialBackoffMs: 30, maxBackoffMs: 60,
+    });
+    cleanups.push(() => client.stop());
+    client.start();
+    await waitFor(() => harness.serverSockets.size >= 1, 4000);
+
+    // Out-of-order [1, 0]: lifecycle is created on first arriving fragment regardless of seq.
+    harness.clear();
+    const reversed = JSON.stringify(feishuCallback(FEISHU_NOW_SEC, { eventId: 'evt-reversed' }));
+    const cut = Math.floor(reversed.length / 2);
+    harness.sendBinary(chunkFrame(harness.serviceId, 'msg-reversed', 2, 1, reversed.slice(cut), 301n));
+    harness.sendBinary(chunkFrame(harness.serviceId, 'msg-reversed', 2, 0, reversed.slice(0, cut), 302n));
+    const success = await harness.waitForBinary((r) => isResponseToast(r, '审批已提交'), 1000);
+    expect(responseCode(success)).toBe(200);
+    expect(success.frame.seqId).toBe(301n);
+    expect(core.rpcs).toHaveLength(1);
+    expect(core.rpcs[0]?.body).toMatchObject({ idempotency_key: 'feishu:dev-owner:evt-reversed' });
+
+    // Part 0 alone expires -> exactly ONE code:200 timeout toast; late part 1 is quarantined.
+    harness.clear();
+    const late = JSON.stringify(feishuCallback(FEISHU_NOW_SEC, { eventId: 'evt-late-isolated' }));
+    const lateCut = Math.floor(late.length / 2);
+    const beforeExpiry = core.rpcs.length;
+    harness.sendBinary(chunkFrame(harness.serviceId, 'msg-late-isolated', 2, 0, late.slice(0, lateCut), 303n));
+    const timeout = await harness.waitForBinary((r) => isResponseToast(r, '操作超时，请重试'), 1000);
+    expect(responseCode(timeout)).toBe(200);
+    const framesAfterTimeout = harness.binaryFrames.length;
+    harness.sendBinary(chunkFrame(harness.serviceId, 'msg-late-isolated', 2, 1, late.slice(lateCut), 304n));
+    await new Promise((r) => setTimeout(r, 150));
+    expect(core.rpcs).toHaveLength(beforeExpiry);
+    expect(harness.binaryFrames.length).toBe(framesAfterTimeout);
   });
 
   it('3. two-host foreign callback isolation: host-b stamped callback fails closed on host-a bridge', async () => {
@@ -2578,8 +2666,86 @@ describe('WP-S3-1 Part B: @synodx/bridge longconn + multihost deeplink', () => {
     });
     harness.sendBinary(dataFrame(foreign, harness.serviceId));
     const toastRec = await harness.waitForBinary((rec) => isResponseToast(rec), 2000);
+    expect(responseCode(toastRec)).toBe(200);
     expect(frameToast(toastRec)?.content).toBe('事件校验失败，请重试');
     expect(core.rpcs).toHaveLength(0);
+  });
+
+  it('3b. pre-S2 bridge-state.json (no revision) works via callback; malformed device state fails closed', async () => {
+    const harness = await createFeishuWsHarness(100, 120);
+    cleanups.push(() => harness.close());
+    const core = createIntentCore(200);
+    const state = await createStateHost(HOST_A);
+    cleanups.push(() => rmSync(state.dir, { recursive: true, force: true }));
+    const hostKeys = await generateX25519KeyPair();
+    const deviceKeys = await generateX25519KeyPair();
+    const preS2 = {
+      schema: 'synodx-bridge-state/1',
+      hostId: HOST_A,
+      hostKeyPair: { publicKey: hostKeys.publicKey, privateKeyPkcs8: hostKeys.privateKeyPkcs8 },
+      devices: {
+        'dev-owner': {
+          deviceId: 'dev-owner',
+          deviceToken: 'tok-owner',
+          clientPublicKey: deviceKeys.publicKey,
+          role: 'owner',
+          keyEpoch: 2,
+          revoked: false,
+          pairedAt: 1700000000,
+        },
+      },
+    };
+    expect(preS2).not.toHaveProperty('revision');
+    writeFileSync(state.stateFilePath, JSON.stringify(preS2, null, 2) + '\n');
+    expect((await readAuthoritativeBridgeStateAsync(state.stateFilePath))?.revision).toBe(0);
+
+    const client = new FeishuLongConnClient({
+      appId: 'cli_app', appSecret: 'cli_secret',
+      hostId: HOST_A, hostPublicKey: hostKeys.publicKey,
+      stateFilePath: state.stateFilePath,
+      localClient: core.client, bindings: BINDINGS,
+      projectId: PROJ_B, verificationToken: 'verify-token',
+      apiBaseUrl: harness.apiBaseUrl, allowLoopbackPlainWs: true,
+      nowMs: () => FEISHU_NOW_MS, initialBackoffMs: 30, maxBackoffMs: 60,
+    });
+    cleanups.push(() => client.stop());
+    client.start();
+    await waitFor(() => harness.serverSockets.size >= 1, 4000);
+
+    harness.sendBinary(dataFrame(feishuCallback(FEISHU_NOW_SEC, { eventId: 'evt-pre-s2' }), harness.serviceId));
+    const success = await harness.waitForBinary((r) => isResponseToast(r, '审批已提交'), 2000);
+    expect(responseCode(success)).toBe(200);
+    expect(core.rpcs).toHaveLength(1);
+    expect(core.rpcs[0]?.authorization).toBe('Bearer tok-owner');
+
+    // Malformed device clientPublicKey -> state_corrupt, error toast code:200, 0 RPCs.
+    const badKey = JSON.parse(JSON.stringify(preS2)) as typeof preS2;
+    badKey.devices['dev-owner']!.clientPublicKey = 'bad!!key';
+    writeFileSync(state.stateFilePath, JSON.stringify(badKey));
+    await expect(readAuthoritativeBridgeStateAsync(state.stateFilePath)).rejects.toThrow('state_corrupt');
+    harness.clear();
+    harness.sendBinary(dataFrame(feishuCallback(FEISHU_NOW_SEC, { eventId: 'evt-bad-device-key' }), harness.serviceId));
+    const badKeyToast = await harness.waitForBinary((r) => isResponseToast(r, '状态不可用，请重试'), 2000);
+    expect(responseCode(badKeyToast)).toBe(200);
+    expect(core.rpcs).toHaveLength(1);
+
+    // deviceId !== mapKey -> state_corrupt, error toast code:200, 0 RPCs.
+    const mismatch = JSON.parse(JSON.stringify(preS2)) as Record<string, unknown>;
+    (mismatch.devices as Record<string, Record<string, unknown>>)['dev-owner']!.deviceId = 'dev-other';
+    writeFileSync(state.stateFilePath, JSON.stringify(mismatch));
+    await expect(readAuthoritativeBridgeStateAsync(state.stateFilePath)).rejects.toThrow('state_corrupt');
+    harness.clear();
+    harness.sendBinary(dataFrame(feishuCallback(FEISHU_NOW_SEC, { eventId: 'evt-device-id-mismatch' }), harness.serviceId));
+    const mismatchToast = await harness.waitForBinary((r) => isResponseToast(r, '状态不可用，请重试'), 2000);
+    expect(responseCode(mismatchToast)).toBe(200);
+    expect(core.rpcs).toHaveLength(1);
+
+    // Invalid revision values rejected (negative / fractional / non-number).
+    for (const revision of [-1, 1.5, '2']) {
+      const badRev = { ...preS2, revision };
+      writeFileSync(state.stateFilePath, JSON.stringify(badRev));
+      await expect(readAuthoritativeBridgeStateAsync(state.stateFilePath)).rejects.toThrow('state_corrupt');
+    }
   });
 
   it('4. strict async authoritative disk auth: corrupt, missing, hostId/key mismatch, CLI revoke, viewer downgrade, restore retry', async () => {
@@ -2606,6 +2772,7 @@ describe('WP-S3-1 Part B: @synodx/bridge longconn + multihost deeplink', () => {
       harness.clear();
       harness.sendBinary(dataFrame(feishuCallback(FEISHU_NOW_SEC, { eventId }), harness.serviceId));
       const rec = await harness.waitForBinary((r) => isResponseToast(r, content), 2000);
+      expect(responseCode(rec)).toBe(200);
       expect(frameToast(rec)?.content).toBe(content);
       expect(core.rpcs).toHaveLength(before);
     };
@@ -2636,7 +2803,8 @@ describe('WP-S3-1 Part B: @synodx/bridge longconn + multihost deeplink', () => {
     writeFileSync(state.stateFilePath, state.backup);
     harness.clear();
     harness.sendBinary(dataFrame(feishuCallback(FEISHU_NOW_SEC, { eventId: 'evt-restored' }), harness.serviceId));
-    await harness.waitForBinary((r) => isResponseToast(r, '审批已提交'), 2000);
+    const restoredToast = await harness.waitForBinary((r) => isResponseToast(r, '审批已提交'), 2000);
+    expect(responseCode(restoredToast)).toBe(200);
     expect(core.rpcs).toHaveLength(1);
 
     // CLI revoke via a separate store instance -> 0 RPCs.
@@ -2690,8 +2858,10 @@ describe('WP-S3-1 Part B: @synodx/bridge longconn + multihost deeplink', () => {
     harness.sendBinary(dataFrame(feishuCallback(FEISHU_NOW_SEC, { eventId: 'evt-fast' }), harness.serviceId));
 
     const fastToast = await harness.waitForBinary((r) => isResponseToast(r, '审批已提交'), 2000);
+    expect(responseCode(fastToast)).toBe(200);
     expect(fastToast.atMs - startedAt).toBeLessThan(1000);
     const slowToast = await harness.waitForBinary((r) => isResponseToast(r, '操作超时，请重试'), 2000);
+    expect(responseCode(slowToast)).toBe(200);
     expect(slowToast.atMs - startedAt).toBeLessThan(600);
     expect(core.rpcs.map((r) => String((r.body.idempotency_key as string).split(':').pop()))).toEqual(['evt-fast']);
     // Late slow state resolution must not produce any RPC or second frame.
@@ -2702,12 +2872,13 @@ describe('WP-S3-1 Part B: @synodx/bridge longconn + multihost deeplink', () => {
     expect(core.rpcs).toHaveLength(1);
   });
 
-  it('6. contended state lock + concurrent SSE device_revoked + pending Feishu callback settles on time', async () => {
+  it('6. contended live state lock across actual deadline + SSE device_revoked yields one code:200 timeout', async () => {
     const harness = await createFeishuWsHarness(100, 120);
     cleanups.push(() => harness.close());
     const core = createIntentCore(200);
     const state = await createStateHost(HOST_A);
     cleanups.push(() => rmSync(state.dir, { recursive: true, force: true }));
+    const lockPath = path.join(state.dir, 'bridge-state.lock');
     const sse = await createSseTestServer('ep-s3-lock:99');
     cleanups.push(() => sse.close());
     const relay = createBlindRelayServer({ hostSecret: HOST_SECRET, ticketSecret: TICKET_SECRET });
@@ -2721,6 +2892,11 @@ describe('WP-S3-1 Part B: @synodx/bridge longconn + multihost deeplink', () => {
       projectId: PROJ_B, verificationToken: 'verify-token',
       apiBaseUrl: harness.apiBaseUrl, allowLoopbackPlainWs: true,
       nowMs: () => FEISHU_NOW_MS, initialBackoffMs: 30, maxBackoffMs: 60,
+      readAuthoritativeState: () => withStateLock(
+        lockPath,
+        () => readAuthoritativeBridgeStateAsync(state.stateFilePath),
+        { timeoutMs: 5000 },
+      ),
     });
     const bridge = new HostOutboundBridge({
       relayWsUrl: bound.wsUrl,
@@ -2739,7 +2915,7 @@ describe('WP-S3-1 Part B: @synodx/bridge longconn + multihost deeplink', () => {
 
     let releaseLock!: () => void;
     const lockHeld = new Promise<void>((resolve) => { releaseLock = resolve; });
-    const lockHolder = withStateLock(path.join(state.dir, 'bridge-state.lock'), async () => {
+    const lockHolder = withStateLock(lockPath, async () => {
       await lockHeld;
     });
     cleanups.push(() => { releaseLock(); });
@@ -2752,19 +2928,33 @@ describe('WP-S3-1 Part B: @synodx/bridge longconn + multihost deeplink', () => {
     const cbStart = Date.now();
     harness.clear();
     harness.sendBinary(dataFrame(feishuCallback(FEISHU_NOW_SEC, { eventId: 'evt-under-lock' }), harness.serviceId));
-    const toast = await harness.waitForBinary((r) => isResponseToast(r, '审批已提交'), 1000);
-    expect(toast.atMs - cbStart).toBeLessThan(3000);
-    expect(core.rpcs).toHaveLength(1);
+    const timeout = await harness.waitForBinary((r) => isResponseToast(r, '操作超时，请重试'), 3000);
+    expect(responseCode(timeout)).toBe(200);
+    expect(timeout.atMs - cbStart).toBeLessThan(3000);
+    expect(harness.binaryFrames.filter((r) => isResponseToast(r))).toHaveLength(1);
+    expect(core.rpcs).toHaveLength(0);
+    const framesAtDeadline = harness.binaryFrames.length;
 
     releaseLock();
     await lockHolder;
     await waitFor(() => state.store.getDevice('dev-owner')?.revoked === true, 4000);
+    let diskRevoked = false;
+    const diskStart = Date.now();
+    while (!diskRevoked && Date.now() - diskStart < 4000) {
+      diskRevoked = (await readAuthoritativeBridgeStateAsync(state.stateFilePath))?.devices['dev-owner']?.revoked === true;
+      if (!diskRevoked) await new Promise((r) => setTimeout(r, 20));
+    }
+    expect(diskRevoked).toBe(true);
+    // Zero post-deadline RPCs or correlated frames from the stale lifecycle.
+    expect(core.rpcs).toHaveLength(0);
+    expect(harness.binaryFrames.length).toBe(framesAtDeadline);
 
-    // Zero post-deadline RPC: revocation now fails closed.
+    // Revocation now fails closed with a code:200 error toast and still 0 RPCs.
     harness.clear();
     harness.sendBinary(dataFrame(feishuCallback(FEISHU_NOW_SEC, { eventId: 'evt-after-revoke' }), harness.serviceId));
-    await harness.waitForBinary((r) => isResponseToast(r, '设备已吊销或无审批权限'), 2000);
-    expect(core.rpcs).toHaveLength(1);
+    const revokedToast = await harness.waitForBinary((r) => isResponseToast(r, '设备已吊销或无审批权限'), 5000);
+    expect(responseCode(revokedToast)).toBe(200);
+    expect(core.rpcs).toHaveLength(0);
   });
 
   it('7. first-byte <3s lifecycle deadline, abort-ignoring RPC, redelivery dedupe, stop settlement and CLI env gates', async () => {
@@ -2797,6 +2987,7 @@ describe('WP-S3-1 Part B: @synodx/bridge longconn + multihost deeplink', () => {
     const partial = JSON.stringify(feishuCallback(FEISHU_NOW_SEC, { eventId: 'evt-missing-chunk' }));
     harness.sendBinary(chunkFrame(harness.serviceId, 'msg-missing', 2, 0, partial.slice(0, 20)));
     const missingToast = await harness.waitForBinary((r) => isResponseToast(r, '操作超时，请重试'), 3000);
+    expect(responseCode(missingToast)).toBe(200);
     expect(missingToast.atMs - startedAt).toBeLessThan(3000);
     expect(core.rpcs).toHaveLength(0);
 
@@ -2809,6 +3000,7 @@ describe('WP-S3-1 Part B: @synodx/bridge longconn + multihost deeplink', () => {
     await new Promise((r) => setTimeout(r, 2350));
     harness.sendBinary(chunkFrame(harness.serviceId, 'msg-late', 2, 1, delayed.slice(cut), 202n));
     const lateToast = await harness.waitForBinary((r) => isResponseToast(r, '操作超时，请重试'), 1000);
+    expect(responseCode(lateToast)).toBe(200);
     expect(lateToast.atMs - startedAt).toBeLessThan(3000);
     await new Promise((r) => setTimeout(r, 60));
     expect(core.rpcs).toHaveLength(0);
@@ -2871,6 +3063,7 @@ describe('WP-S3-1 Part B: @synodx/bridge longconn + multihost deeplink', () => {
     const abortStart = Date.now();
     harness.sendBinary(dataFrame(feishuCallback(FEISHU_NOW_SEC, { eventId: 'evt-abort-ignore' }), harness.serviceId));
     const timeout = await harness.waitForBinary((r) => isResponseToast(r, '操作超时，请重试'), 1000);
+    expect(responseCode(timeout)).toBe(200);
     expect(timeout.atMs - abortStart).toBeLessThan(400);
     expect(capturedSignals.at(-1)?.aborted).toBe(true);
     const framesAfterTimeout = harness.binaryFrames.length;
@@ -2997,5 +3190,75 @@ describe('WP-S3-1 Part B: @synodx/bridge longconn + multihost deeplink', () => {
       { ...baseEnv, FEISHU_OPENID_BINDINGS_JSON: '{bad json' },
       { stateDir: state.dir, store: state.store, localClient: envClient },
     )).toThrow('invalid_feishu_bindings');
+  });
+
+  it('8. overlapping same-eventId retry during abort-ignoring attempt 1 commits cleanly (S3-CODE-R1-REV-010)', async () => {
+    const harness = await createFeishuWsHarness(100, 120);
+    cleanups.push(() => harness.close());
+    const state = await createStateHost(HOST_A);
+    cleanups.push(() => rmSync(state.dir, { recursive: true, force: true }));
+
+    let resolveStale!: () => void;
+    const staleRpc = new Promise<void>((resolve) => { resolveStale = resolve; });
+    const rpcs: RecordedIntent[] = [];
+    const capturedSignals: Array<AbortSignal | undefined> = [];
+    const mockLocalClient = {
+      async executeRpc(req: RpcRequestEnvelope, deviceToken: string, options?: { signal?: AbortSignal }) {
+        rpcs.push({
+          url: `http://127.0.0.1:8765${req.path}`,
+          method: req.method,
+          authorization: `Bearer ${deviceToken}`,
+          body: (req.body ?? {}) as Record<string, unknown>,
+        });
+        capturedSignals.push(options?.signal);
+        if (rpcs.length === 1) {
+          // Attempt 1 deliberately ignores abort and stays hung until released.
+          await staleRpc;
+        }
+        return { schema: RPC_SCHEMA, kind: 'res' as const, req_id: req.req_id, status: 200, body: {} };
+      },
+    } as unknown as LoopbackSynodxClient;
+
+    const client = new FeishuLongConnClient({
+      appId: 'cli_app', appSecret: 'cli_secret',
+      hostId: HOST_A, hostPublicKey: state.store.hostPublicKey,
+      stateFilePath: state.stateFilePath,
+      localClient: mockLocalClient, bindings: BINDINGS,
+      projectId: PROJ_B, verificationToken: 'verify-token',
+      apiBaseUrl: harness.apiBaseUrl, allowLoopbackPlainWs: true,
+      callbackDeadlineMs: 120, nowMs: () => FEISHU_NOW_MS,
+      initialBackoffMs: 30, maxBackoffMs: 60,
+    });
+    cleanups.push(() => client.stop());
+    client.start();
+    await waitFor(() => harness.serverSockets.size >= 1, 4000);
+
+    harness.sendBinary(dataFrame(feishuCallback(FEISHU_NOW_SEC, { eventId: 'evt-overlap-1' }), harness.serviceId));
+    await waitFor(() => rpcs.length === 1, 1000);
+    const timeout = await harness.waitForBinary((r) => isResponseToast(r, '操作超时，请重试'), 1000);
+    expect(responseCode(timeout)).toBe(200);
+    expect(capturedSignals[0]?.aborted).toBe(true);
+
+    // Attempt 2 for the EXACT SAME eventId while attempt 1's RPC is still hung.
+    harness.clear();
+    harness.sendBinary(dataFrame(feishuCallback(FEISHU_NOW_SEC, { eventId: 'evt-overlap-1' }), harness.serviceId));
+    const success = await harness.waitForBinary((r) => isResponseToast(r, '审批已提交'), 1000);
+    expect(responseCode(success)).toBe(200);
+    expect(rpcs).toHaveLength(2);
+    expect(rpcs[1]?.body.idempotency_key).toBe(rpcs[0]?.body.idempotency_key);
+
+    // Attempt 1's stale resolution sends ZERO extra WS frames and leaves attempt 2's outcome intact.
+    const framesBeforeStale = harness.binaryFrames.length;
+    resolveStale();
+    await new Promise((r) => setTimeout(r, 150));
+    expect(harness.binaryFrames.length).toBe(framesBeforeStale);
+    expect(rpcs).toHaveLength(2);
+
+    // Third duplicate replays attempt 2's success toast with 0 additional RPCs.
+    harness.clear();
+    harness.sendBinary(dataFrame(feishuCallback(FEISHU_NOW_SEC, { eventId: 'evt-overlap-1' }), harness.serviceId));
+    const replay = await harness.waitForBinary((r) => isResponseToast(r, '审批已提交'), 1000);
+    expect(responseCode(replay)).toBe(200);
+    expect(rpcs).toHaveLength(2);
   });
 });
