@@ -35,12 +35,16 @@ import {
   DEVICE_KEYPAIR_STORAGE_KEY,
   DeviceIdentityStorageError,
   executeResetDeviceKeys,
+  isHostBookClearPending,
   loadChannelWatermarks,
   loadOrCreateDeviceKeyPair,
   loadSavedProfile,
+  markHostBookClearComplete,
   prepareProfileForSave,
+  readPersistedDeviceKeyPair,
   reconcileProfileWithDeviceKeys,
   reserveNextClientSendSeq,
+  resetDeviceKeyPair,
   rotateDeviceKeyPair,
   saveChannelWatermarks,
   saveProfile,
@@ -3412,15 +3416,15 @@ describe('S3 R3->R4 mounted production App regressions', () => {
     try {
       await app.render();
       expect(hostA.ready).toBe(false);
-      expect(hostA.requests).toEqual([]);
+      expect(hostA.attemptedRequests).toEqual([]);
       expect(app.container.textContent).not.toContain('待办与审批（1）');
       await actAsync(async () => { hostA.emitStatus(ONLINE); });
-      expect(hostA.requests).toEqual([
+      expect(hostA.attemptedRequests).toEqual([
         { hostId: 'host-a', method: 'GET', path: '/api/v1/mobile/feed', options: undefined },
       ]);
       expect(app.container.textContent).toContain('待办与审批（1）');
       await actAsync(async () => { hostA.emitEvent(FEED_EVENT); });
-      expect(hostA.requests.filter((r) => r.method === 'GET')).toHaveLength(2);
+      expect(hostA.attemptedRequests.filter((r) => r.method === 'GET')).toHaveLength(2);
     } finally {
       await app.dispose();
       expect(hostA.unsubscribeCount).toBeGreaterThanOrEqual(2);
@@ -4165,6 +4169,801 @@ describe('S3 R3->R4 mounted production App regressions', () => {
         expect(loadHostProfileBook(storage).hosts).toHaveLength(1);
       } finally {
         await app.dispose();
+      }
+    });
+  });
+
+  describe('S3 R5->R6 final convergence regressions', () => {
+    const DEVICE_IDENTITY_LOCK_NAME = 'synodx-remote-device-identity';
+
+    function shellAttr(root: MiniNode, name: string): string | null {
+      let found: string | null = null;
+      const walk = (node: MiniNode) => {
+        const value = node.getAttribute(name);
+        if (value !== null) found = value;
+        for (const child of node.childNodes) walk(child);
+      };
+      walk(root);
+      return found;
+    }
+
+    function findInputByPlaceholder(root: MiniNode, placeholder: string): MiniNode | null {
+      let found: MiniNode | null = null;
+      const walk = (node: MiniNode) => {
+        if (node.tagName === 'INPUT' && node.getAttribute('placeholder') === placeholder) found = node;
+        for (const child of node.childNodes) walk(child);
+      };
+      walk(root);
+      return found;
+    }
+
+    function clickRemoveForHost(root: MiniNode, hostId: string) {
+      const button = findButtons(root, '移除').find((node) => node.parentNode?.textContent.includes(hostId));
+      if (!button) throw new Error(`remove button not found for ${hostId}`);
+      button.dispatchEvent({ type: 'click' });
+    }
+
+    function makeBoundTwoHostStorage(keys: ExportedX25519KeyPair) {
+      const storage = createMemoryStorage();
+      storage.map.set(DEVICE_KEYPAIR_STORAGE_KEY, JSON.stringify(keys));
+      let book: HostProfileBook = { schema: HOST_BOOK_SCHEMA, revision: 0, activeId: null, hosts: [] };
+      book = upsertHostProfile(book, makeProfile({
+        hostId: 'host-a', hostPublicKey: 'pub-a',
+        clientPublicKey: keys.publicKey, clientPrivateKeyPkcs8: keys.privateKeyPkcs8,
+      }), { storage, nowMs: 1 });
+      book = upsertHostProfile(book, makeProfile({
+        hostId: 'host-b', hostPublicKey: 'pub-b',
+        clientPublicKey: keys.publicKey, clientPrivateKeyPkcs8: keys.privateKeyPkcs8,
+      }), { storage, nowMs: 2 });
+      const entryA = book.hosts.find((h) => h.profile.hostId === 'host-a')!.id;
+      const entryB = book.hosts.find((h) => h.profile.hostId === 'host-b')!.id;
+      book = switchActiveHost(book, entryA, storage);
+      return { storage, entryA, entryB };
+    }
+
+    function createToggleStorage(inner: MemoryStorage) {
+      const flags = { failDeviceWrite: false, failHostBookWrite: false };
+      const storage: StorageLike = {
+        getItem: (key: string) => inner.getItem(key),
+        setItem: (key: string, value: string) => {
+          if (flags.failDeviceWrite && key === DEVICE_KEYPAIR_STORAGE_KEY) {
+            throw new Error('device_identity_write_failed');
+          }
+          if (flags.failHostBookWrite && key === HOST_BOOK_STORAGE_KEY) {
+            throw new Error('host_book_storage_write_failed');
+          }
+          inner.setItem(key, value);
+        },
+        removeItem: (key: string) => inner.removeItem(key),
+      };
+      return { storage, flags };
+    }
+
+    function createInspectableGatedLockManager() {
+      const base = createSerialLockManager();
+      const gates = new Map<string, Promise<void> | null>();
+      const releases = new Map<string, (() => void) | null>();
+      const requestedNames: string[] = [];
+      let hook: ((name: string) => void) | null = null;
+      const locks: LockManagerLike = {
+        request<T>(name: string, callback: () => Promise<T>): Promise<T> {
+          requestedNames.push(name);
+          hook?.(name);
+          const gate = gates.get(name);
+          if (gate) return base.request(name, async () => { await gate; return callback(); });
+          return base.request(name, callback);
+        },
+      };
+      const hold = (name: string) => {
+        const gate = new Promise<void>((resolve) => { releases.set(name, resolve); });
+        gates.set(name, gate);
+      };
+      const release = (name: string) => {
+        const resolve = releases.get(name);
+        releases.set(name, null);
+        gates.set(name, null);
+        resolve?.();
+      };
+      return {
+        locks,
+        requestedNames,
+        setHook(next: ((name: string) => void) | null) { hook = next; },
+        hold,
+        release,
+        releaseAll() {
+          for (const name of [...gates.keys()]) release(name);
+        },
+      };
+    }
+
+    it('0. keyStore pendingHostBookClear is atomic, validated, default-storage aware, and expected-key scoped', async () => {
+      const storage = createMemoryStorage();
+      const locks = createSerialLockManager();
+      expect(isHostBookClearPending(storage)).toBe(false);
+      expect(readPersistedDeviceKeyPair(storage)).toBeNull();
+
+      const keys = await resetDeviceKeyPair(storage, locks, { pendingHostBookClear: true });
+      expect(isHostBookClearPending(storage)).toBe(true);
+      expect(JSON.parse(storage.getItem(DEVICE_KEYPAIR_STORAGE_KEY)!)).toEqual({
+        ...keys, pendingHostBookClear: true,
+      });
+      expect(readPersistedDeviceKeyPair(storage)).toEqual(keys);
+      await markHostBookClearComplete('wrong-public-key', storage, locks);
+      expect(isHostBookClearPending(storage)).toBe(true);
+      await markHostBookClearComplete(keys.publicKey, storage, locks);
+      expect(isHostBookClearPending(storage)).toBe(false);
+      expect(JSON.parse(storage.getItem(DEVICE_KEYPAIR_STORAGE_KEY)!)).toEqual(keys);
+
+      const win = installMiniWindow(storage, '#/connect');
+      try {
+        storage.map.set(DEVICE_KEYPAIR_STORAGE_KEY, JSON.stringify({ ...keys, pendingHostBookClear: true }));
+        expect(isHostBookClearPending()).toBe(true);
+        expect(readPersistedDeviceKeyPair()).toEqual(keys);
+      } finally {
+        win.dispose();
+      }
+      storage.map.set(DEVICE_KEYPAIR_STORAGE_KEY, '{corrupt');
+      expect(isHostBookClearPending(storage)).toBe(true);
+      expect(readPersistedDeviceKeyPair(storage)).toBeNull();
+      storage.map.set(DEVICE_KEYPAIR_STORAGE_KEY, JSON.stringify({ ...keys, pendingHostBookClear: false }));
+      expect(isHostBookClearPending(storage)).toBe(false);
+      storage.map.set(DEVICE_KEYPAIR_STORAGE_KEY, JSON.stringify(keys));
+      expect(isHostBookClearPending(storage)).toBe(false);
+    });
+
+    it('2a. two Apps Order A: identity reload completes before host-book clear (synchronous teardown hook + writeLog)', async () => {
+      const oldKeys = await generateX25519KeyPair();
+      const { storage } = makeBoundTwoHostStorage(oldKeys);
+      const logStart = storage.writeLog.length;
+      const held = createInspectableGatedLockManager();
+      const hostATabA = createControllableTransport('host-a', feeds);
+      const hostATabB = createControllableTransport('host-a', feeds);
+      const factoryCallsB: { hostId: string; clientPublicKey?: string }[] = [];
+      const winA = installMiniWindow(storage, '#/connect', false);
+      const winB = installMiniWindow(storage, '#/hosts/host-a/approvals/help:17', false);
+      const savedWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
+      Object.defineProperty(globalThis, 'window', { value: winA.windowTarget, configurable: true, writable: true });
+      const tabA = mountApp({
+        storage, locks: held.locks, windowTarget: winA.windowTarget,
+        transportFactory: () => hostATabA.transport,
+      }, '#/connect', storage, winA);
+      const tabB = mountApp({
+        storage, locks: held.locks, windowTarget: winB.windowTarget,
+        transportFactory: (profile) => {
+          factoryCallsB.push({ hostId: profile.hostId, clientPublicKey: profile.clientPublicKey });
+          return hostATabB.transport;
+        },
+      }, '#/hosts/host-a/approvals/help:17', storage, winB);
+      try {
+        await tabA.render();
+        await tabB.render();
+        await actAsync(async () => { hostATabA.emitStatus(ONLINE); hostATabB.emitStatus(ONLINE); });
+        await actAsync(async () => undefined);
+        expect(tabA.container.textContent).toContain(oldKeys.publicKey);
+        expect(tabB.container.textContent).toContain('待办与审批（1）');
+        expect(hostATabB.statusListeners.size).toBe(1);
+        expect(hostATabB.eventListeners.size).toBe(1);
+        const closeBefore = hostATabB.closeCount;
+
+        held.hold(HOST_BOOK_LOCK_NAME);
+        await actAsync(async () => { clickButton(tabA.container, '重置密钥'); });
+        const rotatedRaw = JSON.parse(storage.getItem(DEVICE_KEYPAIR_STORAGE_KEY)!) as ExportedX25519KeyPair & { pendingHostBookClear?: boolean };
+        expect(rotatedRaw.publicKey).not.toBe(oldKeys.publicKey);
+        expect(rotatedRaw.pendingHostBookClear).toBe(true);
+        expect(loadHostProfileBook(storage).hosts).toHaveLength(2);
+
+        const reloadEntrySnapshots: { closeCount: number; statusListeners: number; eventListeners: number }[] = [];
+        let observeIdentity = false;
+        held.setHook((name) => {
+          if (!observeIdentity || name !== DEVICE_IDENTITY_LOCK_NAME) return;
+          reloadEntrySnapshots.push({
+            closeCount: hostATabB.closeCount,
+            statusListeners: hostATabB.statusListeners.size,
+            eventListeners: hostATabB.eventListeners.size,
+          });
+        });
+        held.hold(DEVICE_IDENTITY_LOCK_NAME);
+        observeIdentity = true;
+        await actAsync(async () => {
+          winB.emitStorage(DEVICE_KEYPAIR_STORAGE_KEY);
+          expect(reloadEntrySnapshots).toHaveLength(1);
+          expect(reloadEntrySnapshots[0]!.closeCount).toBe(closeBefore + 1);
+          expect(reloadEntrySnapshots[0]!.statusListeners).toBe(0);
+          expect(reloadEntrySnapshots[0]!.eventListeners).toBe(0);
+        });
+        observeIdentity = false;
+        expect(tabB.container.textContent).not.toContain(rotatedRaw.publicKey);
+
+        held.release(DEVICE_IDENTITY_LOCK_NAME);
+        await actAsync(async () => { await flushAsync(); });
+        expect(tabB.container.textContent).toContain(rotatedRaw.publicKey);
+        expect(tabB.container.textContent).not.toContain(oldKeys.publicKey);
+        expect(loadHostProfileBook(storage).hosts).toHaveLength(2);
+        expect(isHostBookClearPending(storage)).toBe(true);
+
+        held.release(HOST_BOOK_LOCK_NAME);
+        await actAsync(async () => { await flushAsync(); });
+        expect(loadHostProfileBook(storage).hosts).toEqual([]);
+        expect(isHostBookClearPending(storage)).toBe(false);
+        await actAsync(async () => { winB.emitStorage(HOST_BOOK_STORAGE_KEY); });
+        await actAsync(async () => { clickButton(tabB.container, '添加主机'); });
+        await actAsync(async () => { clickButton(tabB.container, '保存并连接'); });
+        const saved = loadHostProfileBook(storage).hosts;
+        expect(saved).toHaveLength(1);
+        expect(saved[0]!.profile.clientPublicKey).toBe(rotatedRaw.publicKey);
+        expect(saved[0]!.profile.clientPrivateKeyPkcs8).toBe(rotatedRaw.privateKeyPkcs8);
+        expect(factoryCallsB.filter((call) => call.clientPublicKey === oldKeys.publicKey)).toHaveLength(1);
+        const operationWrites = storage.writeLog.slice(logStart);
+        expect(operationWrites.some((entry) => (
+          entry.value.includes(oldKeys.publicKey) || entry.value.includes(oldKeys.privateKeyPkcs8)
+        ))).toBe(false);
+        const keyWrites = operationWrites.filter((entry) => entry.key === DEVICE_KEYPAIR_STORAGE_KEY);
+        expect(keyWrites.length).toBeGreaterThanOrEqual(2);
+        expect(JSON.parse(keyWrites[0]!.value).pendingHostBookClear).toBe(true);
+        expect(JSON.parse(keyWrites[keyWrites.length - 1]!.value).pendingHostBookClear).toBeUndefined();
+      } finally {
+        held.releaseAll();
+        await tabA.dispose();
+        await tabB.dispose();
+        if (savedWindow) Object.defineProperty(globalThis, 'window', savedWindow);
+        else delete (globalThis as { window?: unknown }).window;
+      }
+    });
+
+    it('2b. two Apps Order B: host-book clear completes before identity reload; Save rejected while reload pending (REV-001)', async () => {
+      const oldKeys = await generateX25519KeyPair();
+      const { storage } = makeBoundTwoHostStorage(oldKeys);
+      const logStart = storage.writeLog.length;
+      const held = createInspectableGatedLockManager();
+      const hostATabA = createControllableTransport('host-a', feeds);
+      const hostATabB = createControllableTransport('host-a', feeds);
+      const factoryCallsB: { hostId: string; clientPublicKey?: string }[] = [];
+      const winA = installMiniWindow(storage, '#/connect', false);
+      const winB = installMiniWindow(storage, '#/hosts/host-a/approvals/help:17', false);
+      const savedWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
+      Object.defineProperty(globalThis, 'window', { value: winA.windowTarget, configurable: true, writable: true });
+      const tabA = mountApp({
+        storage, locks: held.locks, windowTarget: winA.windowTarget,
+        transportFactory: () => hostATabA.transport,
+      }, '#/connect', storage, winA);
+      const tabB = mountApp({
+        storage, locks: held.locks, windowTarget: winB.windowTarget,
+        transportFactory: (profile) => {
+          factoryCallsB.push({ hostId: profile.hostId, clientPublicKey: profile.clientPublicKey });
+          return hostATabB.transport;
+        },
+      }, '#/hosts/host-a/approvals/help:17', storage, winB);
+      try {
+        await tabA.render();
+        await tabB.render();
+        await actAsync(async () => { hostATabA.emitStatus(ONLINE); hostATabB.emitStatus(ONLINE); });
+        await actAsync(async () => undefined);
+        expect(tabB.container.textContent).toContain('待办与审批（1）');
+        const closeBefore = hostATabB.closeCount;
+
+        held.hold(HOST_BOOK_LOCK_NAME);
+        await actAsync(async () => { clickButton(tabA.container, '重置密钥'); });
+        const rotatedRaw = JSON.parse(storage.getItem(DEVICE_KEYPAIR_STORAGE_KEY)!) as ExportedX25519KeyPair & { pendingHostBookClear?: boolean };
+        expect(rotatedRaw.publicKey).not.toBe(oldKeys.publicKey);
+        expect(rotatedRaw.pendingHostBookClear).toBe(true);
+
+        const reloadEntrySnapshots: { closeCount: number; statusListeners: number; eventListeners: number }[] = [];
+        let observeIdentity = false;
+        held.setHook((name) => {
+          if (!observeIdentity || name !== DEVICE_IDENTITY_LOCK_NAME) return;
+          reloadEntrySnapshots.push({
+            closeCount: hostATabB.closeCount,
+            statusListeners: hostATabB.statusListeners.size,
+            eventListeners: hostATabB.eventListeners.size,
+          });
+        });
+        held.hold(DEVICE_IDENTITY_LOCK_NAME);
+        observeIdentity = true;
+        await actAsync(async () => {
+          winB.emitStorage(DEVICE_KEYPAIR_STORAGE_KEY);
+          expect(reloadEntrySnapshots).toHaveLength(1);
+          expect(reloadEntrySnapshots[0]!.closeCount).toBe(closeBefore + 1);
+          expect(reloadEntrySnapshots[0]!.statusListeners).toBe(0);
+          expect(reloadEntrySnapshots[0]!.eventListeners).toBe(0);
+        });
+        observeIdentity = false;
+        expect(shellAttr(tabB.container, 'data-active-entry-id')).toBe('');
+        expect(tabB.container.textContent).not.toContain(rotatedRaw.publicKey);
+
+        held.release(HOST_BOOK_LOCK_NAME);
+        await actAsync(async () => { await flushAsync(); });
+        expect(loadHostProfileBook(storage).hosts).toEqual([]);
+        expect(isHostBookClearPending(storage)).toBe(true);
+        await actAsync(async () => {
+          winB.emitStorage(HOST_BOOK_STORAGE_KEY);
+          await flushAsync();
+        });
+        expect(shellAttr(tabB.container, 'data-active-entry-id')).toBe('');
+
+        const writesBeforeSave = storage.writeLog.length;
+        await actAsync(async () => { clickButton(tabB.container, '保存并连接'); });
+        expect(storage.writeLog.length).toBe(writesBeforeSave);
+        expect(loadHostProfileBook(storage).hosts).toEqual([]);
+        expect(factoryCallsB.filter((call) => call.clientPublicKey === oldKeys.publicKey)).toHaveLength(1);
+        const writesWhilePending = storage.writeLog.slice(logStart);
+        expect(writesWhilePending.some((entry) => (
+          entry.value.includes(oldKeys.publicKey) || entry.value.includes(oldKeys.privateKeyPkcs8)
+        ))).toBe(false);
+
+        held.release(DEVICE_IDENTITY_LOCK_NAME);
+        await actAsync(async () => { await flushAsync(); await flushAsync(); });
+        expect(isHostBookClearPending(storage)).toBe(false);
+        expect(tabB.container.textContent).toContain(rotatedRaw.publicKey);
+        expect(tabB.container.textContent).not.toContain(oldKeys.publicKey);
+        await actAsync(async () => { clickButton(tabB.container, '添加主机'); });
+        await actAsync(async () => { clickButton(tabB.container, '保存并连接'); });
+        const saved = loadHostProfileBook(storage).hosts;
+        expect(saved).toHaveLength(1);
+        expect(saved[0]!.profile.clientPublicKey).toBe(rotatedRaw.publicKey);
+        expect(saved[0]!.profile.clientPrivateKeyPkcs8).toBe(rotatedRaw.privateKeyPkcs8);
+        expect(factoryCallsB.filter((call) => call.clientPublicKey === oldKeys.publicKey)).toHaveLength(1);
+        const operationWrites = storage.writeLog.slice(logStart);
+        expect(operationWrites.some((entry) => (
+          entry.value.includes(oldKeys.publicKey) || entry.value.includes(oldKeys.privateKeyPkcs8)
+        ))).toBe(false);
+      } finally {
+        held.releaseAll();
+        await tabA.dispose();
+        await tabB.dispose();
+        if (savedWindow) Object.defineProperty(globalThis, 'window', savedWindow);
+        else delete (globalThis as { window?: unknown }).window;
+      }
+    });
+
+    it('3. post-rotation host-book clear failure survives remount with zero retired transports/approvals (REV-002)', async () => {
+      const oldKeys = await generateX25519KeyPair();
+      const { storage: inner } = makeBoundTwoHostStorage(oldKeys);
+      const { storage, flags } = createToggleStorage(inner);
+      const locks = createSerialLockManager();
+      const transports1: ReturnType<typeof createControllableTransport>[] = [];
+      flags.failHostBookWrite = true;
+      let rotatedRaw: ExportedX25519KeyPair & { pendingHostBookClear?: boolean };
+      const app1 = mountApp({
+        storage, locks,
+        transportFactory: (profile) => {
+          const next = createControllableTransport(profile.hostId, feeds);
+          transports1.push(next);
+          return next.transport;
+        },
+      }, '#/connect', storage);
+      try {
+        await app1.render();
+        await actAsync(async () => undefined);
+        await actAsync(async () => { clickButton(app1.container, '重置密钥'); });
+        rotatedRaw = JSON.parse(storage.getItem(DEVICE_KEYPAIR_STORAGE_KEY)!) as ExportedX25519KeyPair & { pendingHostBookClear?: boolean };
+        expect(rotatedRaw.publicKey).not.toBe(oldKeys.publicKey);
+        expect(rotatedRaw.pendingHostBookClear).toBe(true);
+        expect(loadHostProfileBook(storage).hosts).toHaveLength(2);
+        expect(transports1).toHaveLength(1);
+        expect(shellAttr(app1.container, 'data-active-entry-id')).toBe('');
+      } finally {
+        await app1.dispose();
+      }
+
+      const factoryCalls2: { hostId: string; clientPublicKey?: string }[] = [];
+      let retained2: ((item: MobileApprovalItem, decision: 'approve' | 'reject') => Promise<void>) | null = null;
+      const app2 = mountApp({
+        storage, locks,
+        transportFactory: (profile) => {
+          factoryCalls2.push({ hostId: profile.hostId, clientPublicKey: profile.clientPublicKey });
+          return createControllableTransport(profile.hostId, feeds).transport;
+        },
+        onDecisionHandlerChange: (handler) => { if (handler) retained2 = handler; },
+      }, '#/hosts/host-a/approvals/help:17', storage);
+      try {
+        await app2.render();
+        await actAsync(async () => { await flushAsync(); });
+        expect(factoryCalls2).toEqual([]);
+        expect(shellAttr(app2.container, 'data-active-entry-id')).toBe('');
+        expect(isHostBookClearPending(storage)).toBe(true);
+        expect(loadHostProfileBook(storage).hosts).toHaveLength(2);
+        expect(findButtons(app2.container, '批准')).toEqual([]);
+        await actAsync(async () => { await retained2?.(makeItem({ id: 'help:17' }), 'approve'); });
+        expect(factoryCalls2).toEqual([]);
+      } finally {
+        await app2.dispose();
+      }
+
+      flags.failHostBookWrite = false;
+      const factoryCalls3: { hostId: string; clientPublicKey?: string }[] = [];
+      const app3 = mountApp({
+        storage, locks,
+        transportFactory: (profile) => {
+          factoryCalls3.push({ hostId: profile.hostId, clientPublicKey: profile.clientPublicKey });
+          return createControllableTransport(profile.hostId, feeds).transport;
+        },
+      }, '#/hosts/host-a/approvals/help:17', storage);
+      try {
+        await app3.render();
+        await actAsync(async () => { await flushAsync(); });
+        expect(isHostBookClearPending(storage)).toBe(false);
+        expect(loadHostProfileBook(storage).hosts).toEqual([]);
+        expect(factoryCalls3).toEqual([]);
+        await actAsync(async () => { clickButton(app3.container, '添加主机'); });
+        await actAsync(async () => { clickButton(app3.container, '保存并连接'); });
+        const saved = loadHostProfileBook(storage).hosts;
+        expect(saved).toHaveLength(1);
+        expect(saved[0]!.profile.clientPublicKey).toBe(rotatedRaw.publicKey);
+        expect(saved[0]!.profile.clientPrivateKeyPkcs8).toBe(rotatedRaw.privateKeyPkcs8);
+        expect(factoryCalls3.filter((call) => call.clientPublicKey === oldKeys.publicKey)).toEqual([]);
+      } finally {
+        await app3.dispose();
+      }
+    });
+
+    it('4. pending navigation blocks across storage event and switch write failure; same-host project switch blocks synchronous approval (REV-003)', async () => {
+      const oldKeys = await generateX25519KeyPair();
+      const { storage: inner, entryA } = makeBoundTwoHostStorage(oldKeys);
+      const { storage, flags } = createToggleStorage(inner);
+      const locks = createInspectableGatedLockManager();
+      const hostA = createControllableTransport('host-a', feeds);
+      const hostB = createControllableTransport('host-b', feeds);
+      let retained: ((item: MobileApprovalItem, decision: 'approve' | 'reject') => Promise<void>) | null = null;
+      const app = mountApp({
+        storage, locks: locks.locks,
+        transportFactory: (profile) => (profile.hostId === 'host-a' ? hostA.transport : hostB.transport),
+        onDecisionHandlerChange: (handler) => { if (handler) retained = handler; },
+      }, '#/hosts/host-a/approvals/help:17', storage);
+      try {
+        await app.render();
+        await actAsync(async () => { hostA.emitStatus(ONLINE); });
+        await actAsync(async () => undefined);
+        expect(app.container.textContent).toContain('待办与审批（1）');
+        expect(shellAttr(app.container, 'data-active-entry-id')).toBe(entryA);
+
+        locks.hold(HOST_BOOK_LOCK_NAME);
+        await actAsync(async () => {
+          app.win.setHash('#/hosts/host-b/projects/proj-b/approvals/help:17');
+        });
+        saveHostProfileBook({ ...loadHostProfileBook(storage) }, storage);
+        await actAsync(async () => { app.win.emitStorage(HOST_BOOK_STORAGE_KEY); });
+        expect(shellAttr(app.container, 'data-active-entry-id')).toBe(entryA);
+        expect(hostB.attemptedRequests).toEqual([]);
+        clickButton(app.container, '批准');
+        await actAsync(async () => undefined);
+        expect(hostA.attemptedRequests.filter((r) => r.method === 'POST')).toEqual([]);
+
+        flags.failHostBookWrite = true;
+        locks.release(HOST_BOOK_LOCK_NAME);
+        await actAsync(async () => { await flushAsync(); });
+        expect(loadHostProfileBook(storage).activeId).toBe(entryA);
+        expect(app.container.textContent).toContain('切换主机失败：本地存储不可用');
+        clickButton(app.container, '批准');
+        await actAsync(async () => undefined);
+        expect(hostA.attemptedRequests.filter((r) => r.method === 'POST')).toEqual([]);
+        expect(hostB.attemptedRequests).toEqual([]);
+
+        flags.failHostBookWrite = false;
+        await actAsync(async () => { app.win.setHash('#/hosts/host-a/approvals/help:17'); });
+        expect(shellAttr(app.container, 'data-active-entry-id')).toBe(entryA);
+        expect(retained).not.toBeNull();
+        const captured = retained!;
+        let decisionPromise: Promise<void> | null = null;
+        await actAsync(async () => {
+          app.win.setHash('#/hosts/host-a/projects/proj-b/approvals/help:17');
+          decisionPromise = captured(makeItem({ id: 'help:17' }), 'approve');
+          await decisionPromise;
+        });
+        expect(decisionPromise).not.toBeNull();
+        expect(hostA.attemptedRequests.filter((r) => r.method === 'POST')).toEqual([]);
+        expect(hostA.attemptedRequests.filter((r) => r.method === 'POST' && r.options?.query?.project === undefined)).toEqual([]);
+        expect(hostB.attemptedRequests.filter((r) => r.method === 'POST')).toEqual([]);
+      } finally {
+        locks.releaseAll();
+        await app.dispose();
+      }
+    });
+
+    it('5. delayed bootstrap + newer missing-host navigation never reconciles or activates stale host-a (REV-004)', async () => {
+      const held = createInspectableGatedLockManager();
+      const oldKeys = await generateX25519KeyPair();
+      const storage = createMemoryStorage();
+      storage.map.set(DEVICE_KEYPAIR_STORAGE_KEY, JSON.stringify(oldKeys));
+      let book: HostProfileBook = { schema: HOST_BOOK_SCHEMA, revision: 0, activeId: null, hosts: [] };
+      book = upsertHostProfile(book, makeProfile({
+        hostId: 'host-a', hostPublicKey: 'pub-a',
+        clientPrivateKeyPkcs8: oldKeys.privateKeyPkcs8, clientPublicKey: 'stale-pub',
+      }), { storage, nowMs: 1 });
+      const logStart = storage.writeLog.length;
+      const hostA = createControllableTransport('host-a', feeds);
+      const factoryCalls: { hostId: string; clientPublicKey?: string }[] = [];
+      const win = installMiniWindow(storage, '#/hosts/host-a/approvals/help:17', false);
+      const savedWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
+      Object.defineProperty(globalThis, 'window', { value: win.windowTarget, configurable: true, writable: true });
+      held.hold(DEVICE_IDENTITY_LOCK_NAME);
+      const app = mountApp({
+        storage, locks: held.locks, windowTarget: win.windowTarget,
+        transportFactory: (profile) => {
+          factoryCalls.push({ hostId: profile.hostId, clientPublicKey: profile.clientPublicKey });
+          return hostA.transport;
+        },
+      }, '#/hosts/host-a/approvals/help:17', storage, win);
+      try {
+        await app.render();
+        await actAsync(async () => { await flushAsync(); });
+        expect(factoryCalls).toHaveLength(1);
+        expect(factoryCalls[0]!.clientPublicKey).toBe('stale-pub');
+
+        await actAsync(async () => {
+          win.setHash('#/hosts/absent/approvals/help:17');
+        });
+        expect(shellAttr(app.container, 'data-missing-host-id')).toBe('absent');
+        expect(shellAttr(app.container, 'data-active-entry-id')).toBe('');
+
+        held.release(DEVICE_IDENTITY_LOCK_NAME);
+        await actAsync(async () => { await flushAsync(); await flushAsync(); });
+        expect(shellAttr(app.container, 'data-missing-host-id')).toBe('absent');
+        expect(shellAttr(app.container, 'data-active-entry-id')).toBe('');
+        expect(app.container.textContent).toContain('未找到目标主机：absent');
+        expect(loadHostProfileBook(storage).hosts[0]!.profile.clientPublicKey).toBe('stale-pub');
+        expect(factoryCalls).toHaveLength(1);
+        expect(factoryCalls.filter((call) => call.clientPublicKey === oldKeys.publicKey)).toEqual([]);
+        expect(hostA.attemptedRequests.filter((r) => r.method === 'POST')).toEqual([]);
+        expect(storage.writeLog.slice(logStart).filter((entry) => entry.key === HOST_BOOK_STORAGE_KEY)).toEqual([]);
+      } finally {
+        held.releaseAll();
+        await app.dispose();
+        if (savedWindow) Object.defineProperty(globalThis, 'window', savedWindow);
+        else delete (globalThis as { window?: unknown }).window;
+      }
+    });
+
+    it('6a. removing inactive host-b keeps active host-a approvals working (REV-005)', async () => {
+      const oldKeys = await generateX25519KeyPair();
+      const { storage, entryA } = makeBoundTwoHostStorage(oldKeys);
+      const locks = createSerialLockManager();
+      const hostA = createControllableTransport('host-a', feeds);
+      const hostB = createControllableTransport('host-b', feeds);
+      const app = mountApp({
+        storage, locks,
+        transportFactory: (profile) => (profile.hostId === 'host-a' ? hostA.transport : hostB.transport),
+      }, '#/hosts/host-a/approvals/help:17', storage);
+      try {
+        await app.render();
+        await actAsync(async () => { hostA.emitStatus(ONLINE); });
+        await actAsync(async () => undefined);
+        expect(app.container.textContent).toContain('待办与审批（1）');
+        await actAsync(async () => { clickButton(app.container, '连接'); });
+        await actAsync(async () => { clickRemoveForHost(app.container, 'host-b'); });
+        const remaining = loadHostProfileBook(storage);
+        expect(remaining.hosts).toHaveLength(1);
+        expect(remaining.hosts[0]!.profile.hostId).toBe('host-a');
+        expect(remaining.activeId).toBe(entryA);
+        expect(shellAttr(app.container, 'data-active-entry-id')).toBe(entryA);
+        expect(hostB.attemptedRequests).toEqual([]);
+
+        await actAsync(async () => { clickButton(app.container, '审批'); });
+        await actAsync(async () => { clickButton(app.container, '批准'); });
+        expect(hostA.attemptedRequests.filter((r) => r.method === 'POST')).toHaveLength(1);
+        expect(hostA.successfulRequests.filter((r) => r.method === 'POST')).toHaveLength(1);
+        expect(hostA.defaultInbox.get('help:17')).toBe('approved');
+        expect(hostB.attemptedRequests.filter((r) => r.method === 'POST')).toEqual([]);
+      } finally {
+        await app.dispose();
+      }
+    });
+
+    it('6b. removing host-a during missing-host route never activates host-b (REV-005)', async () => {
+      const oldKeys = await generateX25519KeyPair();
+      const { storage } = makeBoundTwoHostStorage(oldKeys);
+      const locks = createSerialLockManager();
+      const factoryHosts: string[] = [];
+      const hostA = createControllableTransport('host-a', feeds);
+      const hostB = createControllableTransport('host-b', feeds);
+      let retained: ((item: MobileApprovalItem, decision: 'approve' | 'reject') => Promise<void>) | null = null;
+      const app = mountApp({
+        storage, locks,
+        transportFactory: (profile) => {
+          factoryHosts.push(profile.hostId);
+          return profile.hostId === 'host-a' ? hostA.transport : hostB.transport;
+        },
+        onDecisionHandlerChange: (handler) => { if (handler) retained = handler; },
+      }, '#/hosts/absent/approvals/help:17', storage);
+      try {
+        await app.render();
+        await actAsync(async () => { await flushAsync(); });
+        expect(shellAttr(app.container, 'data-missing-host-id')).toBe('absent');
+        expect(shellAttr(app.container, 'data-active-entry-id')).toBe('');
+        expect(factoryHosts).toEqual([]);
+        await actAsync(async () => { clickButton(app.container, '连接'); });
+        await actAsync(async () => { clickRemoveForHost(app.container, 'host-a'); });
+        const remaining = loadHostProfileBook(storage);
+        expect(remaining.hosts).toHaveLength(1);
+        expect(remaining.hosts[0]!.profile.hostId).toBe('host-b');
+        expect(shellAttr(app.container, 'data-missing-host-id')).toBe('absent');
+        expect(shellAttr(app.container, 'data-active-entry-id')).toBe('');
+        expect(factoryHosts).toEqual([]);
+        await actAsync(async () => { await retained?.(makeItem({ id: 'help:17' }), 'approve'); });
+        expect(hostB.attemptedRequests).toEqual([]);
+        expect(hostA.attemptedRequests.filter((r) => r.method === 'POST')).toEqual([]);
+        expect(findButtons(app.container, '批准')).toEqual([]);
+      } finally {
+        await app.dispose();
+      }
+    });
+
+    it('7a. production-default App (no storage prop) pre-rotation failure recovers cleanly (REV-006)', async () => {
+      const oldKeys = await generateX25519KeyPair();
+      const base = createMemoryStorage();
+      base.map.set(DEVICE_KEYPAIR_STORAGE_KEY, JSON.stringify(oldKeys));
+      let book: HostProfileBook = { schema: HOST_BOOK_SCHEMA, revision: 0, activeId: null, hosts: [] };
+      book = upsertHostProfile(book, makeProfile({
+        hostId: 'host-a', hostPublicKey: 'pub-a',
+        clientPublicKey: oldKeys.publicKey, clientPrivateKeyPkcs8: oldKeys.privateKeyPkcs8,
+      }), { storage: base, nowMs: 1 });
+      const { storage, flags } = createToggleStorage(base);
+      const locks = createSerialLockManager();
+      const transports: ReturnType<typeof createControllableTransport>[] = [];
+      let retained: ((item: MobileApprovalItem, decision: 'approve' | 'reject') => Promise<void>) | null = null;
+      const app = mountApp({
+        locks,
+        transportFactory: (profile) => {
+          const next = createControllableTransport(profile.hostId, feeds);
+          transports.push(next);
+          return next.transport;
+        },
+        onDecisionHandlerChange: (handler) => { if (handler) retained = handler; },
+      }, '#/hosts/host-a/approvals/help:17', storage);
+      try {
+        await app.render();
+        await actAsync(async () => { transports[0]!.emitStatus(ONLINE); });
+        await actAsync(async () => undefined);
+        expect(transports[0]!.defaultInbox.get('help:17')).toBe('open');
+        const capturedOld = retained!;
+        await actAsync(async () => { clickButton(app.container, '连接'); });
+        const oldTransport = transports[0]!.transport;
+        const closeBefore = oldTransport.closeCount;
+        flags.failDeviceWrite = true;
+        await actAsync(async () => { clickButton(app.container, '重置密钥'); });
+        expect(app.container.textContent).toContain('重置密钥失败，已保留原配置');
+        expect(JSON.parse(storage.getItem(DEVICE_KEYPAIR_STORAGE_KEY)!)).toEqual(oldKeys);
+        expect(loadHostProfileBook(storage).hosts).toHaveLength(1);
+        expect(oldTransport.closeCount).toBeGreaterThanOrEqual(closeBefore + 1);
+        expect(transports.length).toBeGreaterThanOrEqual(2);
+        const fresh = transports[transports.length - 1]!;
+        expect(fresh.transport).not.toBe(oldTransport);
+        expect(fresh.attemptedRequests).toEqual([]);
+        await actAsync(async () => { await capturedOld(makeItem({ id: 'help:17' }), 'approve'); });
+        expect(fresh.attemptedRequests.filter((r) => r.method === 'POST')).toEqual([]);
+        await actAsync(async () => { fresh.emitStatus(ONLINE); });
+        await actAsync(async () => undefined);
+        expect(fresh.successfulRequests.some((r) => r.method === 'GET' && r.path === '/api/v1/mobile/feed')).toBe(true);
+        await actAsync(async () => { clickButton(app.container, '审批'); });
+        await actAsync(async () => { clickButton(app.container, '批准'); });
+        expect(fresh.successfulRequests.filter((r) => r.method === 'POST')).toHaveLength(1);
+        expect(fresh.defaultInbox.get('help:17')).toBe('approved');
+      } finally {
+        await app.dispose();
+      }
+    });
+
+    it('7b. production-default App (no storage prop) post-rotation clear failure detaches and blocks (REV-006)', async () => {
+      const oldKeys = await generateX25519KeyPair();
+      const base = createMemoryStorage();
+      base.map.set(DEVICE_KEYPAIR_STORAGE_KEY, JSON.stringify(oldKeys));
+      let book: HostProfileBook = { schema: HOST_BOOK_SCHEMA, revision: 0, activeId: null, hosts: [] };
+      book = upsertHostProfile(book, makeProfile({
+        hostId: 'host-a', hostPublicKey: 'pub-a',
+        clientPublicKey: oldKeys.publicKey, clientPrivateKeyPkcs8: oldKeys.privateKeyPkcs8,
+      }), { storage: base, nowMs: 1 });
+      const { storage, flags } = createToggleStorage(base);
+      flags.failHostBookWrite = true;
+      const locks = createSerialLockManager();
+      const transports: ReturnType<typeof createControllableTransport>[] = [];
+      let retained: ((item: MobileApprovalItem, decision: 'approve' | 'reject') => Promise<void>) | null = null;
+      const factory = (profile: ConnectionProfile) => {
+        const next = createControllableTransport(profile.hostId, feeds);
+        transports.push(next);
+        return next.transport;
+      };
+      const app = mountApp({
+        locks, transportFactory: factory,
+        onDecisionHandlerChange: (handler) => { if (handler) retained = handler; },
+      }, '#/hosts/host-a/approvals/help:17', storage);
+      try {
+        await app.render();
+        await actAsync(async () => { transports[0]!.emitStatus(ONLINE); });
+        await actAsync(async () => undefined);
+        const captured = retained!;
+        await actAsync(async () => { clickButton(app.container, '连接'); });
+        const oldTransport = transports[0]!.transport;
+        const closeBefore = oldTransport.closeCount;
+        await actAsync(async () => { clickButton(app.container, '重置密钥'); });
+        const rotatedRaw = JSON.parse(storage.getItem(DEVICE_KEYPAIR_STORAGE_KEY)!) as ExportedX25519KeyPair & { pendingHostBookClear?: boolean };
+        expect(rotatedRaw.publicKey).not.toBe(oldKeys.publicKey);
+        expect(rotatedRaw.pendingHostBookClear).toBe(true);
+        expect(isHostBookClearPending()).toBe(true);
+        expect(oldTransport.closeCount).toBeGreaterThanOrEqual(closeBefore + 1);
+        expect(transports).toHaveLength(1);
+        expect(shellAttr(app.container, 'data-active-entry-id')).toBe('');
+        expect(app.container.textContent).toContain('暂无已保存主机');
+        expect(app.container.textContent).toContain(rotatedRaw.publicKey);
+        expect(app.container.textContent).toContain('重置密钥失败：主机配置清理失败，已阻止审批');
+        const requestedBefore = transports.flatMap((t) => t.attemptedRequests).length;
+        await actAsync(async () => { await captured(makeItem({ id: 'help:17' }), 'approve'); });
+        expect(transports.flatMap((t) => t.attemptedRequests).length).toBe(requestedBefore);
+        expect(transports.flatMap((t) => t.attemptedRequests).filter((r) => r.method === 'POST')).toEqual([]);
+        expect(transports[0]!.defaultInbox.get('help:17')).toBe('open');
+        expect(loadHostProfileBook(storage).hosts).toHaveLength(1);
+      } finally {
+        await app.dispose();
+      }
+
+      const factoryCalls2: { hostId: string; clientPublicKey?: string }[] = [];
+      const app2 = mountApp({
+        locks,
+        transportFactory: (profile) => {
+          factoryCalls2.push({ hostId: profile.hostId, clientPublicKey: profile.clientPublicKey });
+          return createControllableTransport(profile.hostId, feeds).transport;
+        },
+      }, '#/hosts/host-a/approvals/help:17', storage);
+      try {
+        await app2.render();
+        await actAsync(async () => { await flushAsync(); });
+        expect(factoryCalls2).toEqual([]);
+        expect(shellAttr(app2.container, 'data-active-entry-id')).toBe('');
+        expect(isHostBookClearPending()).toBe(true);
+      } finally {
+        await app2.dispose();
+      }
+    });
+
+    it('8. cold-start missing-host Connect tab keeps draft, saved-host switches, Add Host, and pairing controls for 0/1/2 hosts (REV-007)', async () => {
+      const oldKeys = await generateX25519KeyPair();
+      for (const hostCount of [0, 1, 2]) {
+        const storage = createMemoryStorage();
+        storage.map.set(DEVICE_KEYPAIR_STORAGE_KEY, JSON.stringify(oldKeys));
+        let book: HostProfileBook = { schema: HOST_BOOK_SCHEMA, revision: 0, activeId: null, hosts: [] };
+        if (hostCount >= 1) {
+          book = upsertHostProfile(book, makeProfile({
+            hostId: 'host-a', hostPublicKey: 'pub-a',
+            clientPublicKey: oldKeys.publicKey, clientPrivateKeyPkcs8: oldKeys.privateKeyPkcs8,
+          }), { storage, nowMs: 1 });
+        }
+        if (hostCount >= 2) {
+          book = upsertHostProfile(book, makeProfile({
+            hostId: 'host-b', hostPublicKey: 'pub-b',
+            clientPublicKey: oldKeys.publicKey, clientPrivateKeyPkcs8: oldKeys.privateKeyPkcs8,
+          }), { storage, nowMs: 2 });
+        }
+        const locks = createSerialLockManager();
+        const factoryHosts: string[] = [];
+        let retained: ((item: MobileApprovalItem, decision: 'approve' | 'reject') => Promise<void>) | null = null;
+        const app = mountApp({
+          storage, locks,
+          transportFactory: (profile) => {
+            factoryHosts.push(profile.hostId);
+            return createControllableTransport(profile.hostId, feeds).transport;
+          },
+          onDecisionHandlerChange: (handler) => { if (handler) retained = handler; },
+        }, '#/hosts/absent/approvals/help:17', storage);
+        try {
+          await app.render();
+          await actAsync(async () => { await flushAsync(); });
+          expect(shellAttr(app.container, 'data-missing-host-id')).toBe('absent');
+          expect(shellAttr(app.container, 'data-active-entry-id')).toBe('');
+          expect(factoryHosts).toEqual([]);
+          await actAsync(async () => { clickButton(app.container, '连接'); });
+          expect(app.container.textContent).toContain('连接与 E2EE 配对');
+          expect(app.container.textContent).toContain(`已保存主机（${hostCount}）`);
+          expect(findButtons(app.container, '添加主机').length).toBeGreaterThanOrEqual(1);
+          expect(findButtons(app.container, '导入配对').length).toBeGreaterThanOrEqual(1);
+          expect(findButtons(app.container, '保存并连接').length).toBeGreaterThanOrEqual(1);
+          expect(findButtons(app.container, '切换')).toHaveLength(hostCount);
+          expect(findInputByPlaceholder(app.container, 'Relay WSS URL')).not.toBeNull();
+          expect(findInputByPlaceholder(app.container, '一键导入配对链接 / 二维码内容')).not.toBeNull();
+          expect(findButtons(app.container, '批准')).toEqual([]);
+          await actAsync(async () => { await retained?.(makeItem({ id: 'help:17' }), 'approve'); });
+          expect(factoryHosts).toEqual([]);
+          expect(shellAttr(app.container, 'data-missing-host-id')).toBe('absent');
+        } finally {
+          await app.dispose();
+        }
       }
     });
   });
