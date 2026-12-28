@@ -461,14 +461,25 @@ function resolveDaemonRunConfig(
   };
 }
 
-async function reconcileCliWebPushPurges(store: HostBridgeStore, stateDir: string): Promise<void> {
-  const coordinator = new WebPushSubscriptionCoordinator(stateDir);
-  const monitor = new AuthoritativeHostStateMonitor({
-    stateFilePath: store.stateFilePath,
-    expectedHostId: store.hostId,
-    initialState: store.snapshot(),
-  });
-  await coordinator.reconcilePendingPurges(store, () => monitor.read()).catch(() => undefined);
+async function reconcileCliWebPushPurges(
+  store: HostBridgeStore,
+  stateDir: string,
+): Promise<{ webpushCleanupOk: boolean; webpushCleanupPending: boolean }> {
+  try {
+    const coordinator = new WebPushSubscriptionCoordinator(stateDir);
+    const monitor = new AuthoritativeHostStateMonitor({
+      stateFilePath: store.stateFilePath,
+      expectedHostId: store.hostId,
+      initialState: store.snapshot(),
+    });
+    const res = await coordinator.reconcilePendingPurges(store, () => monitor.read());
+    return {
+      webpushCleanupOk: res.failed === 0,
+      webpushCleanupPending: res.pending > 0 || res.failed > 0,
+    };
+  } catch {
+    return { webpushCleanupOk: false, webpushCleanupPending: true };
+  }
 }
 
 async function runInfoCommand(args: ParsedBridgeCliArgs, env: NodeJS.ProcessEnv): Promise<BridgeCliResult> {
@@ -670,7 +681,7 @@ async function runRotateHostKeyCommand(args: ParsedBridgeCliArgs, env: NodeJS.Pr
       }
     },
   });
-  await reconcileCliWebPushPurges(store, stateDir);
+  const webpush = await reconcileCliWebPushPurges(store, stateDir);
   return okOutput({
     ok: true,
     host_id: rotated.hostId,
@@ -683,6 +694,8 @@ async function runRotateHostKeyCommand(args: ParsedBridgeCliArgs, env: NodeJS.Pr
     rotated_devices: rotated.rotatedDevices.map((d) => d.deviceId),
     revoked_devices: rotated.revokedDevices.map((d) => d.deviceId),
     bundles,
+    webpush_cleanup_ok: webpush.webpushCleanupOk,
+    ...(webpush.webpushCleanupPending ? { webpush_cleanup_pending: true } : {}),
   });
 }
 
@@ -720,7 +733,7 @@ async function runRotateDeviceKeyCommand(args: ParsedBridgeCliArgs, env: NodeJS.
       });
     },
   });
-  await reconcileCliWebPushPurges(store, stateDir);
+  const webpush = await reconcileCliWebPushPurges(store, stateDir);
   return okOutput({
     ok: true,
     host_id: rotated.hostId,
@@ -738,6 +751,8 @@ async function runRotateDeviceKeyCommand(args: ParsedBridgeCliArgs, env: NodeJS.
     expires_at: artifacts.expires_at,
     pairing_fragment: artifacts.pairing_fragment,
     pairing_url: artifacts.pairing_url,
+    webpush_cleanup_ok: webpush.webpushCleanupOk,
+    ...(webpush.webpushCleanupPending ? { webpush_cleanup_pending: true } : {}),
   });
 }
 

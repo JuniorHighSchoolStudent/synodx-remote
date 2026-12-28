@@ -93,6 +93,10 @@ export async function fetchJsonResponse(
   return { status: response.status, body };
 }
 
+function isSuccessStatus(status: number): boolean {
+  return status >= 200 && status < 300;
+}
+
 /** Verifies upstream response scope provenance for scoped read routes on restricted devices. */
 export function verifyScopedReadProvenance(
   routePath: string,
@@ -189,7 +193,7 @@ export class LoopbackSynodxClient {
       init.body = JSON.stringify(req.body ?? {});
     }
     const result = await fetchJsonResponse(this.buildTarget(safePath, req.query), init, this.fetchImpl);
-    if (req.method === 'GET' && requiredScope && result.status === 200) {
+    if (req.method === 'GET' && requiredScope && isSuccessStatus(result.status)) {
       if (!verifyScopedReadProvenance(safePath, result.body, requiredScope)) {
         return { status: 403, body: { error: 'project_scope_forbidden' } };
       }
@@ -210,11 +214,11 @@ export class LoopbackSynodxClient {
       this.fetchImpl,
     );
     let cleanBody: unknown = upstream.body;
-    if (upstream.status === 200 && isRecord(upstream.body)) {
+    if (isSuccessStatus(upstream.status) && isRecord(upstream.body)) {
       const { resolved_help_ids: _ignored, ...rest } = upstream.body;
       cleanBody = rest;
     }
-    if (upstream.status === 200 && requiredScope) {
+    if (isSuccessStatus(upstream.status) && requiredScope) {
       if (!verifyMobileFeedScopeProvenance(cleanBody, requiredScope)) {
         return { status: 403, body: { error: 'project_scope_forbidden' } };
       }

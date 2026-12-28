@@ -85,7 +85,7 @@ export interface PairContext {
   hostId: string;
   hostPublicKey: string;
   hostPrivateKeyPkcs8: string;
-  hostKeyEpoch: number;
+  hostKeyEpoch?: number;
   nextKeyEpoch: number;
   revision: number;
 }
@@ -849,19 +849,7 @@ export class AuthoritativeHostStateMonitor {
     return this.highWaterState ? cloneBridgeState(this.highWaterState) : null;
   }
 
-  private evaluateParsedState(raw: string): AuthoritativeHostStateResult {
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(raw);
-    } catch {
-      return { ok: false, reason: 'corrupt' };
-    }
-    let state: HostBridgeState;
-    try {
-      state = validateBridgeState(parsed);
-    } catch {
-      return { ok: false, reason: 'corrupt' };
-    }
+  private evaluateValidatedState(state: HostBridgeState): AuthoritativeHostStateResult {
     if (state.hostId !== this.expectedHostId) return { ok: false, reason: 'host_mismatch' };
     if (this.highWaterState === null) {
       if (
@@ -882,6 +870,34 @@ export class AuthoritativeHostStateMonitor {
     }
     this.highWaterState = cloneBridgeState(state);
     return { ok: true, state: cloneBridgeState(state) };
+  }
+
+  /** Evaluates an externally loaded candidate state against this monitor's single high-water-mark. */
+  evaluateCandidate(candidate: HostBridgeState | null): AuthoritativeHostStateResult {
+    if (!candidate) return { ok: false, reason: 'missing' };
+    let state: HostBridgeState;
+    try {
+      state = validateBridgeState(candidate);
+    } catch {
+      return { ok: false, reason: 'corrupt' };
+    }
+    return this.evaluateValidatedState(state);
+  }
+
+  private evaluateParsedState(raw: string): AuthoritativeHostStateResult {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      return { ok: false, reason: 'corrupt' };
+    }
+    let state: HostBridgeState;
+    try {
+      state = validateBridgeState(parsed);
+    } catch {
+      return { ok: false, reason: 'corrupt' };
+    }
+    return this.evaluateValidatedState(state);
   }
 
   readSync(): AuthoritativeHostStateResult {
@@ -1032,19 +1048,14 @@ function mergeRegisteredDevice(
     pairedAt: Math.floor(Date.now() / 1000),
     ...(allowedProjects !== undefined ? { allowedProjects } : {}),
   };
-  const pendingChannelResets = { ...(disk.pendingChannelResets ?? {}) };
+  // Preserve existing pendingChannelResets verbatim across re-pairing; they clear ONLY via
+  // explicit matching reset_id ACK or an authenticated E2EE frame with key_epoch > upToKeyEpoch.
   const pendingWebPushPurges = { ...(disk.pendingWebPushPurges ?? {}) };
   if (existing) {
-    // Re-pairing supersedes any stale channel reset from an older epoch.
-    const priorReset = pendingChannelResets[params.deviceId];
-    if (priorReset && priorReset.upToKeyEpoch < nextEpoch) {
-      delete pendingChannelResets[params.deviceId];
-    }
     pendingWebPushPurges[params.deviceId] = Math.max(pendingWebPushPurges[params.deviceId] ?? 0, existing.keyEpoch);
   }
   const next = buildNextHostState(disk, {
     devices: { ...disk.devices, [params.deviceId]: record },
-    pendingChannelResets,
     pendingWebPushPurges,
   });
   return { record, next };
@@ -1688,26 +1699,35 @@ export class HostBridgeStore {
     );
   }
 
-  async clearPendingWebPushPurgeAsync(
+  async clearPendingWebPushPurgeStatusAsync(
     deviceId: string,
     upToEpoch: number,
     lockOptions?: StateLockOptions,
-  ): Promise<boolean> {
+  ): Promise<'cleared' | 'absent' | 'superseded'> {
     return withStateLock(
       this.stateLockPath,
       (assertLockOwned) => {
         const disk = this.requireAuthoritativeDiskState();
         const pendingEpoch = disk.pendingWebPushPurges?.[deviceId];
-        if (pendingEpoch === undefined || pendingEpoch > upToEpoch) return false;
+        if (pendingEpoch === undefined) return 'absent';
+        if (pendingEpoch > upToEpoch) return 'superseded';
         const nextPurges = { ...(disk.pendingWebPushPurges ?? {}) };
         delete nextPurges[deviceId];
         const nextState = buildNextHostState(disk, { pendingWebPushPurges: nextPurges });
         writeJsonAtomic(this.filePath, nextState, assertLockOwned);
         this.applyWrittenState(nextState);
-        return true;
+        return 'cleared';
       },
       lockOptions ?? this.lockOptions,
     );
+  }
+
+  async clearPendingWebPushPurgeAsync(
+    deviceId: string,
+    upToEpoch: number,
+    lockOptions?: StateLockOptions,
+  ): Promise<boolean> {
+    return (await this.clearPendingWebPushPurgeStatusAsync(deviceId, upToEpoch, lockOptions)) === 'cleared';
   }
 
   private applyRevokeLocked(

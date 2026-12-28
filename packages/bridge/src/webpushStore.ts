@@ -417,22 +417,42 @@ export class WebPushSubscriptionCoordinator {
   }
 
   async reconcilePendingPurges(
-    store: Pick<HostBridgeStore, 'clearPendingWebPushPurgeAsync'>,
+    store: Pick<HostBridgeStore, 'clearPendingWebPushPurgeAsync'> &
+      Partial<Pick<HostBridgeStore, 'clearPendingWebPushPurgeStatusAsync'>>,
     readAuthState: ReadAuthStateFn,
-  ): Promise<{ purged: number; cleared: number }> {
+  ): Promise<{ purged: number; cleared: number; pending: number; failed: number }> {
     const auth = await readAuthState();
-    if (!auth.ok) return { purged: 0, cleared: 0 };
-    const pending = auth.state.pendingWebPushPurges ?? {};
+    if (!auth.ok) return { purged: 0, cleared: 0, pending: 0, failed: 1 };
+    const pendingEntries = Object.entries(auth.state.pendingWebPushPurges ?? {});
     let purged = 0;
     let cleared = 0;
-    for (const [deviceId, upToEpoch] of Object.entries(pending)) {
-      this.recordRevocation(deviceId, upToEpoch);
-      purged += await this.removeSubscriptionsUpToEpoch(deviceId, upToEpoch);
-      if (await store.clearPendingWebPushPurgeAsync(deviceId, upToEpoch)) {
-        cleared += 1;
+    let pending = 0;
+    let failed = 0;
+    for (const [deviceId, upToEpoch] of pendingEntries) {
+      try {
+        this.recordRevocation(deviceId, upToEpoch);
+        purged += await this.removeSubscriptionsUpToEpoch(deviceId, upToEpoch);
+      } catch {
+        failed += 1;
+        pending += 1;
+        continue;
+      }
+      try {
+        if (store.clearPendingWebPushPurgeStatusAsync) {
+          const status = await store.clearPendingWebPushPurgeStatusAsync(deviceId, upToEpoch);
+          if (status === 'cleared') cleared += 1;
+          else if (status === 'superseded') pending += 1;
+        } else {
+          const ok = await store.clearPendingWebPushPurgeAsync(deviceId, upToEpoch);
+          if (ok) cleared += 1;
+          else pending += 1;
+        }
+      } catch {
+        failed += 1;
+        pending += 1;
       }
     }
-    return { purged, cleared };
+    return { purged, cleared, pending, failed };
   }
 
   recordRevocation(deviceId: string, revokedKeyEpoch: number): void {
@@ -466,7 +486,7 @@ export class WebPushSubscriptionCoordinator {
 
 export interface RevokeDeviceAndCleanupWebPushParams {
   store: Pick<HostBridgeStore, 'revokeDeviceWithEpochAsync'> &
-    Partial<Pick<HostBridgeStore, 'clearPendingWebPushPurgeAsync'>>;
+    Partial<Pick<HostBridgeStore, 'clearPendingWebPushPurgeAsync' | 'clearPendingWebPushPurgeStatusAsync'>>;
   deviceId: string;
   coordinator?: WebPushSubscriptionCoordinator;
   stateDir: string;
@@ -492,9 +512,34 @@ export async function revokeDeviceAndCleanupWebPush(
   try {
     coordinator.recordRevocation(deviceId, revokedKeyEpoch);
     await coordinator.removeSubscriptionsUpToEpoch(deviceId, revokedKeyEpoch);
-    await store.clearPendingWebPushPurgeAsync?.(deviceId, revokedKeyEpoch).catch(() => undefined);
-    return { revoked, revokedKeyEpoch, webpushCleanupOk: true, webpushCleanupPending: false };
   } catch {
     return { revoked, revokedKeyEpoch, webpushCleanupOk: false, webpushCleanupPending: true };
   }
+  if (store.clearPendingWebPushPurgeStatusAsync) {
+    try {
+      const clearStatus = await store.clearPendingWebPushPurgeStatusAsync(deviceId, revokedKeyEpoch);
+      return {
+        revoked,
+        revokedKeyEpoch,
+        webpushCleanupOk: true,
+        webpushCleanupPending: clearStatus === 'superseded',
+      };
+    } catch {
+      return { revoked, revokedKeyEpoch, webpushCleanupOk: false, webpushCleanupPending: true };
+    }
+  }
+  if (store.clearPendingWebPushPurgeAsync) {
+    try {
+      const cleared = await store.clearPendingWebPushPurgeAsync(deviceId, revokedKeyEpoch);
+      return {
+        revoked,
+        revokedKeyEpoch,
+        webpushCleanupOk: true,
+        webpushCleanupPending: !cleared,
+      };
+    } catch {
+      return { revoked, revokedKeyEpoch, webpushCleanupOk: false, webpushCleanupPending: true };
+    }
+  }
+  return { revoked, revokedKeyEpoch, webpushCleanupOk: true, webpushCleanupPending: false };
 }

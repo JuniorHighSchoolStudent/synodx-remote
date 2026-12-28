@@ -131,6 +131,10 @@ export class WeComCallbackHandler {
       });
   }
 
+  get authoritativeStateMonitor(): AuthoritativeHostStateMonitor {
+    return this.stateMonitor;
+  }
+
   async handleRequest(req: WeComCallbackReqFrame): Promise<WeComCallbackResFrame> {
     const receivedAtMonoMs = this.monotonicNowMs();
     if (!Number.isSafeInteger(req.remaining_ms) || req.remaining_ms < 1) {

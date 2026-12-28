@@ -280,6 +280,10 @@ function buildSnapshot(
   return snapshot;
 }
 
+function isSuccessStatus(status: number): boolean {
+  return status >= 200 && status < 300;
+}
+
 /** Aggregate live agent-coop /api/v1/inbox + /api/v1/turns when native mobile feed is 404. */
 export async function fetchAggregatedMobileFeed(
   params: MobileFeedAdapterParams,
@@ -288,12 +292,12 @@ export async function fetchAggregatedMobileFeed(
   const effectiveProject = scope ?? params.projectId.trim();
   const projectQuery = effectiveProject ? { project: effectiveProject } : undefined;
   const inboxRes = await params.fetchJson('/api/v1/inbox', projectQuery);
-  if (inboxRes.status !== 200) return { status: inboxRes.status, body: inboxRes.body };
+  if (!isSuccessStatus(inboxRes.status)) return { status: inboxRes.status, body: inboxRes.body };
   if (scope && !verifyInboxScopeProvenance(inboxRes.body, scope)) {
     return { status: 403, body: { error: 'project_scope_forbidden' } };
   }
   const turnsRes = await params.fetchJson('/api/v1/turns', { ...projectQuery, limit: '20' });
-  if (turnsRes.status !== 200) return { status: turnsRes.status, body: turnsRes.body };
+  if (!isSuccessStatus(turnsRes.status)) return { status: turnsRes.status, body: turnsRes.body };
   if (scope && !verifyTurnsScopeProvenance(turnsRes.body, scope)) {
     return { status: 403, body: { error: 'project_scope_forbidden' } };
   }

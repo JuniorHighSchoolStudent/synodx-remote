@@ -134,6 +134,10 @@ interface ReconcileEffects {
   purgesToRun: Array<[string, number]>;
 }
 
+function isSuccessStatus(status: number): boolean {
+  return status >= 200 && status < 300;
+}
+
 function sameAllowedProjects(a?: readonly string[], b?: readonly string[]): boolean {
   if (a === undefined && b === undefined) return true;
   if (!a || !b || a.length !== b.length) return false;
@@ -234,6 +238,10 @@ export class HostOutboundBridge {
     this.readAuthState = options.readAuthoritativeState ?? (() => this.stateMonitor.read());
     this.sseSubscriber = options.enableSseSubscription ? this.createSseSubscriber() : null;
     this.backoffMs = options.initialBackoffMs ?? 500;
+  }
+
+  get authoritativeStateMonitor(): AuthoritativeHostStateMonitor {
+    return this.stateMonitor;
   }
 
   private createSseSubscriber(): LoopbackSseSubscriber {
@@ -774,7 +782,7 @@ export class HostOutboundBridge {
       };
     }
     if (authz.routeKind === 'projects_list') {
-      if (rawResponse.status === 200 && (dev.allowedProjects !== undefined || dev.role === 'viewer')) {
+      if (isSuccessStatus(rawResponse.status) && (dev.allowedProjects !== undefined || dev.role === 'viewer')) {
         const filtered = filterProjectsResponseForScope(rawResponse.body, dev.allowedProjects, dev.role === 'viewer');
         if (!filtered.ok) {
           return {
@@ -787,13 +795,13 @@ export class HostOutboundBridge {
         }
         return { ...rawResponse, body: filtered.body };
       }
-      if (rawResponse.status >= 400 && (dev.allowedProjects !== undefined || dev.role === 'viewer')) {
+      if (!isSuccessStatus(rawResponse.status) && (dev.allowedProjects !== undefined || dev.role === 'viewer')) {
         return { ...rawResponse, body: sanitizeRestrictedErrorBody(rawResponse.status, rawResponse.body) };
       }
       return rawResponse;
     }
     if (authz.routeKind === 'scoped_read') {
-      if (rawResponse.status === 200) {
+      if (isSuccessStatus(rawResponse.status)) {
         if (dev.allowedProjects !== undefined) {
           if (!authz.resolvedProjectId || !verifyScopedReadProvenance(rpc.path, rawResponse.body, authz.resolvedProjectId)) {
             return { schema: RPC_SCHEMA, kind: 'res', req_id: rpc.req_id, status: 403, body: { error: 'project_scope_forbidden' } };
@@ -806,12 +814,12 @@ export class HostOutboundBridge {
           }
           return { ...rawResponse, body: projected.body };
         }
-      } else if (rawResponse.status >= 400 && (dev.allowedProjects !== undefined || dev.role === 'viewer')) {
+      } else if (dev.allowedProjects !== undefined || dev.role === 'viewer') {
         return { ...rawResponse, body: sanitizeRestrictedErrorBody(rawResponse.status, rawResponse.body) };
       }
       return rawResponse;
     }
-    if (authz.routeKind === 'scoped_write' && rawResponse.status >= 400 && dev.allowedProjects !== undefined) {
+    if (authz.routeKind === 'scoped_write' && !isSuccessStatus(rawResponse.status) && dev.allowedProjects !== undefined) {
       return { ...rawResponse, body: sanitizeRestrictedErrorBody(rawResponse.status, rawResponse.body) };
     }
     return rawResponse;
@@ -865,19 +873,15 @@ export class HostOutboundBridge {
   }
 
   private async handleRevokeChannelAck(channelId: string, resetId?: string): Promise<void> {
-    if (resetId) {
-      this.unackedResetAttempts.delete(`${channelId}:${resetId}`);
-      await this.options.store.clearPendingChannelResetAsync(channelId, { resetId }).catch(() => undefined);
-    } else {
-      const pending = this.lastObservedState.pendingChannelResets?.[channelId];
-      if (pending) {
-        this.unackedResetAttempts.delete(`${channelId}:${pending.resetId}`);
-        await this.options.store
-          .clearPendingChannelResetAsync(channelId, { resetId: pending.resetId })
-          .catch(() => undefined);
-      }
+    const trimmed = resetId?.trim();
+    if (!trimmed) return;
+    const cleared = await this.options.store
+      .clearPendingChannelResetAsync(channelId, { resetId: trimmed })
+      .catch(() => false);
+    if (cleared) {
+      this.unackedResetAttempts.delete(`${channelId}:${trimmed}`);
+      await this.reconcileState().catch(() => undefined);
     }
-    await this.reconcileState().catch(() => undefined);
   }
 
   private async handleMessage(raw: string): Promise<void> {
@@ -888,7 +892,6 @@ export class HostOutboundBridge {
       return;
     }
     if (parsed.type === 'welcome') {
-      this.unackedResetAttempts.clear();
       await this.reconcileState().catch(() => undefined);
       this.connectedPromiseResolve?.();
       this.connectedPromiseResolve = null;
@@ -1261,8 +1264,15 @@ export class HostOutboundBridge {
       const coordinator = this.webPushCoordinatorForCleanup();
       coordinator.recordRevocation(deviceId, revokedKeyEpoch);
       await coordinator.removeSubscriptionsUpToEpoch(deviceId, revokedKeyEpoch);
-      await this.options.store.clearPendingWebPushPurgeAsync(deviceId, revokedKeyEpoch).catch(() => undefined);
-      return { webpushCleanupOk: true, webpushCleanupPending: false };
+    } catch {
+      return { webpushCleanupOk: false, webpushCleanupPending: true };
+    }
+    try {
+      const clearStatus = await this.options.store.clearPendingWebPushPurgeStatusAsync(deviceId, revokedKeyEpoch);
+      return {
+        webpushCleanupOk: true,
+        webpushCleanupPending: clearStatus === 'superseded',
+      };
     } catch {
       return { webpushCleanupOk: false, webpushCleanupPending: true };
     }

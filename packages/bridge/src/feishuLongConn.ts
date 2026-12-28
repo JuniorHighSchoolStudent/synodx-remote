@@ -21,10 +21,7 @@ import { isProjectAllowed, RPC_SCHEMA, type RpcRequestEnvelope, type RpcResponse
 import { WebSocket } from 'ws';
 import {
   AuthoritativeHostStateMonitor,
-  cloneBridgeState,
-  effectiveHostKeyEpoch,
   validateBridgeState,
-  validateStateTransition,
   type HostBridgeState,
 } from './hostStore.js';
 import type { LoopbackSynodxClient } from './localClient.js';
@@ -131,7 +128,6 @@ export class FeishuLongConnClient {
   private readonly assembler: FeishuChunkAssembler;
   private readonly deduper: BoundedEventDeduper;
   private readonly stateMonitor: AuthoritativeHostStateMonitor;
-  private customHighWaterState: HostBridgeState | null = null;
   private readonly pendingLifecycles = new Map<string, CallbackLifecycle>();
   private readonly settledMessageIds = new Map<string, number>();
   private readonly activePromises = new Set<Promise<void>>();
@@ -168,26 +164,15 @@ export class FeishuLongConnClient {
       });
   }
 
+  get authoritativeStateMonitor(): AuthoritativeHostStateMonitor {
+    return this.stateMonitor;
+  }
+
   private async readVerifiedAuthoritativeState(): Promise<HostBridgeState | null> {
     if (this.options.readAuthoritativeState) {
       const candidate = await this.options.readAuthoritativeState();
-      if (!candidate) return null;
-      const validated = validateBridgeState(candidate);
-      if (validated.hostId !== this.options.hostId) return null;
-      if (this.customHighWaterState === null) {
-        if (
-          effectiveHostKeyEpoch(validated) === 1 &&
-          validated.hostKeyPair.publicKey !== this.options.hostPublicKey
-        ) {
-          return null;
-        }
-        if (!validateStateTransition(validated, validated).ok) return null;
-        this.customHighWaterState = cloneBridgeState(validated);
-        return cloneBridgeState(validated);
-      }
-      if (!validateStateTransition(this.customHighWaterState, validated).ok) return null;
-      this.customHighWaterState = cloneBridgeState(validated);
-      return cloneBridgeState(validated);
+      const evaluated = this.stateMonitor.evaluateCandidate(candidate);
+      return evaluated.ok ? evaluated.state : null;
     }
     const auth = await this.stateMonitor.read();
     return auth.ok ? auth.state : null;

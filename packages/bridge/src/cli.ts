@@ -439,13 +439,18 @@ export async function createBridgeDaemonFromEnv(
       lookupFn: args.webPushLookupFn,
     } : undefined,
   });
-  const effectiveFeishuOpts = args.feishuLongConnOptions ?? resolveFeishuLongConnEnv(env, {
-    stateDir: args.stateDir,
-    store,
-    localClient,
-    sseProjectId: args.sseProjectId,
-    stateMonitor,
-  });
+  const effectiveFeishuOpts = args.feishuLongConnOptions
+    ? {
+        ...args.feishuLongConnOptions,
+        stateMonitor: args.feishuLongConnOptions.stateMonitor ?? stateMonitor,
+      }
+    : resolveFeishuLongConnEnv(env, {
+        stateDir: args.stateDir,
+        store,
+        localClient,
+        sseProjectId: args.sseProjectId,
+        stateMonitor,
+      });
   const feishuLongConn = effectiveFeishuOpts
     ? new FeishuLongConnClient(effectiveFeishuOpts)
     : undefined;

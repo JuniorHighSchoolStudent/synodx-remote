@@ -47,7 +47,6 @@ import {
   type RpcEventEnvelope,
   type RpcRequestEnvelope,
   type RpcResponseEnvelope,
-  type WeComUserIdBinding,
   type WebPushSubscriptionInput,
 } from '@synodx/protocol';
 import {
@@ -67,6 +66,7 @@ import {
   type FeishuOpenIdBinding,
   type FeishuPbFrame,
   type NotifierChannel,
+  type WeComUserIdBinding,
 } from '@synodx/notifier';
 import { createBlindRelayServer, type BlindRelayInstance } from '../../relay/src/index.js';
 import { WebSocket, WebSocketServer } from 'ws';
@@ -1853,7 +1853,7 @@ const bridges: HostOutboundBridge[] = [];
     await waitFor(() => repaired);
     await new Promise((r) => setTimeout(r, 80));
     expect(repaired).toBe(true);
-    expect(repairOut?.key_epoch).toBe(2);
+    expect((repairOut as CliPairOutput | null)?.key_epoch).toBe(2);
     // S7 dispatch-time re-check aborts stale epoch-1 RPC before Core is even called.
     expect(seenAuth).toEqual([]);
     expect(rawFrames.length).toBe(0);
@@ -7630,7 +7630,7 @@ describe('WP-S7-3: canonical state transitions, key rotation, RBAC/viewer oracle
     await store.rotateDeviceKeyEpochAsync('dev-a');
     expect(store.pendingWebPushPurges['dev-a']).toBe(1);
     const purged = await coordinator.reconcilePendingPurges(store, readAuth);
-    expect(purged).toEqual({ purged: 1, cleared: 1 });
+    expect(purged).toEqual({ purged: 1, cleared: 1, pending: 0, failed: 0 });
     expect(store.pendingWebPushPurges['dev-a']).toBeUndefined();
 
     // Realtime broadcastEvent scoping & viewer redaction
@@ -7827,5 +7827,523 @@ describe('WP-S7-3: canonical state transitions, key rotation, RBAC/viewer oracle
     const deniedRes = await handler.handleRequest(buildReq('task-deny', 'proj-other'));
     expect(deniedRes.status).toBe(403);
     expect(rpcs).toHaveLength(1);
+  });
+});
+
+
+describe('WP-S7-3 R2 regressions (R2-01..R2-08)', () => {
+  const cleanups: Array<() => Promise<void> | void> = [];
+
+  afterEach(async () => {
+    for (const fn of cleanups.splice(0).reverse()) {
+      await fn();
+    }
+  });
+
+  function makeDir(prefix = 'synodx-s7-r2-'): string {
+    const dir = mkdtempSync(path.join(os.tmpdir(), prefix));
+    cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+    return dir;
+  }
+
+  function makeUaKeys() {
+    const ecdh = createECDH('prime256v1');
+    ecdh.generateKeys();
+    return {
+      p256dh: toBase64Url(ecdh.getPublicKey()),
+      auth: toBase64Url(randomBytes(16)),
+    };
+  }
+
+  async function startMultiSessionFakeRelay() {
+    const wss = new WebSocketServer({ port: 0, host: '127.0.0.1' });
+    await new Promise<void>((r) => wss.once('listening', () => r()));
+    cleanups.push(() => new Promise<void>((r) => wss.close(() => r())));
+    const fromHost: Array<Record<string, unknown>> = [];
+    const waiters: Array<(msg: Record<string, unknown>) => void> = [];
+    const hostSockets: WebSocket[] = [];
+    const sessionWaiters: Array<(ws: WebSocket) => void> = [];
+    wss.on('connection', (ws) => {
+      hostSockets.push(ws);
+      const sw = sessionWaiters.shift();
+      if (sw) sw(ws);
+      ws.send(JSON.stringify({
+        type: 'welcome', role: 'host', host_id: 'host-r2',
+        host_online: true, max_frame_bytes: 262144, server_time: Date.now(),
+      }));
+      ws.on('message', (data) => {
+        const msg = JSON.parse(data.toString('utf-8')) as Record<string, unknown>;
+        if (msg.type === 'ping') return;
+        const w = waiters.shift();
+        if (w) w(msg);
+        else fromHost.push(msg);
+      });
+    });
+    const port = (wss.address() as AddressInfo).port;
+    return {
+      wsUrl: `ws://127.0.0.1:${port}`,
+      waitNextHostSocket: (idx: number): Promise<WebSocket> => {
+        if (hostSockets[idx]) return Promise.resolve(hostSockets[idx]!);
+        return new Promise((resolve) => sessionWaiters.push(resolve));
+      },
+      sendToLatestHost: (frame: Record<string, unknown>) => {
+        hostSockets[hostSockets.length - 1]?.send(JSON.stringify(frame));
+      },
+      closeLatestHost: () => {
+        hostSockets[hostSockets.length - 1]?.close();
+      },
+      nextFromHost: (): Promise<Record<string, unknown>> => {
+        const queued = fromHost.shift();
+        if (queued) return Promise.resolve(queued);
+        return new Promise((resolve) => waiters.push(resolve));
+      },
+      drainFromHost: () => fromHost.splice(0),
+    };
+  }
+
+  it('R2-01: pendingChannelResets clears ONLY on matching reset_id ACK or higher-epoch E2EE frame (never on missing reset_id ACK or re-pair)', async () => {
+    const dir = makeDir();
+    const store = await HostBridgeStore.open(dir, 'host-r2');
+    const keys1 = await generateX25519KeyPair();
+    const keys2 = await generateX25519KeyPair();
+    store.registerDevice({ deviceId: 'dev-1', deviceToken: 'tok-1', clientPublicKey: keys1.publicKey, role: 'owner' });
+    const rot = await store.rotateDeviceKeyEpochAsync('dev-1');
+    const resetId = rot.pendingReset.resetId;
+    expect(store.pendingChannelResets['dev-1']?.resetId).toBe(resetId);
+
+    // Re-pairing dev-1 to epoch 3 MUST NOT delete the pending channel reset!
+    const repaired = await store.registerDeviceAsync({
+      deviceId: 'dev-1', deviceToken: 'tok-2', clientPublicKey: keys2.publicKey, role: 'owner',
+    });
+    expect(repaired.keyEpoch).toBe(3);
+    expect(store.pendingChannelResets['dev-1']?.resetId).toBe(resetId);
+
+    const fakeRelay = await startMultiSessionFakeRelay();
+    const bridge = new HostOutboundBridge({
+      relayWsUrl: fakeRelay.wsUrl,
+      relayHostSecret: HOST_SECRET,
+      localSynodxUrl: 'http://127.0.0.1:8765',
+      store: await HostBridgeStore.openExisting(dir, 'host-r2'),
+    });
+    cleanups.push(() => bridge.stop());
+    await bridge.start();
+    await fakeRelay.waitNextHostSocket(0);
+    expect((await fakeRelay.nextFromHost()).type).toBe('revoke_channel');
+    // Let initial async WebPush purge settle before asserting revision stability on ignored ACKs.
+    await waitFor(() => store.pendingWebPushPurges['dev-1'] === undefined);
+
+    // ACK without reset_id -> MUST NOT clear pending reset or bump revision
+    const revBeforeNoIdAck = store.snapshot().revision!;
+    fakeRelay.sendToLatestHost({ type: 'revoke_channel_ack', host_id: 'host-r2', channel_id: 'dev-1' });
+    await new Promise((r) => setTimeout(r, 40));
+    expect(store.pendingChannelResets['dev-1']?.resetId).toBe(resetId);
+    expect(store.snapshot().revision).toBe(revBeforeNoIdAck);
+
+    // ACK with wrong reset_id -> MUST NOT clear
+    fakeRelay.sendToLatestHost({ type: 'revoke_channel_ack', host_id: 'host-r2', channel_id: 'dev-1', reset_id: 'wrong-id' });
+    await new Promise((r) => setTimeout(r, 40));
+    expect(store.pendingChannelResets['dev-1']?.resetId).toBe(resetId);
+    expect(store.snapshot().revision).toBe(revBeforeNoIdAck);
+
+    // ACK with exact matching reset_id -> clears AND bumps revision!
+    fakeRelay.sendToLatestHost({ type: 'revoke_channel_ack', host_id: 'host-r2', channel_id: 'dev-1', reset_id: resetId });
+    await waitFor(() => store.pendingChannelResets['dev-1'] === undefined);
+    expect(store.snapshot().revision).toBe(revBeforeNoIdAck + 1);
+
+    // Rotate again to epoch 4 -> let WebPush purge settle -> open authenticated epoch-4 E2EE frame -> clears AND bumps revision!
+    await store.rotateDeviceKeyEpochAsync('dev-1');
+    await bridge.reconcileState();
+    await waitFor(() => store.pendingWebPushPurges['dev-1'] === undefined);
+    const revBeforeFrame = store.snapshot().revision!;
+    expect(store.pendingChannelResets['dev-1']?.upToKeyEpoch).toBe(3);
+    const clientE2ee = await deriveE2eeSession({
+      hostId: 'host-r2', channelId: 'dev-1', role: 'client',
+      localPrivateKeyPkcs8: keys2.privateKeyPkcs8, peerPublicKey: store.hostPublicKey, keyEpoch: 4,
+    });
+    fakeRelay.sendToLatestHost((await clientE2ee.seal({
+      schema: RPC_SCHEMA, kind: 'req', req_id: 'r2-01-e4', method: 'GET', path: REMOTE_SESSION_PATH,
+    })) as unknown as Record<string, unknown>);
+    await waitFor(() => store.pendingChannelResets['dev-1'] === undefined);
+    expect(store.snapshot().revision).toBe(revBeforeFrame + 1);
+  });
+
+  it('R2-02: non-200 2xx statuses (201/202/204) enforce scope provenance, /projects filter, and viewer projection fail-closed', async () => {
+    let projectsStatus = 201;
+    let projectsBody: unknown = {
+      ok: true,
+      schema: 'synodx-projects-list/2',
+      revision: 1,
+      project_scope: { mode: 'all', project_ids: ['proj-a', 'proj-b'], restricted: false },
+      viewer_redacted: false,
+      data: {
+        projects: [
+          { project_id: 'proj-a', display_name: 'A', mode: 'active', healthy: true, is_primary: true, target_root: '/secret/a', config_path: '/a.toml' },
+          { project_id: 'proj-b', display_name: 'B', mode: 'active', healthy: true, is_primary: false, target_root: '/secret/b', config_path: '/b.toml' },
+        ],
+        total: 2,
+        active_project_id: 'proj-a',
+      },
+      empty_state: null,
+    };
+    let feedStatus = 202;
+    let feedBody: unknown = {
+      schema: MOBILE_FEED_SCHEMA, host_id: 'host-2xx', project_id: 'proj-a',
+      dispatch_state: 'idle', inbox_revision: 1,
+      pending_approvals: [{ id: 'h1', kind: 'help_request', title: 'Secret', summary: 'Leak', status: 'open', expected_revision: 1 }],
+      active_tasks: [], latest_cursor: 'ep:1',
+    };
+    let turnsStatus = 204;
+    let turnsBody: unknown = null;
+    const core = await startMockCore((req, res) => {
+      if (req.url?.startsWith('/api/v1/projects')) {
+        res.writeHead(projectsStatus, { 'Content-Type': 'application/json' });
+        res.end(projectsBody === null ? '' : JSON.stringify(projectsBody));
+        return true;
+      }
+      if (req.url?.startsWith('/api/v1/mobile/feed')) {
+        res.writeHead(feedStatus, { 'Content-Type': 'application/json' });
+        res.end(feedBody === null ? '' : JSON.stringify(feedBody));
+        return true;
+      }
+      if (req.url?.startsWith('/api/v1/turns')) {
+        res.writeHead(turnsStatus, { 'Content-Type': 'application/json' });
+        res.end(turnsBody === null ? '' : JSON.stringify(turnsBody));
+        return true;
+      }
+      return false;
+    });
+    cleanups.push(() => new Promise<void>((r) => core.server.close(() => r())));
+
+    const dir = makeDir();
+    const relay = createBlindRelayServer({ hostSecret: HOST_SECRET, ticketSecret: TICKET_SECRET });
+    const bound = await relay.listen(0, '127.0.0.1');
+    cleanups.push(() => relay.close());
+    const store = await HostBridgeStore.open(dir, 'host-2xx');
+    const viewerKeys = await generateX25519KeyPair();
+    store.registerDevice({
+      deviceId: 'dev-v', deviceToken: 'tok-v', clientPublicKey: viewerKeys.publicKey,
+      role: 'viewer', allowedProjects: ['proj-a'],
+    });
+    const bridge = new HostOutboundBridge({
+      relayWsUrl: bound.wsUrl, relayHostSecret: HOST_SECRET, localSynodxUrl: core.url, store,
+    });
+    cleanups.push(() => bridge.stop());
+    await bridge.start();
+    const client = await connectE2eeClient(bound.wsUrl, store, 'dev-v', 'viewer', viewerKeys);
+    cleanups.push(() => client.ws.terminate());
+
+    // 201 on /projects -> filtered & viewer-redacted!
+    const p201 = await sendRpc(client.ws, client.session, client.collector, {
+      schema: RPC_SCHEMA, kind: 'req', req_id: 'r2-p201', method: 'GET', path: '/api/v1/projects',
+    });
+    expect(p201.status).toBe(201);
+    expect((p201.body as { viewer_redacted: boolean; data: { projects: Array<{ project_id: string; target_root: unknown }> } }))
+      .toMatchObject({ viewer_redacted: true });
+    expect((p201.body as { data: { projects: Array<{ project_id: string; target_root: unknown }> } }).data.projects)
+      .toEqual([{ project_id: 'proj-a', display_name: 'A', mode: 'active', healthy: true, is_primary: true, target_root: null, config_path: null }]);
+
+    // 202 on /mobile/feed -> scoped & viewer-projected!
+    const f202 = await sendRpc(client.ws, client.session, client.collector, {
+      schema: RPC_SCHEMA, kind: 'req', req_id: 'r2-f202', method: 'GET', path: '/api/v1/mobile/feed', query: { project: 'proj-a' },
+    });
+    expect(f202.status).toBe(202);
+    expect(f202.body).toMatchObject({ viewer: true, redacted: true });
+
+    // 202 on /mobile/feed with wrong project_id -> fail-closed 403 project_scope_forbidden!
+    feedBody = { ...(feedBody as Record<string, unknown>), project_id: 'proj-b' };
+    expect(await sendRpc(client.ws, client.session, client.collector, {
+      schema: RPC_SCHEMA, kind: 'req', req_id: 'r2-f202-bad', method: 'GET', path: '/api/v1/mobile/feed', query: { project: 'proj-a' },
+    })).toMatchObject({ status: 403, body: { error: 'project_scope_forbidden' } });
+
+    // 204 null body on /turns (restricted viewer) -> fail-closed 403 project_scope_forbidden (provenance fails on null)!
+    expect(await sendRpc(client.ws, client.session, client.collector, {
+      schema: RPC_SCHEMA, kind: 'req', req_id: 'r2-t204', method: 'GET', path: '/api/v1/turns', query: { project: 'proj-a' },
+    })).toMatchObject({ status: 403, body: { error: 'project_scope_forbidden' } });
+
+    // 204 null body on /projects for unrestricted viewer -> fail-closed 502 viewer_projection_failed!
+    await store.updateDeviceAccessAsync('dev-v', { clearAllowedProjects: true });
+    projectsStatus = 204;
+    projectsBody = null;
+    expect(await sendRpc(client.ws, client.session, client.collector, {
+      schema: RPC_SCHEMA, kind: 'req', req_id: 'r2-p204', method: 'GET', path: '/api/v1/projects',
+    })).toMatchObject({ status: 502, body: { error: 'viewer_projection_failed' } });
+  });
+
+  it('R2-03: createBridgeDaemonFromEnv shares the exact single AuthoritativeHostStateMonitor across bridge, WeCom, and BOTH env and explicit Feishu configs', async () => {
+    const dir = makeDir();
+    const store = await HostBridgeStore.open(dir, 'host-mon-share');
+    const localClient = new LoopbackSynodxClient('http://127.0.0.1:8765');
+    const aesKey = Buffer.alloc(32, 9).toString('base64').replace(/=+$/, '');
+    const env: NodeJS.ProcessEnv = {
+      FEISHU_APP_ID: 'cli_a',
+      FEISHU_APP_SECRET: 'sec_a',
+      FEISHU_OPENID_BINDINGS_JSON: JSON.stringify([{ openId: 'ou_1', deviceId: 'dev-1', role: 'owner' }]),
+      WECOM_CORP_ID: 'ww-corp',
+      WECOM_CALLBACK_TOKEN: 'wc-tok',
+      WECOM_ENCODING_AES_KEY: aesKey,
+      WECOM_USERID_BINDINGS_JSON: JSON.stringify([{ userId: 'u1', deviceId: 'dev-1', role: 'owner' }]),
+    };
+
+    // 1. Default env Feishu path
+    const daemonEnv = await createBridgeDaemonFromEnv({
+      env,
+      stateDir: dir,
+      explicitHostId: 'host-mon-share',
+      localSynodxUrl: 'http://127.0.0.1:8765',
+      relayWsUrl: 'ws://127.0.0.1:9/ws',
+      relayHostSecret: HOST_SECRET,
+    });
+    expect(daemonEnv.bridge.authoritativeStateMonitor).toBe(daemonEnv.stateMonitor);
+    expect(daemonEnv.feishuLongConn?.authoritativeStateMonitor).toBe(daemonEnv.stateMonitor);
+    expect(daemonEnv.wecomCallbackHandler?.authoritativeStateMonitor).toBe(daemonEnv.stateMonitor);
+
+    // 2. Explicit feishuLongConnOptions path (without its own stateMonitor)
+    const daemonExplicit = await createBridgeDaemonFromEnv({
+      env: {},
+      stateDir: dir,
+      explicitHostId: 'host-mon-share',
+      localSynodxUrl: 'http://127.0.0.1:8765',
+      relayWsUrl: 'ws://127.0.0.1:9/ws',
+      relayHostSecret: HOST_SECRET,
+      feishuLongConnOptions: {
+        appId: 'cli_exp',
+        appSecret: 'sec_exp',
+        hostId: store.hostId,
+        hostPublicKey: store.hostPublicKey,
+        stateFilePath: store.stateFilePath,
+        localClient,
+        bindings: [{ openId: 'ou_2', deviceId: 'dev-1', role: 'owner' }],
+      },
+    });
+    expect(daemonExplicit.bridge.authoritativeStateMonitor).toBe(daemonExplicit.stateMonitor);
+    expect(daemonExplicit.feishuLongConn?.authoritativeStateMonitor).toBe(daemonExplicit.stateMonitor);
+  });
+
+  it('R2-04: unackedResetAttempts is capped at 3 across a single WS session (even with duplicate welcome frames) and resets only on reconnect', async () => {
+    const dir = makeDir();
+    const store = await HostBridgeStore.open(dir, 'host-r2');
+    const keys = await generateX25519KeyPair();
+    store.registerDevice({ deviceId: 'dev-1', deviceToken: 'tok-1', clientPublicKey: keys.publicKey, role: 'owner' });
+    await store.rotateDeviceKeyEpochAsync('dev-1');
+
+    const fakeRelay = await startMultiSessionFakeRelay();
+    const bridge = new HostOutboundBridge({
+      relayWsUrl: fakeRelay.wsUrl,
+      relayHostSecret: HOST_SECRET,
+      localSynodxUrl: 'http://127.0.0.1:8765',
+      initialBackoffMs: 25,
+      maxBackoffMs: 50,
+      store: await HostBridgeStore.openExisting(dir, 'host-r2'),
+    });
+    cleanups.push(() => bridge.stop());
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    try {
+      await bridge.start();
+      await fakeRelay.waitNextHostSocket(0);
+      expect((await fakeRelay.nextFromHost()).type).toBe('revoke_channel'); // attempt 1 (welcome)
+      await bridge.reconcileState(); // attempt 2
+      expect((await fakeRelay.nextFromHost()).type).toBe('revoke_channel');
+      // Duplicate welcome inside the SAME WS session MUST NOT reset the 3-attempt counter!
+      fakeRelay.sendToLatestHost({
+        type: 'welcome', role: 'host', host_id: 'host-r2',
+        host_online: true, max_frame_bytes: 262144, server_time: Date.now(),
+      });
+      expect((await fakeRelay.nextFromHost()).type).toBe('revoke_channel'); // attempt 3 (cap reached!)
+      // Subsequent welcome or reconcile in same session emits ZERO additional revoke_channel frames
+      fakeRelay.sendToLatestHost({
+        type: 'welcome', role: 'host', host_id: 'host-r2',
+        host_online: true, max_frame_bytes: 262144, server_time: Date.now(),
+      });
+      await bridge.reconcileState();
+      await new Promise((r) => setTimeout(r, 40));
+      expect(fakeRelay.drainFromHost().filter((m) => m.type === 'revoke_channel')).toHaveLength(0);
+
+      // Reconnecting (new WS session) resets the counter and flushes again!
+      fakeRelay.closeLatestHost();
+      await fakeRelay.waitNextHostSocket(1);
+      expect((await fakeRelay.nextFromHost()).type).toBe('revoke_channel');
+    } finally {
+      warnSpy.mockRestore();
+    }
+  });
+
+  it('R2-05: WebPush cleanup receipt accurately distinguishes cleared vs superseded (pending: true) vs failed (ok: false, pending: true)', async () => {
+    const dir = makeDir();
+    const store = await HostBridgeStore.open(dir, 'host-wp-rec');
+    const keys = await generateX25519KeyPair();
+    store.registerDevice({ deviceId: 'dev-1', deviceToken: 'tok-1', clientPublicKey: keys.publicKey, role: 'owner' });
+    const coordinator = new WebPushSubscriptionCoordinator(dir);
+    const monitor = new AuthoritativeHostStateMonitor({
+      stateFilePath: store.stateFilePath, expectedHostId: 'host-wp-rec', initialState: store.snapshot(),
+    });
+    const ua = makeUaKeys();
+    await coordinator.upsertSubscription(
+      { deviceId: 'dev-1', clientPublicKey: keys.publicKey, keyEpoch: 1 },
+      { endpoint: 'http://127.0.0.1/push/r2-05', keys: ua },
+      () => monitor.read(),
+    );
+
+    // Case 1: cleared cleanly
+    const resCleared = await revokeDeviceAndCleanupWebPush({ store, deviceId: 'dev-1', coordinator, stateDir: dir });
+    expect(resCleared).toMatchObject({ revoked: true, webpushCleanupOk: true, webpushCleanupPending: false });
+
+    // Case 2: superseded by newer pendingWebPushPurges epoch during purge -> ok: true, pending: true!
+    const keys2 = await generateX25519KeyPair();
+    await store.registerDeviceAsync({ deviceId: 'dev-2', deviceToken: 'tok-2', clientPublicKey: keys2.publicKey, role: 'owner' });
+    const supersededStore = {
+      revokeDeviceWithEpochAsync: (id: string) => store.revokeDeviceWithEpochAsync(id),
+      clearPendingWebPushPurgeStatusAsync: async () => 'superseded' as const,
+    };
+    const resSuperseded = await revokeDeviceAndCleanupWebPush({
+      store: supersededStore, deviceId: 'dev-2', coordinator, stateDir: dir,
+    });
+    expect(resSuperseded).toMatchObject({ revoked: true, webpushCleanupOk: true, webpushCleanupPending: true });
+
+    // Case 3: clearPendingWebPushPurgeStatusAsync throws -> ok: false, pending: true!
+    const keys3 = await generateX25519KeyPair();
+    await store.registerDeviceAsync({ deviceId: 'dev-3', deviceToken: 'tok-3', clientPublicKey: keys3.publicKey, role: 'owner' });
+    const failingClearStore = {
+      revokeDeviceWithEpochAsync: (id: string) => store.revokeDeviceWithEpochAsync(id),
+      clearPendingWebPushPurgeStatusAsync: async () => { throw new Error('disk_lock_failed'); },
+    };
+    const resFailed = await revokeDeviceAndCleanupWebPush({
+      store: failingClearStore, deviceId: 'dev-3', coordinator, stateDir: dir,
+    });
+    expect(resFailed).toMatchObject({ revoked: true, webpushCleanupOk: false, webpushCleanupPending: true });
+  });
+
+  it('R2-06: beforeDispatchHook access loss aborts before calling Core (coreCalls === 0)', async () => {
+    let coreCalls = 0;
+    const core = await startMockCore((_req, res) => {
+      coreCalls += 1;
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true }));
+      return true;
+    });
+    cleanups.push(() => new Promise<void>((r) => core.server.close(() => r())));
+    const dir = makeDir();
+    const relay = createBlindRelayServer({ hostSecret: HOST_SECRET, ticketSecret: TICKET_SECRET });
+    const bound = await relay.listen(0, '127.0.0.1');
+    cleanups.push(() => relay.close());
+    const store = await HostBridgeStore.open(dir, 'host-disp');
+    const keys = await generateX25519KeyPair();
+    store.registerDevice({
+      deviceId: 'dev-d', deviceToken: 'tok-d', clientPublicKey: keys.publicKey,
+      role: 'owner', allowedProjects: ['proj-a'],
+    });
+    const bridge = new HostOutboundBridge({
+      relayWsUrl: bound.wsUrl,
+      relayHostSecret: HOST_SECRET,
+      localSynodxUrl: core.url,
+      store,
+      beforeDispatchHook: async () => {
+        await store.updateDeviceAccessAsync('dev-d', { role: 'viewer' });
+      },
+    });
+    cleanups.push(() => bridge.stop());
+    await bridge.start();
+    const client = await connectE2eeClient(bound.wsUrl, store, 'dev-d', 'owner', keys);
+    cleanups.push(() => client.ws.terminate());
+
+    const res = await sendRpc(client.ws, client.session, client.collector, {
+      schema: RPC_SCHEMA, kind: 'req', req_id: 'r2-06', method: 'POST',
+      path: '/api/v1/intents', query: { project: 'proj-a' }, body: { intent_type: 'resolve_help_request' },
+    });
+    expect(res).toMatchObject({ status: 403, body: { error: 'access_revoked_or_changed' } });
+    expect(coreCalls).toBe(0);
+  });
+
+  it('R2-07: /remote/ticket/renew mid-flight Phase C access change regenerates response & ticket matching current role/scope/revision', async () => {
+    const dir = makeDir();
+    const relay = createBlindRelayServer({ hostSecret: HOST_SECRET, ticketSecret: TICKET_SECRET });
+    const bound = await relay.listen(0, '127.0.0.1');
+    cleanups.push(() => relay.close());
+    const store = await HostBridgeStore.open(dir, 'host-renew-c');
+    const keys = await generateX25519KeyPair();
+    store.registerDevice({
+      deviceId: 'dev-r', deviceToken: 'tok-r', clientPublicKey: keys.publicKey,
+      role: 'owner', allowedProjects: ['proj-a', 'proj-b'],
+    });
+    let mutated = false;
+    const bridge = new HostOutboundBridge({
+      relayWsUrl: bound.wsUrl,
+      relayHostSecret: HOST_SECRET,
+      relayTicketSecret: TICKET_SECRET,
+      localSynodxUrl: 'http://127.0.0.1:8765',
+      store,
+      beforePhaseCHook: async (rpc) => {
+        if (!mutated && rpc.path === REMOTE_TICKET_RENEW_PATH) {
+          mutated = true;
+          await store.updateDeviceAccessAsync('dev-r', { role: 'viewer', allowedProjects: ['proj-b'] });
+        }
+      },
+    });
+    cleanups.push(() => bridge.stop());
+    await bridge.start();
+    const client = await connectE2eeClient(bound.wsUrl, store, 'dev-r', 'owner', keys);
+    cleanups.push(() => client.ws.terminate());
+
+    const res = await sendRpc(client.ws, client.session, client.collector, {
+      schema: RPC_SCHEMA, kind: 'req', req_id: 'r2-07', method: 'POST',
+      path: REMOTE_TICKET_RENEW_PATH, body: { requested_ttl_sec: 1800 },
+    });
+    expect(res.status).toBe(200);
+    const body = res.body as RemoteTicketRenewResponse;
+    expect(body).toMatchObject({
+      ok: true,
+      role: 'viewer',
+      allowed_projects: ['proj-b'],
+      access_revision: store.revision,
+      issued_ttl_sec: 1800,
+    });
+    const verified = await verifyRelayTicket(TICKET_SECRET, body.relay_ticket);
+    expect(verified.role).toBe('viewer');
+    expect(verified.key_epoch).toBe(1);
+  });
+
+  it('R2-08: mint-ticket after rotate-host-key exports ticket and bundle matching rotated key_epoch and host_key_epoch', async () => {
+    const dir = makeDir();
+    const keys = await generateX25519KeyPair();
+    const env: NodeJS.ProcessEnv = {
+      BRIDGE_STATE_DIR: dir,
+      RELAY_WS_URL: 'wss://relay.example.test/ws',
+      PWA_BASE_URL: 'https://pwa.example.test/app',
+      RELAY_TICKET_SECRET: TICKET_SECRET,
+      SYNODX_DEVICE_TOKEN: 'tok-mt',
+    };
+    const pair = await runBridgeCliCommand([
+      'pair', '--device-id', 'dev-mt', '--client-pubkey', keys.publicKey, '--state-dir', dir, '--host-id', 'host-mt',
+    ], env);
+    expect(pair.exitCode).toBe(0);
+
+    const rot = await runBridgeCliCommand(['rotate-host-key', '--no-bundles', '--state-dir', dir], env);
+    expect(rot.exitCode).toBe(0);
+    const rotOut = JSON.parse(rot.stdout) as { host_pubkey: string; host_key_epoch: number };
+    expect(rotOut.host_key_epoch).toBe(2);
+
+    const mint = await runBridgeCliCommand([
+      'mint-ticket', '--device-id', 'dev-mt', '--ttl-sec', '7200', '--state-dir', dir,
+    ], env);
+    expect(mint.exitCode).toBe(0);
+    const mintOut = JSON.parse(mint.stdout) as {
+      ok: boolean; key_epoch: number; host_key_epoch: number; host_pubkey: string; pairing_fragment: string;
+    };
+    expect(mintOut).toMatchObject({
+      ok: true,
+      key_epoch: 2,
+      host_key_epoch: 2,
+      host_pubkey: rotOut.host_pubkey,
+    });
+    const parsed = parsePairingInput(mintOut.pairing_fragment);
+    expect(parsed.ok).toBe(true);
+    if (parsed.ok) {
+      expect(parsed.bundle.key_epoch).toBe(2);
+      expect(parsed.bundle.host_key_epoch).toBe(2);
+      expect(parsed.bundle.host_pubkey).toBe(rotOut.host_pubkey);
+      const verified = await verifyRelayTicket(TICKET_SECRET, parsed.bundle.relay_ticket);
+      expect(verified.key_epoch).toBe(2);
+      expect(verified.host_id).toBe('host-mt');
+      expect(verified.device_id).toBe('dev-mt');
+    }
   });
 });
