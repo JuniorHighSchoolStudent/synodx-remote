@@ -379,17 +379,78 @@ function buildOwnerRecord(
   };
 }
 
-async function compensateFailedTakeover(
-  args: EnableWebPushArgs,
-  active: PushSubscriptionLike | null,
+function isInvalidStateError(err: unknown): boolean {
+  if (err instanceof Error && err.name === 'InvalidStateError') return true;
+  return (err as { name?: unknown } | null)?.name === 'InvalidStateError';
+}
+
+function subscribeWithVapid(
+  registration: PushRegistrationLike,
+  vapidBytes: Uint8Array,
+): Promise<PushSubscriptionLike> {
+  return registration.pushManager.subscribe({
+    userVisibleOnly: true, applicationServerKey: vapidBytes,
+  });
+}
+
+function clearOwnerWhenExistingGone(
   initialOwner: WebPushOwnerRecord | null,
-): Promise<void> {
-  const timeoutMs = args.oldHostCleanupTimeoutMs ?? 1500;
-  if (active) {
-    await runBounded(postUnsubscribe(args.transport, active.endpoint), timeoutMs);
-    await safeUnsubscribe(active);
+  existing: PushSubscriptionLike | null,
+  existingUnsubscribed: boolean,
+  storage: EnableWebPushArgs['storage'],
+): void {
+  if (initialOwner && (existing === null || existingUnsubscribed)) {
+    clearWebPushOwnerIfMatching(initialOwner, storage);
   }
-  if (initialOwner) clearWebPushOwnerIfMatching(initialOwner, args.storage);
+}
+
+async function rollbackTakeover(
+  args: EnableWebPushArgs,
+  active: PushSubscriptionLike,
+  existing: PushSubscriptionLike | null,
+  existingUnsubscribed: boolean,
+  initialOwner: WebPushOwnerRecord | null,
+  timeoutMs: number,
+  error: 'operation_aborted' | 'subscribe_failed' | 'owner_persist_failed',
+): Promise<EnableWebPushResult> {
+  const created = active !== existing ? active : null;
+  if (created) {
+    await runBounded(postUnsubscribe(args.transport, created.endpoint), timeoutMs);
+    await safeUnsubscribe(created);
+  }
+  clearOwnerWhenExistingGone(initialOwner, existing, existingUnsubscribed, args.storage);
+  return { ok: false, error };
+}
+
+async function acquireTakeoverSubscription(
+  registration: PushRegistrationLike,
+  existing: PushSubscriptionLike | null,
+  initialOwner: WebPushOwnerRecord | null,
+  vapidBytes: Uint8Array,
+  canMutate: () => boolean,
+  storage: EnableWebPushArgs['storage'],
+): Promise<{ active: PushSubscriptionLike; existingUnsubscribed: boolean } | Extract<EnableWebPushResult, { ok: false }>> {
+  if (!canMutate()) return { ok: false, error: 'operation_aborted' };
+  try {
+    return { active: await subscribeWithVapid(registration, vapidBytes), existingUnsubscribed: false };
+  } catch (err) {
+    if (existing === null || !isInvalidStateError(err)) {
+      clearOwnerWhenExistingGone(initialOwner, existing, false, storage);
+      return { ok: false, error: 'subscribe_failed' };
+    }
+    if (!canMutate()) return { ok: false, error: 'operation_aborted' };
+    await safeUnsubscribe(existing);
+    if (!canMutate()) {
+      clearOwnerWhenExistingGone(initialOwner, existing, true, storage);
+      return { ok: false, error: 'operation_aborted' };
+    }
+    try {
+      return { active: await subscribeWithVapid(registration, vapidBytes), existingUnsubscribed: true };
+    } catch {
+      clearOwnerWhenExistingGone(initialOwner, existing, true, storage);
+      return { ok: false, error: 'subscribe_failed' };
+    }
+  }
 }
 
 async function runTakeoverEnable(
@@ -402,41 +463,27 @@ async function runTakeoverEnable(
   canMutate: () => boolean,
 ): Promise<EnableWebPushResult> {
   const timeoutMs = args.oldHostCleanupTimeoutMs ?? 1500;
-  if (!canMutate()) return { ok: false, error: 'operation_aborted' };
-  if (initialOwner) await runBoundedOldHostCleanup(initialOwner, args.unsubscribeOldHost, timeoutMs);
+  const acquired = await acquireTakeoverSubscription(
+    registration, existing, initialOwner, vapidBytes, canMutate, args.storage,
+  );
+  if ('error' in acquired) return acquired;
+  const { active, existingUnsubscribed } = acquired;
   if (!canMutate()) {
-    await compensateFailedTakeover(args, null, initialOwner);
-    return { ok: false, error: 'operation_aborted' };
-  }
-  await safeUnsubscribe(existing);
-  let active: PushSubscriptionLike;
-  try {
-    if (!canMutate()) {
-      await compensateFailedTakeover(args, null, initialOwner);
-      return { ok: false, error: 'operation_aborted' };
-    }
-    active = await registration.pushManager.subscribe({
-      userVisibleOnly: true, applicationServerKey: vapidBytes,
-    });
-  } catch {
-    await compensateFailedTakeover(args, null, initialOwner);
-    return { ok: false, error: 'subscribe_failed' };
-  }
-  if (!canMutate()) {
-    await compensateFailedTakeover(args, active, initialOwner);
-    return { ok: false, error: 'operation_aborted' };
+    return rollbackTakeover(
+      args, active, existing, existingUnsubscribed, initialOwner, timeoutMs, 'operation_aborted',
+    );
   }
   const posted = await postSubscribe(args.transport, active);
   const mutable = canMutate();
-  if (!posted || !mutable) {
-    await compensateFailedTakeover(args, active, initialOwner);
-    return { ok: false, error: mutable ? 'subscribe_failed' : 'operation_aborted' };
-  }
   const nextOwner = buildOwnerRecord(args, active, publicKey);
-  if (!saveWebPushOwner(nextOwner, args.storage)) {
-    await compensateFailedTakeover(args, active, initialOwner);
-    return { ok: false, error: 'owner_persist_failed' };
+  if (!posted || !mutable || !saveWebPushOwner(nextOwner, args.storage)) {
+    const error = !mutable ? 'operation_aborted' : (!posted ? 'subscribe_failed' : 'owner_persist_failed');
+    return rollbackTakeover(
+      args, active, existing, existingUnsubscribed, initialOwner, timeoutMs, error,
+    );
   }
+  if (initialOwner) await runBoundedOldHostCleanup(initialOwner, args.unsubscribeOldHost, timeoutMs);
+  if (existing && !existingUnsubscribed && active !== existing) await safeUnsubscribe(existing);
   return { ok: true, owner: nextOwner };
 }
 
@@ -458,11 +505,15 @@ async function doEnableWebPushForProfile(args: EnableWebPushArgs): Promise<Enabl
   const existing = await getExistingSubscription(registration);
   if (!canMutate()) return { ok: false, error: 'operation_aborted' };
   const vapidBytes = urlBase64ToUint8Array(publicKey);
+  const existingKey = existing?.options?.applicationServerKey;
+  const keyMatches = existingKey != null
+    ? bytesEqual(existingKey, vapidBytes)
+    : (initialOwner !== null && initialOwner.applicationServerKey === publicKey);
   const alreadyOwned = initialOwner !== null
     && ownerMatchesProfile(initialOwner, args.entryId, args.profile)
     && existing !== null
     && existing.endpoint === initialOwner.endpoint
-    && bytesEqual(existing.options?.applicationServerKey, vapidBytes);
+    && keyMatches;
   if (!alreadyOwned) {
     return runTakeoverEnable(args, registration, initialOwner, existing, publicKey, vapidBytes, canMutate);
   }
@@ -486,8 +537,12 @@ async function doReconcileWebPushOwnerOnLoad(args: ReconcileWebPushOwnerArgs): P
   if (!ownerStillCurrent(args.storage, owner)) return { cleared: false, unsubscribed: false };
   const identityMatch = entry !== undefined && ownerMatchesProfile(owner, entry.id, entry.profile);
   const endpointMatch = existing !== null && existing.endpoint === owner.endpoint;
-  const keyMatch = existing !== null
-    && bytesEqual(existing.options?.applicationServerKey, urlBase64ToUint8Array(owner.applicationServerKey));
+  const existingKey = existing?.options?.applicationServerKey;
+  const keyMatch = existing !== null && (
+    existingKey != null
+      ? bytesEqual(existingKey, urlBase64ToUint8Array(owner.applicationServerKey))
+      : true
+  );
   if (identityMatch && endpointMatch && keyMatch) return { cleared: false, unsubscribed: false };
   const unsubscribed = !entry && existing !== null && existing.endpoint === owner.endpoint
     ? await safeUnsubscribe(existing)

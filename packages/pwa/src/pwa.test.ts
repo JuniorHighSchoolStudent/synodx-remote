@@ -7679,7 +7679,7 @@ describe('S3 R3->R4 mounted production App regressions', () => {
         expect(res1).toEqual({ ok: false, error: 'owner_persist_failed' });
         expect(readWebPushOwner(throwingStorage)).toBeNull();
         expect(f1.requests.filter((r) => r.method === 'POST' && r.path === WEBPUSH_UNSUBSCRIBE_PATH)).toHaveLength(1);
-        expect(f1.existingUnsubscribes).toHaveLength(1);
+        expect(f1.existingUnsubscribes).toHaveLength(0);
         expect(f1.freshUnsubscribes).toHaveLength(1);
 
         const savedWindow = (globalThis as unknown as { window?: unknown }).window;
@@ -7695,7 +7695,7 @@ describe('S3 R3->R4 mounted production App regressions', () => {
           expect(res2).toEqual({ ok: false, error: 'owner_persist_failed' });
           expect(readWebPushOwner()).toBeNull();
           expect(f2.requests.filter((r) => r.method === 'POST' && r.path === WEBPUSH_UNSUBSCRIBE_PATH)).toHaveLength(1);
-          expect(f2.existingUnsubscribes).toHaveLength(1);
+          expect(f2.existingUnsubscribes).toHaveLength(0);
           expect(f2.freshUnsubscribes).toHaveLength(1);
         } finally {
           Object.defineProperty(globalThis, 'window', {
@@ -8439,6 +8439,311 @@ describe('S3 R3->R4 mounted production App regressions', () => {
         } finally {
           transport.close();
         }
+      });
+
+      it('R3-REV-001: deferred removal clears owner when getSubscription resolves null and the connect UI stays clean', async () => {
+        const { storage, entries, book } = await makeBook(['host-a']);
+        const profileA = book.hosts.find((h) => h.id === entries['host-a'])!.profile;
+        const endpoint = 'https://push.example/sub-missing';
+        saveWebPushOwner(ownerFor(entries['host-a']!, profileA, endpoint), storage);
+        const swReady = deferred<PushRegistrationLike>();
+        let localUnsubscribes = 0;
+        const registration: PushRegistrationLike = {
+          pushManager: {
+            getSubscription: async () => null,
+            subscribe: async () => { throw new Error('unexpected_subscribe'); },
+          },
+        };
+        const hostA = makeWebPushTransport('host-a');
+        const app = mountApp({
+          transportFactory: () => hostA.transport,
+          storage, locks: createSerialLockManager(),
+          serviceWorkerTarget: { ready: swReady.promise },
+          oldHostCleanupTimeoutMs: 25,
+        }, '#/connect', storage);
+        try {
+          await app.render();
+          await actAsync(async () => { hostA.emitStatus(ONLINE); });
+          await settle();
+          const removeA = findButtons(app.container, '移除')
+            .find((node) => node.parentNode?.textContent.includes('host-a'));
+          expect(removeA).toBeTruthy();
+          await actAsync(async () => { removeA!.dispatchEvent({ type: 'click' }); });
+          await settle();
+          expect(remoteUnsubscribeCalls(hostA)).toHaveLength(1);
+          expect(localUnsubscribes).toBe(0);
+          expect(readWebPushOwner(storage)?.endpoint).toBe(endpoint);
+          await actAsync(async () => {
+            swReady.resolve(registration);
+            await flushAsync();
+          });
+          await settle();
+          expect(localUnsubscribes).toBe(0);
+          expect(readWebPushOwner(storage)).toBeNull();
+          expect(app.container.textContent).toContain('已移除已保存主机');
+          expect(app.container.textContent).toContain('暂无已保存主机');
+          expect(findButtons(app.container, '开启 WebPush 通知')).toHaveLength(1);
+          expect(findButtons(app.container, '关闭 WebPush 通知')).toHaveLength(0);
+          expect(app.container.textContent).not.toContain('WebPush 状态清理失败');
+        } finally {
+          await app.dispose();
+        }
+      });
+
+      function takeoverProfile(hostId: string, clientPublicKey: string): ConnectionProfile {
+        return makeProfile({ hostId, clientPublicKey, deviceId: 'dev-1', keyEpoch: 1 });
+      }
+
+      function takeoverTransport(
+        subscribeStatus = 200,
+        onSubscribe?: () => Promise<{ status: number; body: { ok: boolean } } | void>,
+      ): { transport: RemoteTransport; requests: Array<{ method: string; path: string; body?: unknown }> } {
+        const requests: Array<{ method: string; path: string; body?: unknown }> = [];
+        const transport: RemoteTransport = {
+          mode: 'relay_e2ee',
+          capabilities: { webPushManagement: true },
+          async request<T = unknown>(
+            method: 'GET' | 'POST',
+            path: string,
+            init?: { body?: Record<string, unknown> },
+          ): Promise<{ status: number; body: T }> {
+            requests.push({ method, path, body: init?.body });
+            if (method === 'GET' && path === WEBPUSH_VAPID_KEY_PATH) {
+              return { status: 200, body: { enabled: true, public_key: VAPID_KEY_1 } as T };
+            }
+            if (method === 'POST' && path === WEBPUSH_SUBSCRIBE_PATH) {
+              const held = await onSubscribe?.();
+              if (held) return held as { status: number; body: T };
+              return { status: subscribeStatus, body: { ok: subscribeStatus < 300 } as T };
+            }
+            return { status: 200, body: { ok: true } as T };
+          },
+          onEvent: () => () => {},
+          onStatus: () => () => {},
+          close: () => {},
+        };
+        return { transport, requests };
+      }
+
+      it('R3-SUP-001: missing applicationServerKey with a matching stored owner is already owned', async () => {
+        const profile = takeoverProfile('host-a', 'client-pub-1');
+        const endpoint = 'https://push.example/owned';
+        for (const applicationServerKey of [undefined, null] as const) {
+          const storage = createMemoryStorage();
+          const owner = ownerFor('entry-a', profile, endpoint);
+          saveWebPushOwner(owner, storage);
+          const existingUnsubscribes: number[] = [];
+          const subscribeCalls: unknown[] = [];
+          const existing: PushSubscriptionLike = {
+            endpoint,
+            options: { applicationServerKey },
+            unsubscribe: async () => { existingUnsubscribes.push(1); return true; },
+          };
+          const { transport, requests } = takeoverTransport();
+          const registration: PushRegistrationLike = {
+            pushManager: {
+              getSubscription: async () => existing,
+              subscribe: async (options) => { subscribeCalls.push(options); throw new Error('unexpected_subscribe'); },
+            },
+          };
+          const result = await enableWebPushForProfile({
+            transport, registration, entryId: 'entry-a', profile, storage,
+          });
+          expect(result).toEqual({ ok: true, owner });
+          expect(existingUnsubscribes).toHaveLength(0);
+          expect(subscribeCalls).toHaveLength(0);
+          expect(requests.filter((r) => r.method === 'POST' && r.path === WEBPUSH_SUBSCRIBE_PATH)).toHaveLength(1);
+          expect(readWebPushOwner(storage)).toEqual(owner);
+        }
+      });
+
+      it('R3-SUP-001: failed subscribe or subscribe POST preserves existing and the stored owner', async () => {
+        const nextProfile = takeoverProfile('host-new', 'client-new');
+        const oldProfile = takeoverProfile('host-old', 'client-old');
+        const oldEndpoint = 'https://push.example/old';
+        const freshEndpoint = 'https://push.example/fresh';
+
+        const thrown = new Error('network');
+        thrown.name = 'NetworkError';
+        const storageA = createMemoryStorage();
+        const ownerA = ownerFor('entry-old', oldProfile, oldEndpoint);
+        saveWebPushOwner(ownerA, storageA);
+        const existingUnsubscribesA: number[] = [];
+        const unsubscribeOldHostA = vi.fn();
+        const { transport: transportA } = takeoverTransport();
+        const registrationA: PushRegistrationLike = {
+          pushManager: {
+            getSubscription: async () => ({
+              endpoint: oldEndpoint,
+              options: { applicationServerKey: VAPID_1 },
+              unsubscribe: async () => { existingUnsubscribesA.push(1); return true; },
+            }),
+            subscribe: async () => { throw thrown; },
+          },
+        };
+        const failedSubscribe = await enableWebPushForProfile({
+          transport: transportA, registration: registrationA, entryId: 'entry-new', profile: nextProfile,
+          storage: storageA, unsubscribeOldHost: unsubscribeOldHostA,
+        });
+        expect(failedSubscribe).toEqual({ ok: false, error: 'subscribe_failed' });
+        expect(existingUnsubscribesA).toHaveLength(0);
+        expect(unsubscribeOldHostA).not.toHaveBeenCalled();
+        expect(readWebPushOwner(storageA)).toEqual(ownerA);
+
+        const storageB = createMemoryStorage();
+        const ownerB = ownerFor('entry-old', oldProfile, oldEndpoint);
+        saveWebPushOwner(ownerB, storageB);
+        const existingUnsubscribesB: number[] = [];
+        const freshUnsubscribes: number[] = [];
+        const unsubscribeOldHostB = vi.fn();
+        const { transport: transportB, requests } = takeoverTransport(500);
+        const registrationB: PushRegistrationLike = {
+          pushManager: {
+            getSubscription: async () => ({
+              endpoint: oldEndpoint,
+              options: { applicationServerKey: VAPID_1 },
+              unsubscribe: async () => { existingUnsubscribesB.push(1); return true; },
+            }),
+            subscribe: async () => ({
+              endpoint: freshEndpoint,
+              options: { applicationServerKey: VAPID_1 },
+              unsubscribe: async () => { freshUnsubscribes.push(1); return true; },
+              toJSON: () => ({ endpoint: freshEndpoint, keys: { p256dh: 'p', auth: 'a' } }),
+            }),
+          },
+        };
+        const failedPost = await enableWebPushForProfile({
+          transport: transportB, registration: registrationB, entryId: 'entry-new', profile: nextProfile,
+          storage: storageB, unsubscribeOldHost: unsubscribeOldHostB,
+        });
+        expect(failedPost).toEqual({ ok: false, error: 'subscribe_failed' });
+        expect(existingUnsubscribesB).toHaveLength(0);
+        expect(freshUnsubscribes).toHaveLength(1);
+        expect(unsubscribeOldHostB).not.toHaveBeenCalled();
+        expect(readWebPushOwner(storageB)).toEqual(ownerB);
+        expect(requests.filter((r) => r.method === 'POST' && r.path === WEBPUSH_UNSUBSCRIBE_PATH)).toEqual([
+          { method: 'POST', path: WEBPUSH_UNSUBSCRIBE_PATH, body: { endpoint: freshEndpoint } },
+        ]);
+      });
+
+      it('R3-SUP-001: InvalidStateError unsubscribes existing, retries subscribe, and persists the new owner', async () => {
+        const nextProfile = takeoverProfile('host-new', 'client-new');
+        const oldProfile = takeoverProfile('host-old', 'client-old');
+        const oldEndpoint = 'https://push.example/old';
+        const freshEndpoint = 'https://push.example/fresh';
+        const storage = createMemoryStorage();
+        const owner = ownerFor('entry-old', oldProfile, oldEndpoint);
+        saveWebPushOwner(owner, storage);
+        const existingUnsubscribes: number[] = [];
+        const subscribeCalls: number[] = [];
+        const invalid = new Error('push subscription exists');
+        invalid.name = 'InvalidStateError';
+        const unsubscribeOldHost = vi.fn().mockResolvedValue(undefined);
+        const { transport, requests } = takeoverTransport();
+        const registration: PushRegistrationLike = {
+          pushManager: {
+            getSubscription: async () => ({
+              endpoint: oldEndpoint,
+              options: { applicationServerKey: VAPID_1 },
+              unsubscribe: async () => { existingUnsubscribes.push(1); return true; },
+            }),
+            subscribe: async () => {
+              subscribeCalls.push(1);
+              if (subscribeCalls.length === 1) throw invalid;
+              return {
+                endpoint: freshEndpoint,
+                options: { applicationServerKey: VAPID_1 },
+                unsubscribe: async () => true,
+                toJSON: () => ({ endpoint: freshEndpoint, keys: { p256dh: 'p', auth: 'a' } }),
+              };
+            },
+          },
+        };
+        const result = await enableWebPushForProfile({
+          transport, registration, entryId: 'entry-new', profile: nextProfile,
+          storage, unsubscribeOldHost,
+        });
+        expect(result.ok).toBe(true);
+        expect(existingUnsubscribes).toHaveLength(1);
+        expect(subscribeCalls).toHaveLength(2);
+        expect(unsubscribeOldHost).toHaveBeenCalledTimes(1);
+        expect(unsubscribeOldHost).toHaveBeenCalledWith(owner);
+        expect(requests.filter((r) => r.method === 'POST' && r.path === WEBPUSH_SUBSCRIBE_PATH)).toHaveLength(1);
+        expect(readWebPushOwner(storage)?.entryId).toBe('entry-new');
+        expect(readWebPushOwner(storage)?.endpoint).toBe(freshEndpoint);
+      });
+
+      it('R3-SUP-002: abort during subscribe or POST preserves existing and disable still clears it', async () => {
+        const nextProfile = takeoverProfile('host-new', 'client-new');
+        const oldProfile = takeoverProfile('host-old', 'client-old');
+        const oldEndpoint = 'https://push.example/old';
+        const freshEndpoint = 'https://push.example/fresh';
+
+        const runAborted = async (mode: 'subscribe' | 'post') => {
+          const storage = createMemoryStorage();
+          const owner = ownerFor('entry-old', oldProfile, oldEndpoint);
+          saveWebPushOwner(owner, storage);
+          const existingUnsubscribes: number[] = [];
+          const freshUnsubscribes: number[] = [];
+          const unsubscribeOldHost = vi.fn();
+          let abort = false;
+          const gate = deferred<void>();
+          const started = deferred<void>();
+          const fresh: PushSubscriptionLike = {
+            endpoint: freshEndpoint,
+            options: { applicationServerKey: VAPID_1 },
+            unsubscribe: async () => { freshUnsubscribes.push(1); return true; },
+            toJSON: () => ({ endpoint: freshEndpoint, keys: { p256dh: 'p', auth: 'a' } }),
+          };
+          const existing: PushSubscriptionLike = {
+            endpoint: oldEndpoint,
+            options: { applicationServerKey: VAPID_1 },
+            unsubscribe: async () => { existingUnsubscribes.push(1); return true; },
+            toJSON: () => ({ endpoint: oldEndpoint, keys: { p256dh: 'p', auth: 'a' } }),
+          };
+          const { transport, requests } = takeoverTransport(200, async () => {
+            if (mode !== 'post') return undefined;
+            started.resolve();
+            await gate.promise;
+            return { status: 200, body: { ok: true } };
+          });
+          const registration: PushRegistrationLike = {
+            pushManager: {
+              getSubscription: async () => existing,
+              subscribe: async () => {
+                if (mode === 'subscribe') {
+                  started.resolve();
+                  await gate.promise;
+                }
+                return fresh;
+              },
+            },
+          };
+          const pending = enableWebPushForProfile({
+            transport, registration, entryId: 'entry-new', profile: nextProfile, storage,
+            unsubscribeOldHost, shouldAbort: () => abort,
+          });
+          await started.promise;
+          abort = true;
+          gate.resolve();
+          expect(await pending).toEqual({ ok: false, error: 'operation_aborted' });
+          expect(existingUnsubscribes).toHaveLength(0);
+          expect(freshUnsubscribes).toHaveLength(1);
+          expect(unsubscribeOldHost).not.toHaveBeenCalled();
+          expect(readWebPushOwner(storage)).toEqual(owner);
+          expect(requests.filter((r) => r.method === 'POST' && r.path === WEBPUSH_UNSUBSCRIBE_PATH)).toEqual([
+            { method: 'POST', path: WEBPUSH_UNSUBSCRIBE_PATH, body: { endpoint: freshEndpoint } },
+          ]);
+          const disabled = await disableWebPushForProfile({
+            transport, registration, storage, entryId: 'entry-old', profile: oldProfile,
+          });
+          expect(disabled).toEqual({ cleared: true, unsubscribed: true });
+          expect(existingUnsubscribes).toHaveLength(1);
+          expect(readWebPushOwner(storage)).toBeNull();
+        };
+
+        await runAborted('subscribe');
+        await runAborted('post');
       });
     });
   });

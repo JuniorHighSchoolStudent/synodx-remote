@@ -2753,8 +2753,9 @@ async function flushPendingRemovalCleanup(
   pending: PendingRemovalCleanup,
 ): Promise<void> {
   const existing = await getExistingSubscription(registration ?? null);
-  if (existing?.endpoint !== pending.endpoint) return;
-  await safeUnsubscribe(existing);
+  if (existing?.endpoint === pending.endpoint) {
+    await safeUnsubscribe(existing);
+  }
   clearWebPushOwnerIfMatching(pending.owner, storage);
 }
 
