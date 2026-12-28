@@ -2805,6 +2805,47 @@ describe('WeCom egress hardening (AC-S6-03b)', () => {
       .toBe('tok-2');
   });
 
+  it('completes a successful shared token refresh across staggered waiters and clears the replacement timer', async () => {
+    const now = 1000;
+    let resolveFetch!: (res: Response) => void;
+    let fetchStarted!: () => void;
+    const fetchStartedPromise = new Promise<void>((resolve) => { fetchStarted = resolve; });
+    const fetchFn = (async () => {
+      fetchStarted();
+      return await new Promise<Response>((resolve) => { resolveFetch = resolve; });
+    }) as typeof fetch;
+    const cache = new WeComTokenCache(fetchFn, () => now);
+    const inflight = (cache as unknown as {
+      inflight: Map<string, {
+        timer: ReturnType<typeof setTimeout> | undefined;
+        waiters: Map<symbol, number>;
+      }>;
+    }).inflight;
+    const clearSpy = vi.spyOn(globalThis, 'clearTimeout');
+    try {
+      const caller1 = new AbortController();
+      const p1 = cache.getToken('ww1', 's1', caller1.signal, now + 1000);
+      await settleWithin(fetchStartedPromise);
+      const retainedEntry = [...inflight.values()][0]!;
+
+      const caller2 = new AbortController();
+      const p2 = cache.getToken('ww1', 's1', caller2.signal, now + 5000);
+      const replacementTimer = retainedEntry.timer;
+      expect(replacementTimer).toBeDefined();
+
+      resolveFetch(new Response(JSON.stringify({ errcode: 0, access_token: 'tok_ok', expires_in: 7200 }), { status: 200 }));
+      const [first, second] = await Promise.all([p1, p2]);
+      expect(first.token).toBe('tok_ok');
+      expect(second.token).toBe('tok_ok');
+      expect(retainedEntry.timer).toBeUndefined();
+      expect(retainedEntry.waiters.size).toBe(0);
+      expect(inflight.size).toBe(0);
+      expect(clearSpy).toHaveBeenCalledWith(replacementTimer);
+    } finally {
+      clearSpy.mockRestore();
+    }
+  });
+
   it('distinguishes operation timeout, shutdown, and malformed JSON on incomplete egress bodies with clean listeners', async () => {
     let fetchCalls = 0;
     const fetchFn = (async () => {
