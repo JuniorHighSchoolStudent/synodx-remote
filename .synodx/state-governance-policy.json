@@ -50,6 +50,16 @@
       "md_server_network",
       "easy-md"
     ],
+    "docs/compatibility-and-release.md": [
+      "agent_coop",
+      "agent-coop",
+      "AGENT_COOP_",
+      "X-Coop-",
+      ".agent-coop",
+      "md-server",
+      "md_server_network",
+      "easy-md"
+    ],
     "docs/roadmap.md": [
       "agent_coop",
       "agent-coop",
@@ -79,6 +89,10 @@
       "candidate_verified_awaiting",
       "merged_to_main: false"
     ],
+    "docs/compatibility-and-release.md": [
+      "candidate_verified_awaiting",
+      "merged_to_main: false"
+    ],
     "docs/roadmap.md": [
       "candidate_verified_awaiting",
       "merged_to_main: false"
@@ -90,6 +104,10 @@
       "owner": "synodx-remote-maintainers"
     },
     "docs/protocol-v1.md": {
+      "status": "active",
+      "owner": "synodx-remote-maintainers"
+    },
+    "docs/compatibility-and-release.md": {
       "status": "active",
       "owner": "synodx-remote-maintainers"
     },
@@ -114,6 +132,11 @@
       "max_table_cell_chars": 200
     },
     "docs/protocol-v1.md": {
+      "max_bytes": 16384,
+      "max_line_chars": 420,
+      "max_table_cell_chars": 200
+    },
+    "docs/compatibility-and-release.md": {
       "max_bytes": 16384,
       "max_line_chars": 420,
       "max_table_cell_chars": 200

@@ -4,27 +4,39 @@
 
 ## [Unreleased]
 
+- 暂无未发布变更（下一里程碑：`v1.0.0` GA 外部云推送、在线企微 SaaS 实测与人工审批公开分发门禁，见 [docs/compatibility-and-release.md](docs/compatibility-and-release.md)）。
+
+## [0.2.0] - 2026-12-28
+
 ### Added
 
-- **SynodX 规范状态管理与治理门禁基线（S4）**：补齐 `CHANGELOG.md`、`docs/roadmap.md` 与 `docs/roadmap-archive.md` 双表切片 DAG、`.synodx/doc-code-bindings.json` 与 `.synodx/state-governance-policy.json` 声明式治理配置、零依赖 Node 治理门禁脚本（`scripts/check-governance.mjs` + `npm run check:governance`）、`.githooks/pre-push` 及可移植 `post-merge`/`post-commit` 状态投影钩子。
-- **S5（Relay 生产加固、真实全栈与移动端 E2E、部署模板与 CI 闭环）**：
-  - `@synodx/relay`：`TokenBucketRateLimiter`（有界硬上限 `maxTrackedKeys = 4096` 与 fail-closed）、规范化 `RELAY_TRUSTED_PROXIES`（IPv4/IPv6/CIDR 与最右非可信跳）、`GET /health` 与 `GET /metrics`（`synodx-relay-metrics/1`，鉴权保护且零 PII）、三层速率限制与连接上限、全局密文字节/桶上限与 `evictedSeqWatermark`、`1001` 单一截止时间优雅排空；模块拆分（`legacy_function_caps` 清零）。
-  - 全栈与移动端 E2E：`testDomFixture.ts`、`fullStack.e2e.test.ts`、`liveStack.e2e.test.ts`、`scripts/live-e2e.mjs`（`--mock-core` / `--real-core`）及 `scripts/playwright-mobile-e2e.py`（390×844 真实 Chromium WebCrypto E2EE）。
-  - 部署模板与守护脚本：三端 CLI 环境变量对齐（`deploy/.env.example`）、`deploy/docker-compose.relay.yml` 健康检查与优雅停机、systemd / launchd / Windows Task Scheduler 守护模板及 `scripts/deploy-templates.test.ts` 回归门禁。
-  - 增量测试与 CI：`scripts/test-affected.mjs` 传递上游闭包与 `deploy/**` 映射，`.github/workflows/ci.yml` 新增 `--mock-core` 冒烟、`playwright-mobile-e2e` 与 `docker-smoke` 作业。
+- **S7（密钥轮换、E2EE 内票据续期、团队项目 RBAC 与 `v0.2.0` 发版工程）**：
+  - `@synodx/protocol`：新增 `REMOTE_SESSION_PATH` / `REMOTE_TICKET_RENEW_PATH`、`revoke_channel` 扩展字段与 `revoke_channel_ack`、`RelayTicketPayload` 可选 `iat`/`key_epoch`、`signHostRotationProof` / `verifyHostRotationProof` 宿主轮换连续性证明、`REMOTE_ALLOWED_RPC_ROUTES` 17 路由 deny-by-default RBAC（`packages/protocol/src/rbac.ts`，零 `node:*` 导入）及 `PROTOCOL_COMPAT_MATRIX`（`0.2.0`）。
+  - `@synodx/notifier`：WebPush 在发送前先投影 `lockscreen_minimal` 并向订阅选择器传入 `NotifySummary`，支持按 `scope_project_id` 过滤订阅设备。
+  - `@synodx/relay`：按 `key_epoch` 分桶隔离的 `CiphertextRingBuffer`、`4004 key_rotation_required` 与 `revoke_channel_ack` 回执、陈旧 epoch 客户端建连 HTTP `401` 拒绝、`RELAY_HOST_SECRET_PREVIOUS` / `RELAY_TICKET_SECRET_PREVIOUS` 双密钥滚动切换及 `rotated_channels` / `prev_host_secret_auths` / `prev_ticket_secret_auths` 零 PII 聚合指标。
+  - `@synodx/bridge`：`AuthoritativeHostStateMonitor` 单一高水位状态监控器、事务化 `pendingChannelResets`/`pendingWebPushPurges` 持久化、`rotate-host-key`（含 `rotation_proof` 预检签发、`--revoke-all`/`--no-bundles`）、`rotate-device-key`、`update-device` 与 `pair --allowed-projects` CLI、E2EE 内 `/api/v1/remote/session` 与 `/api/v1/remote/ticket/renew`、`viewerProjection.ts` 访客投影及 Phase A→Dispatch→Phase C 三阶段重鉴权。
+  - `@synodx/pwa`：单一排队 `navigator.locks` 选主（`tabLeadership.ts`，无锁环境显式降级为 `lockless_single_tab_only`）、串行化跨标签访问围栏（`accessFence.ts`）、chunked 定时器票据续期调度（`ticketRenewal.ts`）、分离 `authGenRef` vs `generationRef` 原子失效、交集式受限项目选择与空交集恢复 UI、`rotation_proof` 自动替换与全新恢复手动退役 UI、`VoiceBar` 项目作用域透传。
+  - 发版工程与受管文档：新增 `scripts/release-check.mjs`（`npm run check:release`，含精确 12 路径 `package-lock.json` 白名单、`deploy/Dockerfile` SHA-256 锁定与独立 `git archive` 解压核验）、`scripts/release-check.test.ts`、`.github/workflows/release.yml`（`fetch-depth: 0`、Tag 绑定与 `published: false` 演练）及 [docs/compatibility-and-release.md](docs/compatibility-and-release.md)（8 组合混部矩阵、四阶段双密钥切换手册与 `v1.0.0` GA 门禁）。
 - **S6（WebPush VAPID 推送、PWA 离线只读冻结与企业微信双向审批对齐）**：
-  - `@synodx/protocol`：新增 WebPush 订阅端点/消息载荷契约（`synodx-webpush-msg/1`）、`lockscreen_minimal` 投影、企微 `|` 分隔 `sx1` 动作码与回调控制帧类型。
-  - `@synodx/notifier`：零依赖 RFC 8291 `aes128gcm` / RFC 8292 ES256 VAPID JWT / RFC 8030 `WebPushNotifier`（`TTL` 与 JWT `exp` 解耦、HTTPS-only、默认拒绝 loopback/私网与重定向）、`WXBizMsgCrypt`（SHA-1 + AES-256-CBC + 32B PKCS#7）、仅 `owner` RBAC 的 `WeComCallbackHandler` 与 `WeComNotifier` 交互卡片。
-  - `@synodx/relay`：`/callback/wecom` 盲隧道（`GET` challenge / `POST` `template_card_event`，fail-closed `404`/`503`/`405`/`429`/`400`/`413`/`504`，零明文/零密钥）与 `/egress/wecom` 有界 LRU token 缓存及 `40014`/`42001` 同 `task_id` 幂等重试。
-  - `@synodx/bridge`：`bridge vapid-keygen` CLI（`vapid-keys.json` `0o600`）、`WebPushSubscriptionCoordinator`（配对三元组绑定、跨设备 `409`、世代围栏吊销与 `404`/`410` 条件清理）、`HostOutboundBridge` 集成 `WebPushNotifier`/`WeComNotifier`/`WeComCallbackHandler`。
-  - `@synodx/pwa`：`offlineState.ts` `(profileGen, connGen, refreshSeq)` 只读冻结与 7 态 `ApprovalSubmissionTracker`、正向 `resolved_help_ids` 确认、`sw.js` 敏感路由 `no-store` 与 `synodx-sw-nav/1` 校验、`webpushClient.ts` 单所有者推送协调（`synodx_remote_webpush_owner_v1`）。
-  - 验证与部署：扩展全栈/实时与 Playwright 移动端 E2E、`deploy/.env.example` 与守护进程模板三端变量对齐；本地 loopback fixture 验证协议、密码学与跨包集成行为；真实第三方推送云（FCM/APNs/Mozilla）与在线企微 SaaS 投递在 hermetic CI 中明确标记为 `external_vendor_not_executed`。
+  - `@synodx/protocol` / `@synodx/notifier`：零依赖 RFC 8291 `aes128gcm` / RFC 8292 ES256 VAPID JWT / RFC 8030 `WebPushNotifier`、`synodx-webpush-msg/1`、`WXBizMsgCrypt`（SHA-1 + AES-256-CBC + 32B PKCS#7）、仅 `owner` RBAC 的 `WeComCallbackHandler` 与 `WeComNotifier` 交互卡片。
+  - `@synodx/relay` / `@synodx/bridge` / `@synodx/pwa`：`/callback/wecom` 盲隧道与 `/egress/wecom` 有界 LRU token 缓存及 `40014`/`42001` 同 `task_id` 幂等重试；`bridge vapid-keygen` 与 `WebPushSubscriptionCoordinator`；PWA `(profileGen, connGen, refreshSeq)` 只读冻结、7 态 `ApprovalSubmissionTracker`、Service Worker 敏感路由 `no-store` 与单所有者推送协调。
+- **S5（Relay 生产加固、真实全栈与移动端 E2E、部署模板与 CI 闭环）**：
+  - `@synodx/relay`：`TokenBucketRateLimiter`（`maxTrackedKeys = 4096` fail-closed）、`RELAY_TRUSTED_PROXIES`、`GET /health` 与 `GET /metrics`（`synodx-relay-metrics/1`）、三层限速、全局密文字节/桶上限与 `evictedSeqWatermark`、`1001` 单一截止时间优雅排空。
+  - 全栈与移动端 E2E：`liveStack.e2e.test.ts`、`fullStack.e2e.test.ts`、`scripts/live-e2e.mjs`（`--mock-core` / `--real-core`）、`scripts/playwright-mobile-e2e.py`（390×844 真实 Chromium 双标签页回归）、systemd/launchd/Windows 守护模板与 `ci.yml` 全轨作业。
+- **S4（SynodX 规范状态管理与治理门禁基线）**：双表路线图 DAG、`.synodx/doc-code-bindings.json`、`.synodx/state-governance-policy.json`、纯 Node 治理门禁 `scripts/check-governance.mjs` 与可移植 Git 钩子。
 
 ### Changed
 
-- 同步刷新 [docs/architecture.md](docs/architecture.md)、[docs/protocol-v1.md](docs/protocol-v1.md) 与 [README.md](README.md)，对齐 S1–S3 已合入能力（SSE 游标订阅、扫码配对 CLI 与重启安全 E2EE 续传、飞书 `pbbp2` 出站长连接双向审批、多宿主机切换与深度链接）及四层状态管理边界。
-- 更新 [README.md](README.md)、[docs/protocol-v1.md](docs/protocol-v1.md)、`package.json`、`packages/relay/src/index.ts` 与 `.synodx/doc-code-bindings.json`，对齐 S5 Relay 生产加固契约及全栈/移动端 E2E 验证入口。
-- 归档 S5 切片：将 `SR-S5-LIVE-E2E-AND-RELAY-HARDENING` 自 [docs/roadmap.md](docs/roadmap.md) 迁移至 [docs/roadmap-archive.md](docs/roadmap-archive.md)（S0–S5 归档、S6–S7 活跃）；同步刷新 [docs/protocol-v1.md](docs/protocol-v1.md)、[docs/architecture.md](docs/architecture.md) 与 [README.md](README.md)，对齐 S6 线级契约、零知识密钥边界与外部验证声明。
+- 统一将根包及 5 个工作区包版本推进至 `0.2.0`（零新增外部依赖，`deploy/Dockerfile` 保持不变）。
+- 将 Relay 模板与 CLI 默认部署模式对齐为零知识盲中继（`ENABLE_WECOM_EGRESS=false`），并在 `deploy/.env.example` 与 `deploy/docker-compose.relay.yml` 中显式支持 `RELAY_HOST_SECRET_PREVIOUS` / `RELAY_TICKET_SECRET_PREVIOUS` 双密钥变量。
+- 归档已完成切片 `SR-S5-LIVE-E2E-AND-RELAY-HARDENING` 与 `SR-S6-WEBPUSH-OFFLINE-AND-CHANNEL-PARITY` 至 [docs/roadmap-archive.md](docs/roadmap-archive.md)，并将 [docs/protocol-v1.md](docs/protocol-v1.md) 中配对 Schema 名称统一规范为 `synodx-pair-bundle/1`，同步刷新 [docs/architecture.md](docs/architecture.md)、[docs/roadmap.md](docs/roadmap.md) 与 [README.md](README.md)。
+
+### Security
+
+- 强制 `Core_authority ∩ Bridge_restrictions` 权限下界与 17 路由 deny-by-default 拦截：`viewer` 写请求返回 `403`，读响应按白名单投影（`/turns` 显式省略 `actor_id` 防上游 owner 身份泄露）；`GET /api/v1/projects` 无条件按设备 `allowedProjects` 过滤；受限设备遇到无 `project_id` 作用域的上游响应（含当前实测 Core `/api/v1/inbox`）一律 fail-closed 返回 `403 project_scope_forbidden`。
+- 强制状态迁移单调不变量（同版本全量不可变、宿主机轮换必伴随存活设备 `keyEpoch` 递增与持久化清理意图），并无条件禁止 `v0.1.0` Bridge 读写 S7 状态目录。
+- PWA 仅在 `verifyHostRotationProof` 验签通过时自动替换旧主机条目，缺失证明的全新恢复场景强制人工确认退役；终态 `4003`/`4004` 与非终态降级/项目移除均触发跨标签即时清屏并丢弃陈旧在途响应。
+- 真实外部推送云（FCM/APNs/Mozilla）、在线企微 SaaS 端点及 npmjs/Git Tag 公开分发在封闭 CI 中诚实标记为 `external_vendor_not_executed` / `awaiting_human_release_approval`。
 
 ## [0.1.0] - 2026-12-27
 
