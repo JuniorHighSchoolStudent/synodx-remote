@@ -4,7 +4,7 @@ import type { AddressInfo } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { WebSocket, WebSocketServer } from 'ws';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, test } from 'vitest';
 import {
   channelWatermarkKey,
   deriveE2eeSession,
@@ -139,21 +139,25 @@ class ResourceBag {
   }
 
   async dispose(originalFailure?: unknown): Promise<void> {
-    const errors: unknown[] = [];
+    const cleanupErrors: unknown[] = [];
     // REV-013: isolate every cleanup in reverse acquisition order; never skip remaining steps.
     for (const fn of this.cleanups.splice(0).reverse()) {
       try {
         await fn();
       } catch (err) {
-        errors.push(err);
+        cleanupErrors.push(err);
       }
     }
-    if (errors.length > 0) {
-      const aggregate = new AggregateError(errors, 'resource_bag_dispose_failed');
-      if (originalFailure !== undefined) {
-        (originalFailure as Error & { cleanupErrors?: AggregateError }).cleanupErrors = aggregate;
+    // REV-009: both undefined and null mean "no original failure"; never dereference null.
+    const hasOriginal = originalFailure !== undefined && originalFailure !== null;
+    if (cleanupErrors.length > 0) {
+      if (!hasOriginal) {
+        throw new AggregateError(cleanupErrors, 'Resource cleanup failed');
+      }
+      if (typeof originalFailure === 'object') {
+        (originalFailure as { cleanupErrors?: unknown[] }).cleanupErrors = cleanupErrors;
       } else {
-        throw aggregate;
+        throw new AggregateError([originalFailure, ...cleanupErrors], 'Resource cleanup failed');
       }
     }
   }
@@ -575,7 +579,7 @@ describe('S5 Wave 2A real-socket live stack E2E', () => {
     '1-4. #pair= E2EE CAS 409->200, bridge restart seq continuity, relay 1001 drain/reconnect, and device revocation',
     async () => {
       const bag = new ResourceBag();
-      let originalFailure: unknown = null;
+      let originalFailure: unknown = undefined;
       try {
         const stateDir = mkdtempSync(path.join(os.tmpdir(), 'synodx-live-e2e-'));
         bag.add(() => rmSync(stateDir, { recursive: true, force: true }));
@@ -815,7 +819,7 @@ describe('S5 Wave 2A real-socket live stack E2E', () => {
     '5. client frame burst yields non-fatal rate_limit_exceeded without E2EE seq desync',
     async () => {
       const bag = new ResourceBag();
-      let originalFailure: unknown = null;
+      let originalFailure: unknown = undefined;
       try {
         const stateDir = mkdtempSync(path.join(os.tmpdir(), 'synodx-live-rate-'));
         bag.add(() => rmSync(stateDir, { recursive: true, force: true }));
@@ -882,7 +886,7 @@ describe('S5 Wave 2A real-socket live stack E2E', () => {
     '6. hermetic loopback FeishuLongConnClient pbbp2 approval flow end-to-end',
     async () => {
       const bag = new ResourceBag();
-      let originalFailure: unknown = null;
+      let originalFailure: unknown = undefined;
       try {
         const stateDir = mkdtempSync(path.join(os.tmpdir(), 'synodx-live-feishu-'));
         bag.add(() => rmSync(stateDir, { recursive: true, force: true }));
@@ -1047,4 +1051,45 @@ describe('S5 Wave 2A real-socket live stack E2E', () => {
     },
     30_000,
   );
+
+  test('ResourceBag.dispose isolates cleanup errors and preserves primary error', async () => {
+    const firstCleanupError = new Error('cleanup-first-failed');
+    const secondCleanupError = new Error('cleanup-second-failed');
+    const makeBag = () => {
+      const bag = new ResourceBag();
+      const order: string[] = [];
+      bag.add(() => { order.push('first'); throw firstCleanupError; });
+      bag.add(() => { order.push('second'); throw secondCleanupError; });
+      return { bag, order };
+    };
+
+    // Successful execution: dispose() and dispose(null) both isolate both cleanup errors.
+    for (const original of [undefined, null]) {
+      const { bag, order } = makeBag();
+      let caught: unknown;
+      try {
+        await bag.dispose(original);
+      } catch (err) {
+        caught = err;
+      }
+      expect(order).toEqual(['second', 'first']);
+      expect(caught).toBeInstanceOf(AggregateError);
+      expect((caught as AggregateError).errors).toEqual([secondCleanupError, firstCleanupError]);
+      expect((caught as Error).message).toBe('Resource cleanup failed');
+    }
+
+    // Failed execution: primary error is preserved and both cleanup errors are attached.
+    const primaryErr = new Error('primary-failure');
+    const { bag, order } = makeBag();
+    let caught: unknown;
+    try {
+      await bag.dispose(primaryErr);
+    } catch (err) {
+      caught = err;
+    }
+    expect(order).toEqual(['second', 'first']);
+    expect(caught).toBeUndefined();
+    expect((primaryErr as Error & { cleanupErrors?: unknown[] }).cleanupErrors)
+      .toEqual([secondCleanupError, firstCleanupError]);
+  });
 });
