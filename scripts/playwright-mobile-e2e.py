@@ -925,13 +925,18 @@ def _verify_orphan_teardown_guarantee() -> None:
                     f"teardown_guarantee_descendant_still_alive:{pid}")
 
 
-def _verify_windows_job_pid_array() -> None:
+def _verify_windows_job_pid_array(
+    *, inject_close_error: bool = False,
+    inject_primary_error: bool = False,
+) -> None:
     """Regression check (S5-WP2-R3-REV-006): multi-descendant buffer growth."""
     if sys.platform != "win32":
         return
     _k32()
     with tempfile.TemporaryDirectory(prefix="synodx-job-pids-check-") as td:
         temp = Path(td)
+        primary_exc: BaseException | None = None
+        teardown_errors: list[str] = []
         managed = spawn_detached(
             [sys.executable, "-c",
              "import subprocess, sys; "
@@ -940,7 +945,6 @@ def _verify_windows_job_pid_array() -> None:
              "sys.exit(0)"],
             build_clean_base_env(), temp / "stdout.log", temp / "stderr.log",
         )
-        teardown_errors: list[str] = []
         try:
             assert_true(managed.job is not None, "job_pid_check_job_missing")
             job_handle = managed.job.job_handle
@@ -963,12 +967,51 @@ def _verify_windows_job_pid_array() -> None:
             for pid in descendants:
                 assert_true(not _pid_is_alive(pid),
                             f"job_pid_check_descendant_still_alive:{pid}")
+            if inject_primary_error:
+                raise RuntimeError("injected_job_pid_primary")
+        except BaseException as exc:
+            primary_exc = exc
+            raise
         finally:
             managed.close_handles(teardown_errors)
             try:
                 _wait_for_log_handle_release([temp / "stdout.log", temp / "stderr.log"])
             except OSError as exc:  # noqa: BLE001
                 teardown_errors.append(f"log_handle_release_failed:{exc}")
+            if inject_close_error:
+                teardown_errors.append("injected_handle_close_error")
+            if primary_exc is not None:
+                if teardown_errors:
+                    detail = "job_pid_check_teardown_errors: " + "; ".join(teardown_errors)
+                    if hasattr(primary_exc, "add_note"):
+                        primary_exc.add_note(detail)
+            elif teardown_errors:
+                raise RuntimeError(
+                    f"Windows job PID array self-check cleanup failed: {teardown_errors}")
+
+
+def _verify_windows_job_pid_array_cleanup_propagation() -> None:
+    """Regression check (S5-WP2-R4-REV-009): post-finally cleanup errors propagate."""
+    if sys.platform != "win32":
+        return
+    success_raised = False
+    try:
+        _verify_windows_job_pid_array(inject_close_error=True)
+    except RuntimeError as exc:
+        success_raised = "Windows job PID array self-check cleanup failed" in str(exc)
+        assert_true("injected_handle_close_error" in str(exc),
+                    "job_pid_cleanup_propagation_missing_close_error_detail")
+    assert_true(success_raised, "job_pid_cleanup_propagation_success_path_not_raised")
+
+    primary_raised = False
+    try:
+        _verify_windows_job_pid_array(inject_close_error=True, inject_primary_error=True)
+    except RuntimeError as exc:
+        primary_raised = str(exc) == "injected_job_pid_primary"
+        notes = getattr(exc, "__notes__", [])
+        assert_true(any("injected_handle_close_error" in note for note in notes),
+                    "job_pid_cleanup_propagation_primary_missing_close_error_note")
+    assert_true(primary_raised, "job_pid_cleanup_propagation_primary_not_propagated")
 
 
 def _parse_proc_stat_pgid(raw_stat: str) -> int | None:
@@ -1089,6 +1132,7 @@ def main() -> None:
     _verify_orphan_descendant_cleanup()
     _verify_orphan_teardown_guarantee()
     _verify_windows_job_pid_array()
+    _verify_windows_job_pid_array_cleanup_propagation()
     tmp_dir = Path(tempfile.mkdtemp(prefix="synodx-playwright-mobile-"))
     servers: list[ThreadingHTTPServer] = []
     processes: list[ManagedProcess] = []

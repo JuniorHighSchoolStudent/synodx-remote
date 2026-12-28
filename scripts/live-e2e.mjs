@@ -312,9 +312,9 @@ async function runWithManagedCleanup(runFn, cleanupTasks) {
   }
   const cleanupErrors = await disposeCleanups(cleanupTasks);
   if (hasPrimaryError) {
-    if (cleanupErrors.length > 0 && primaryError !== null
-      && (typeof primaryError === 'object' || typeof primaryError === 'function')) {
-      primaryError.cleanupErrors = cleanupErrors;
+    if (cleanupErrors.length > 0 && canAttachProperties(primaryError)) {
+      const existing = Array.isArray(primaryError.cleanupErrors) ? primaryError.cleanupErrors : [];
+      primaryError.cleanupErrors = [...existing, ...cleanupErrors];
     }
     throw primaryError;
   }
@@ -1069,7 +1069,7 @@ function normalizeBoundAddress(host, family) {
   return lower;
 }
 
-function parseEndpointAddressPort(raw) {
+function parseEndpointAddressPort(raw, familyHint = null) {
   const text = String(raw ?? '').trim();
   let host;
   let portText;
@@ -1085,7 +1085,7 @@ function parseEndpointAddressPort(raw) {
     if (colon < 0) return null;
     host = text.slice(0, colon);
     portText = text.slice(colon + 1);
-    family = host.includes(':') ? 'ipv6' : 'ipv4';
+    family = familyHint ?? (host.includes(':') ? 'ipv6' : 'ipv4');
   }
   host = host.split('%')[0].toLowerCase();
   const port = Number(portText);
@@ -1106,29 +1106,56 @@ function parseNetstatListeningEndpoints(output, port) {
   return endpoints;
 }
 
-function parseLsofListeningEndpoints(output, port) {
+function parseLsofFieldModeEndpoints(output, port) {
   const endpoints = [];
+  let pid = null;
   for (const line of String(output).split(/\r?\n/)) {
-    const m = /^\s*\S+\s+(\d+)\s+.*?\b(IPv4|IPv6)\b\s+\S+\s+TCP\s+(\S+)\s+\(LISTEN\)/i.exec(line);
-    if (!m) continue;
-    const parsed = parseEndpointAddressPort(m[3]);
-    if (!parsed || parsed.port !== Number(port)) continue;
-    const family = m[2].toLowerCase() === 'ipv6' ? 'ipv6' : 'ipv4';
-    endpoints.push({ ...parsed, family, pid: Number(m[1]) });
+    const tag = line.slice(0, 1);
+    const value = line.slice(1).trim();
+    if (tag === 'p') pid = /^\d+$/.test(value) ? Number(value) : null;
+    else if (tag === 'n' && pid !== null) {
+      const addr = value.replace(/\s*\(LISTEN\)\s*$/i, '').trim();
+      const parsed = parseEndpointAddressPort(addr);
+      if (parsed && parsed.port === Number(port)) endpoints.push({ ...parsed, pid });
+    }
   }
   return endpoints;
 }
 
-function parseSsListeningEndpoints(output, port) {
+function parseLsofListeningEndpoints(output, port) {
+  const text = String(output);
+  if (/^\s*p\d+\s*$/m.test(text) && !/\bIPv[46]\b/i.test(text)) {
+    return parseLsofFieldModeEndpoints(text, port);
+  }
+  const endpoints = [];
+  for (const line of text.split(/\r?\n/)) {
+    const tokens = line.trim().split(/\s+/);
+    const ipIdx = tokens.findIndex((t) => /^IPv[46]$/i.test(t));
+    if (ipIdx < 0) continue;
+    const tcpIdx = tokens.findIndex((t, i) => i > ipIdx && /^TCP$/i.test(t));
+    if (tcpIdx < 0) continue;
+    const listenIdx = tokens.findIndex((t, i) => i > tcpIdx && /^\(LISTEN\)$/i.test(t));
+    if (listenIdx < 0) continue;
+    const parsed = parseEndpointAddressPort(tokens[listenIdx - 1],
+      tokens[ipIdx].toLowerCase() === 'ipv6' ? 'ipv6' : 'ipv4');
+    const pid = Number(tokens[1]);
+    if (!parsed || parsed.port !== Number(port) || !Number.isInteger(pid) || pid <= 0) continue;
+    endpoints.push({ ...parsed, pid });
+  }
+  return endpoints;
+}
+
+function parseSsListeningEndpoints(output, port, status = 0) {
+  if (status !== 0) return [];
   const endpoints = [];
   for (const line of String(output).split(/\r?\n/)) {
     if (!/^\s*LISTEN\b/.test(line)) continue;
     const tokens = line.trim().split(/\s+/);
     const parsed = parseEndpointAddressPort(tokens[3]);
     if (!parsed || parsed.port !== Number(port)) continue;
-    for (const pm of line.matchAll(/pid=(\d+)/g)) {
-      endpoints.push({ ...parsed, pid: Number(pm[1]) });
-    }
+    const pids = [...line.matchAll(/pid=(\d+)/g)].map((pm) => Number(pm[1]));
+    if (pids.length === 0) endpoints.push({ ...parsed, pid: null });
+    else for (const pid of pids) endpoints.push({ ...parsed, pid });
   }
   return endpoints;
 }
@@ -1140,9 +1167,9 @@ function getListeningEndpointsForPort(port) {
     return parseNetstatListeningEndpoints(result.stdout, port);
   }
   const lsof = spawnSync('lsof', ['-nP', `-iTCP:${port}`, '-sTCP:LISTEN'], { encoding: 'utf-8' });
-  if (lsof.status === 0) return parseLsofListeningEndpoints(lsof.stdout, port);
+  if (lsof.status === 0 && !lsof.error) return parseLsofListeningEndpoints(lsof.stdout, port);
   const ss = spawnSync('ss', ['-ltnp'], { encoding: 'utf-8' });
-  return parseSsListeningEndpoints(ss.stdout, port);
+  return ss.status === 0 && !ss.error ? parseSsListeningEndpoints(ss.stdout, port, ss.status) : [];
 }
 
 function listenerMatchesTarget(listener, target) {
@@ -1166,7 +1193,9 @@ function verifyListenerOwnership(listeners, ownedPids, target = null) {
   const host = resolvedTarget.host ?? '127.0.0.1';
   const port = resolvedTarget.port;
   assert(matchingListeners.length > 0, `core_listener_missing:${port}:host=${host}`);
-  const unowned = matchingListeners.filter((listener) => !owned.has(Number(listener.pid)));
+  const unowned = matchingListeners.filter((listener) => (
+    listener.pid === null || !owned.has(Number(listener.pid))
+  ));
   assert(
     unowned.length === 0,
     `core_listener_not_owned:${port}:listeners=${matchingListeners.map((l) => `${l.address}:${l.pid}`).join(',')}`,
@@ -1174,18 +1203,22 @@ function verifyListenerOwnership(listeners, ownedPids, target = null) {
   return { port, host, matchingListeners, ownedListeners: matchingListeners };
 }
 
-async function assertCoreLivenessAndOwnership(tree, port, label, listeners = null) {
+async function assertCoreLivenessAndOwnership(
+  tree, port, label, listeners = null, getListeners = getListeningEndpointsForPort,
+) {
   const state = await tree.getTreeState();
   assert(state.leader_alive === true, `${label}_leader_not_alive`);
-  const endpoints = listeners ?? getListeningEndpointsForPort(port);
+  const endpoints = listeners ?? getListeners(port);
   verifyListenerOwnership(endpoints, state.pids, { host: '127.0.0.1', port });
   return state;
 }
 
-async function assertPreProbeListenerOwnership(tree, port, before = null) {
+async function assertPreProbeListenerOwnership(
+  tree, port, before = null, getListeners = getListeningEndpointsForPort,
+) {
   const state = before ?? await tree.getTreeState();
   assert(state.leader_alive === true, `synodx_core_early_exit:${state.leader_exit_code}`);
-  const listeners = getListeningEndpointsForPort(port);
+  const listeners = getListeners(port);
   const target = { host: '127.0.0.1', port };
   const matching = listeners.filter((listener) => listenerMatchesTarget(listener, target));
   if (matching.length === 0) return { ready: false, listeners, state };
@@ -1193,7 +1226,9 @@ async function assertPreProbeListenerOwnership(tree, port, before = null) {
   return { ready: true, listeners, state };
 }
 
-async function waitForCoreReady(tree, registryPath, expectedProjectId, tmpProject, timeoutMs = 25000) {
+async function waitForCoreReady(tree, registryPath, expectedProjectId, tmpProject, timeoutMs = 25000, deps = {}) {
+  const getListeners = deps.getListeningEndpointsForPort ?? getListeningEndpointsForPort;
+  const probe = deps.probeCoreFeed ?? probeCoreFeed;
   const start = Date.now();
   while (Date.now() - start < timeoutMs) {
     const before = await tree.getTreeState();
@@ -1202,17 +1237,17 @@ async function waitForCoreReady(tree, registryPath, expectedProjectId, tmpProjec
     if (boundUrl) {
       const port = Number(new URL(boundUrl).port);
       verifyRegistryBinding(registryPath, expectedProjectId, tmpProject, port);
-      const pre = await assertPreProbeListenerOwnership(tree, port, before);
+      const pre = await assertPreProbeListenerOwnership(tree, port, before, getListeners);
       if (pre.ready) {
-        const probe = await probeCoreFeed(boundUrl, expectedProjectId);
-        await assertCoreLivenessAndOwnership(tree, port, 'real_core_post_probe', pre.listeners);
-        if (probe && probe.status === 200) {
+        const probeResult = await probe(boundUrl, expectedProjectId);
+        await assertCoreLivenessAndOwnership(tree, port, 'real_core_post_probe', null, getListeners);
+        if (probeResult && probeResult.status === 200) {
           assert(
-            isRecord(probe.body) && probe.body.project_id === expectedProjectId,
+            isRecord(probeResult.body) && probeResult.body.project_id === expectedProjectId,
             'real_core_direct_feed_project_mismatch',
           );
-          await assertCoreLivenessAndOwnership(tree, port, 'real_core_pre_accept');
-          return { url: boundUrl, body: probe.body, port, tree };
+          await assertCoreLivenessAndOwnership(tree, port, 'real_core_pre_accept', null, getListeners);
+          return { url: boundUrl, body: probeResult.body, port, tree };
         }
       }
     }
@@ -1301,36 +1336,57 @@ function spawnPosixSupervisedTree(pythonExe, commandArgs, options) {
   }
 }
 
+function parseSupervisorStdoutLine(line, failChannel) {
+  try {
+    return JSON.parse(line);
+  } catch (parseErr) {
+    failChannel(new Error(`supervisor_malformed_json:${String(parseErr?.message ?? parseErr)}:${line.slice(0, 200)}`));
+    return undefined;
+  }
+}
+
 function createSupervisorChannel(proc) {
   const queue = [];
   const waiters = [];
   let buffer = '';
   let stderr = '';
-  const failWaiters = (err) => {
-    for (const waiter of waiters.splice(0)) waiter.reject(err);
+  let channelError = null;
+  const failChannel = (err) => {
+    if (channelError) return;
+    channelError = err;
+    queue.length = 0;
+    for (const waiter of waiters.splice(0)) {
+      clearTimeout(waiter.timer);
+      waiter.reject(err);
+    }
   };
   proc.stdout.setEncoding('utf-8');
   proc.stderr.setEncoding('utf-8');
   proc.stderr.on('data', (chunk) => { stderr += chunk; });
   proc.stdout.on('data', (chunk) => {
+    if (channelError) return;
     buffer += chunk;
     let idx;
     while ((idx = buffer.indexOf('\n')) >= 0) {
       const line = buffer.slice(0, idx).trim();
       buffer = buffer.slice(idx + 1);
       if (!line) continue;
+      const parsed = parseSupervisorStdoutLine(line, failChannel);
+      if (channelError) return;
       const entry = waiters.shift();
       if (entry) {
         clearTimeout(entry.timer);
-        entry.resolve(JSON.parse(line));
-      } else queue.push(JSON.parse(line));
+        entry.resolve(parsed);
+      } else queue.push(parsed);
     }
   });
-  proc.once('error', (err) => failWaiters(err));
-  proc.once('exit', () => failWaiters(new Error(`supervisor_exit:${stderr.slice(-600)}`)));
+  proc.once('error', (err) => failChannel(err));
+  proc.stdin.on('error', (err) => failChannel(err));
+  proc.once('exit', () => failChannel(new Error(`supervisor_exit:${stderr.slice(-600)}`)));
   return {
     getStderr: () => stderr,
     nextLine(timeoutMs = 10000) {
+      if (channelError) return Promise.reject(channelError);
       if (queue.length > 0) return Promise.resolve(queue.shift());
       return new Promise((resolve, reject) => {
         const entry = { resolve, reject };
@@ -1344,7 +1400,7 @@ function createSupervisorChannel(proc) {
     },
     send(cmd, timeoutMs = 10000) {
       const next = this.nextLine(timeoutMs);
-      proc.stdin.write(`${cmd}\n`, 'utf-8');
+      if (!channelError) proc.stdin.write(`${cmd}\n`, 'utf-8');
       return next;
     },
   };
@@ -1420,9 +1476,7 @@ async function spawnWindowsSupervisedTree(pythonExe, commandArgs, options) {
     },
     async terminate() {
       if (terminated) return { terminated: true, remaining_pids: [] };
-      const result = await channel.send('TERMINATE', 10000);
-      terminated = true;
-      return result;
+      return channel.send('TERMINATE', 10000);
     },
   };
 }
@@ -1434,11 +1488,18 @@ function spawnSupervisedTree(pythonExe, commandArgs, options = {}) {
 
 async function terminateProcessTree(tree) {
   if (!tree) return { terminated: true, remaining_pids: [] };
+  if (tree.terminated === true) return { terminated: true, remaining_pids: [] };
   const result = await tree.terminate();
-  assert(
-    Array.isArray(result?.remaining_pids) && result.remaining_pids.length === 0,
-    `process_tree_survived_teardown:${JSON.stringify(result)}`,
-  );
+  const ok = !!result && result.terminated === true && !result.error
+    && Array.isArray(result.remaining_pids) && result.remaining_pids.length === 0;
+  if (!ok) {
+    if (canAttachProperties(tree)) tree.terminated = false;
+    const err = new Error(`process_tree_teardown_failed:${JSON.stringify(result)}`);
+    err.supervisorError = result?.error;
+    err.remainingPids = result?.remaining_pids;
+    throw err;
+  }
+  if (canAttachProperties(tree)) tree.terminated = true;
   return result;
 }
 
@@ -1447,8 +1508,9 @@ async function spawnRealCoreChild(pythonBin, childEnv, expectedProjectId, tmpPro
   const spawnTree = deps.spawnSupervisedTree ?? spawnSupervisedTree;
   const waitReady = deps.waitForCoreReady ?? waitForCoreReady;
   const terminateTree = deps.terminateProcessTree ?? terminateProcessTree;
+  const maxAttempts = 3;
   let lastError;
-  for (let attempt = 0; attempt < 3; attempt += 1) {
+  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
     const port = await findPort();
     const tree = await spawnTree(pythonBin, [
       '-B', '-m', 'synodx', 'dashboard', '--foreground', '--no-open',
@@ -1459,20 +1521,22 @@ async function spawnRealCoreChild(pythonBin, childEnv, expectedProjectId, tmpPro
       return { tree, url: ready.url, body: ready.body, port: ready.port };
     } catch (err) {
       lastError = err;
+      const output = tree.getOutput();
+      if (canAttachProperties(err)) err.startupDiagnostics = output.slice(-800);
+      let teardownErr = null;
       try {
         await terminateTree(tree);
-      } catch (teardownErr) {
-        attachCleanupError(err, teardownErr);
+      } catch (cleanupErr) {
+        teardownErr = cleanupErr;
+        attachCleanupError(err, cleanupErr);
       }
-      const output = tree.getOutput();
+      if (teardownErr) throw err;
       const bindConflict = /EADDRINUSE|address already in use|WinError 10048|bind|port/i.test(output);
-      if (!String(err?.message).startsWith('synodx_core_early_exit') || !bindConflict) {
-        if (canAttachProperties(err)) err.startupDiagnostics = output.slice(-800);
-        throw err;
-      }
+      const retryable = String(err?.message).startsWith('synodx_core_early_exit') && bindConflict;
+      if (!retryable || attempt === maxAttempts - 1) throw err;
     }
   }
-  throw new Error(`synodx_core_spawn_failed:${String(lastError?.message ?? '')}`);
+  throw lastError;
 }
 
 async function runRealCoreE2eeGate(opts) {
@@ -1819,6 +1883,250 @@ async function runSupervisedTreeSelfCheck(options) {
   }
 }
 
+function checkLsofParserFixtures() {
+  const port = 45999;
+  const linuxLsof = [
+    'COMMAND   PID USER   FD   TYPE DEVICE SIZE/OFF NODE NAME',
+    'python3   421 june   4u  IPv4 12345      0t0  TCP 127.0.0.1:45999 (LISTEN)',
+    'python3   421 june   5u  IPv6 12346      0t0  TCP [::1]:45999 (LISTEN)',
+    'python3   421 june   6u  IPv4 12347      0t0  TCP *:45999 (LISTEN)',
+    'python3   421 june   7u  IPv6 12348      0t0  TCP [::]:45999 (LISTEN)',
+    'python3   421 june   8u  IPv6 12349      0t0  TCP *:45999 (LISTEN)',
+    'python3   421 june   9u  IPv4 12350      0t0  TCP 127.0.0.1:45998 (LISTEN)',
+  ].join('\n');
+  const macosLsof = [
+    'COMMAND   PID USER   FD   TYPE             DEVICE SIZE/OFF NODE NAME',
+    'Python    421 june   4u  IPv4 0x1234567890      0t0  TCP 127.0.0.1:45999 (LISTEN)',
+    'Python    421 june   5u  IPv6 0x1234567891      0t0  TCP [::1]:45999 (LISTEN)',
+    'Python    421 june   6u  IPv4 0x1234567892      0t0  TCP *:45999 (LISTEN)',
+  ].join('\n');
+  const expected = [
+    { address: '127.0.0.1', family: 'ipv4', port, pid: 421 },
+    { address: '::1', family: 'ipv6', port, pid: 421 },
+    { address: '0.0.0.0', family: 'ipv4', port, pid: 421 },
+    { address: '::', family: 'ipv6', port, pid: 421 },
+    { address: '::', family: 'ipv6', port, pid: 421 },
+  ];
+  assert(JSON.stringify(parseLsofListeningEndpoints(linuxLsof, port)) === JSON.stringify(expected),
+    'lsof_linux_parser_fixture_mismatch');
+  assert(JSON.stringify(parseLsofListeningEndpoints(macosLsof, port)) === JSON.stringify(expected.slice(0, 3)),
+    'lsof_macos_parser_fixture_mismatch');
+  const fieldMode = 'p421\nP421\nn127.0.0.1:45999\nn[::1]:45999\n';
+  assert(parseLsofFieldModeEndpoints(fieldMode, port).length === 2, 'lsof_field_mode_parser_fixture_mismatch');
+  return true;
+}
+
+function checkSsParserFixtures() {
+  const port = 45999;
+  const target = { host: '127.0.0.1', port };
+  const ssRaw = [
+    'State   Recv-Q Send-Q Local Address:Port  Peer Address:Port  Process',
+    'LISTEN  0      511    0.0.0.0:45999      0.0.0.0:*          users:(("python3",pid=421,fd=4))',
+    'LISTEN  0      511    127.0.0.1:45999    0.0.0.0:*',
+  ].join('\n');
+  const ssEndpoints = parseSsListeningEndpoints(ssRaw, port);
+  assert(ssEndpoints.length === 2, 'ss_unattributed_listener_dropped');
+  assert(ssEndpoints.some((e) => e.address === '0.0.0.0' && e.pid === 421), 'ss_owned_listener_missing');
+  assert(ssEndpoints.some((e) => e.address === '127.0.0.1' && e.pid === null), 'ss_unknown_pid_not_null');
+  assert(parseSsListeningEndpoints(ssRaw, port, 1).length === 0, 'ss_nonzero_status_accepted');
+  const expectOwnershipReject = (listeners, label) => {
+    let message = '';
+    try {
+      verifyListenerOwnership(listeners, new Set([421]), target);
+    } catch (err) {
+      message = String(err?.message ?? '');
+    }
+    assert(message.includes('core_listener_not_owned'), label);
+  };
+  expectOwnershipReject(ssEndpoints, 'ss_unattributed_listener_failed_open');
+  const ssMixed = 'LISTEN 0 511 127.0.0.1:45999 0.0.0.0:* users:(("a",pid=421,fd=4),("b",pid=999,fd=5))';
+  const mixed = parseSsListeningEndpoints(ssMixed, port);
+  assert(mixed.length === 2 && mixed.some((e) => e.pid === 999), 'ss_multiple_pids_missing');
+  expectOwnershipReject(mixed, 'ss_unowned_pid_failed_open');
+  return true;
+}
+
+function checkPosixListenerParserFixtures() {
+  checkLsofParserFixtures();
+  checkSsParserFixtures();
+  return true;
+}
+
+async function checkFreshPostProbeOwnershipNegative(cleanups) {
+  const port = 45999;
+  const projectId = 'post-probe-project';
+  const tmpRoot = createTempDir(cleanups, 'synodx-live-post-probe-');
+  const registryPath = path.join(tmpRoot, 'registry.json');
+  fs.writeFileSync(registryPath, JSON.stringify({
+    projects: { [projectId]: { project_id: projectId, target_root: tmpRoot, dashboard_port: port } },
+  }));
+  const tree = {
+    getOutput: () => `http://127.0.0.1:${port}/?project=${projectId}\n`,
+    async getTreeState() { return { pids: [421], leader_alive: true, leader_exit_code: null }; },
+  };
+  let enumerations = 0;
+  const getListeners = () => {
+    enumerations += 1;
+    const pid = enumerations === 1 ? 421 : 999;
+    return [{ address: '127.0.0.1', family: 'ipv4', port, pid }];
+  };
+  let caught = null;
+  try {
+    await waitForCoreReady(tree, registryPath, projectId, tmpRoot, 2000, {
+      getListeningEndpointsForPort: getListeners,
+      probeCoreFeed: async () => ({ status: 200, body: { project_id: projectId } }),
+    });
+  } catch (err) {
+    caught = err;
+  }
+  assert(enumerations >= 2, 'post_probe_listener_not_reenumerated');
+  assert(String(caught?.message ?? '').includes('core_listener_not_owned'), 'post_probe_ownership_change_failed_open');
+  return true;
+}
+
+async function checkTerminateProcessTreeStrict() {
+  const cases = [
+    { terminated: false, error: 'QueryInformationJobObject failed: 6', remaining_pids: [] },
+    { terminated: false, error: 'TerminateJobObject failed: 5', remaining_pids: [999] },
+    { terminated: true, remaining_pids: [999] },
+  ];
+  for (const response of cases) {
+    let calls = 0;
+    const tree = {
+      terminated: false,
+      async terminate() { calls += 1; return response; },
+    };
+    let caught = null;
+    try {
+      await terminateProcessTree(tree);
+    } catch (err) {
+      caught = err;
+    }
+    assert(caught instanceof Error, `terminate_tree_accepted:${JSON.stringify(response)}`);
+    assert(tree.terminated === false, 'terminate_tree_cached_failure_as_success');
+    if (response.error) {
+      assert(String(caught.message).includes(response.error), 'terminate_tree_supervisor_error_lost');
+      assert(caught.supervisorError === response.error, 'terminate_tree_supervisor_error_field_lost');
+    }
+    if (response.remaining_pids.length > 0) {
+      assert(Array.isArray(caught.remainingPids) && caught.remainingPids.includes(response.remaining_pids[0]),
+        'terminate_tree_remaining_pids_lost');
+    }
+    let repeated = null;
+    try {
+      await terminateProcessTree(tree);
+    } catch (err) {
+      repeated = err;
+    }
+    assert(repeated instanceof Error && calls === 2, 'terminate_tree_repeat_returned_synthetic_success');
+  }
+  const okTree = { terminated: false, async terminate() { return { terminated: true, remaining_pids: [] }; } };
+  const okResult = await terminateProcessTree(okTree);
+  assert(okResult.terminated === true && okTree.terminated === true, 'terminate_tree_success_not_cached');
+  return true;
+}
+
+async function checkSupervisorHandshakeFailure(payload, expectedCode) {
+  const start = Date.now();
+  const proc = spawn(process.execPath, [
+    '-e', `process.stdout.write(${JSON.stringify(payload)}); setInterval(() => {}, 1000);`,
+  ], { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
+  proc.on('error', () => {});
+  const channel = createSupervisorChannel(proc);
+  let caught = null;
+  try {
+    await awaitSupervisorReady(proc, channel, 3000);
+  } catch (err) {
+    caught = err;
+  }
+  assert(String(caught?.message ?? '').includes(expectedCode), `handshake_failure_not_detected:${expectedCode}`);
+  assert(Date.now() - start < 2800, `handshake_failure_dangling_timer:${expectedCode}`);
+  assert(await waitForPidDeath(proc.pid, 2000), `handshake_failure_child_survived:${expectedCode}`);
+  let nextRejected = false;
+  try {
+    await channel.nextLine(50);
+  } catch (err) {
+    nextRejected = String(err?.message ?? '').includes(expectedCode)
+      || String(err?.message ?? '').includes('supervisor_exit');
+  }
+  assert(nextRejected, 'handshake_channel_error_not_terminal');
+  return true;
+}
+
+async function checkSupervisorChannelMalformedJson() {
+  await checkSupervisorHandshakeFailure('not-json\n', 'supervisor_malformed_json');
+  await checkSupervisorHandshakeFailure('{"event":"wrong"}\n', 'supervisor_not_ready');
+  return true;
+}
+
+async function checkSpawnRetryDiagnostics() {
+  const teardownError = new Error('supervisor_teardown_failed');
+  const readinessError = new Error('synodx_core_early_exit:1');
+  let spawnCount = 0;
+  const fakeTree = { getOutput: () => 'EADDRINUSE address already in use' };
+  let caught = null;
+  try {
+    await spawnRealCoreChild('python', {}, 'proj', '/tmp', '/tmp/log', {
+      findFreeLoopbackPort: async () => 45123,
+      spawnSupervisedTree: async () => { spawnCount += 1; return fakeTree; },
+      waitForCoreReady: async () => { throw readinessError; },
+      terminateProcessTree: async () => { throw teardownError; },
+    });
+  } catch (err) {
+    caught = err;
+  }
+  assert(caught === readinessError, 'teardown_failure_retry_identity_lost');
+  assert(spawnCount === 1, 'teardown_failure_aborted_retry_expected');
+  assert(Array.isArray(caught.cleanupErrors) && caught.cleanupErrors.includes(teardownError),
+    'teardown_failure_cleanup_error_missing');
+  assert(typeof caught.startupDiagnostics === 'string', 'teardown_failure_diagnostics_missing');
+  let attempts = 0;
+  const finalError = new Error('synodx_core_spawn_exhausted_final');
+  let exhausted = null;
+  try {
+    await spawnRealCoreChild('python', {}, 'proj', '/tmp', '/tmp/log', {
+      findFreeLoopbackPort: async () => 45123,
+      spawnSupervisedTree: async () => ({ getOutput: () => 'EADDRINUSE address already in use' }),
+      waitForCoreReady: async () => {
+        attempts += 1;
+        if (attempts === 3) throw finalError;
+        throw new Error(`synodx_core_early_exit:${attempts}`);
+      },
+      terminateProcessTree: async () => ({ terminated: true, remaining_pids: [] }),
+    });
+  } catch (err) {
+    exhausted = err;
+  }
+  assert(attempts === 3 && exhausted === finalError, 'retry_exhaustion_final_error_lost');
+  assert(String(exhausted.stack).includes('synodx_core_spawn_exhausted_final'), 'retry_exhaustion_stack_lost');
+  assert(typeof exhausted.startupDiagnostics === 'string', 'retry_exhaustion_diagnostics_lost');
+  return true;
+}
+
+async function checkNestedCleanupErrorsAppended() {
+  const innerCleanupErr = new Error('inner_cleanup_failure');
+  const extraCleanupErr = new Error('inner_extra_cleanup_failure');
+  const outerCleanupErr = new Error('outer_cleanup_failure');
+  const primaryError = new Error('nested_primary_failure');
+  primaryError.cleanupErrors = [innerCleanupErr];
+  let thrown = null;
+  try {
+    await runWithManagedCleanup(async () => {
+      await runWithManagedCleanup(async () => {
+        throw primaryError;
+      }, [async () => { throw extraCleanupErr; }]);
+    }, [async () => { throw outerCleanupErr; }]);
+  } catch (err) {
+    thrown = err;
+  }
+  assert(thrown === primaryError, 'nested_cleanup_primary_error_lost');
+  assert(Array.isArray(thrown.cleanupErrors), 'nested_cleanup_errors_missing');
+  assert(thrown.cleanupErrors.includes(innerCleanupErr), 'nested_cleanup_inner_error_lost');
+  assert(thrown.cleanupErrors.includes(extraCleanupErr), 'nested_cleanup_extra_error_lost');
+  assert(thrown.cleanupErrors.includes(outerCleanupErr), 'nested_cleanup_outer_error_lost');
+  return true;
+}
+
 async function runNegativeSelfChecks(options = {}) {
   const cleanups = options.cleanups ?? [];
   const tempDir = createTempDir(cleanups, 'synodx-live-negative-');
@@ -1827,12 +2135,18 @@ async function runNegativeSelfChecks(options = {}) {
   checkSanitizedGitEnv(gitTemplateDir);
   checkListenerOwnershipMatrix();
   checkPathInsideRealRootNegative();
+  checkPosixListenerParserFixtures();
   await checkListenerOwnershipNegative(cleanups);
   await checkPreProbeOwnershipNegative(cleanups);
+  await checkFreshPostProbeOwnershipNegative(cleanups);
   await checkManagedCleanupNegative();
   await checkAsyncRejectionManagedCleanup();
   await checkManagedCleanupFalsyRejections();
+  await checkNestedCleanupErrorsAppended();
   await checkReadinessErrorPreservedNegative();
+  await checkTerminateProcessTreeStrict();
+  await checkSpawnRetryDiagnostics();
+  await checkSupervisorChannelMalformedJson();
   const pythonBin = options.pythonBin ?? process.env.SYNODX_PYTHON ?? 'python';
   await checkStalledHandshakeNegative(pythonBin);
   if (options.pythonBin) {

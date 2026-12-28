@@ -207,10 +207,13 @@ function auditDualHostCalls(
 }
 
 /**
- * REV-010: settlement is scoped strictly to `delayedHostASocket.socketId`.
- * `httpFinished` is awaited before any delivery branch can settle, and the delivery
- * message baseline is re-armed at httpFinished so an earlier unrelated message cannot
- * masquerade as the delayed response.
+ * REV-010 / R4-REV-008: settlement is scoped strictly to `delayedHostASocket.socketId`
+ * and BOTH branches (close and delivery) are gated on `httpFinished` settling first.
+ * Closure of the exact socket is observed continuously even before `httpFinished`
+ * resolves (recorded as `exactSocketClosed`), and any rejection of `httpFinished`
+ * propagates instead of allowing `'closed'` to succeed. The delivery message baseline
+ * is re-armed at httpFinished so an earlier unrelated message cannot masquerade as the
+ * delayed response.
  */
 async function waitForDelayedSocketSettlement(config: {
   delayedHostASocket: ObservedSocket;
@@ -225,29 +228,46 @@ async function waitForDelayedSocketSettlement(config: {
     delayedHostASocket, observedCloseEvents, delayedMessageBaseline,
     httpFinished, tick = () => actTick(20), timeoutMs = 3000,
   } = config;
-  let httpFinishedResolved = false;
-  let postHttpFinishedMessageBaseline: number | null = null;
-  // Arm the delivery baseline at the exact moment httpFinished resolves so neither
-  // an earlier unrelated message nor a message arriving in the microtask gap can
-  // masquerade as the delayed response.
-  void Promise.resolve(httpFinished).then(() => {
-    httpFinishedResolved = true;
-    postHttpFinishedMessageBaseline = Math.max(
-      delayedMessageBaseline,
-      delayedHostASocket.messageCount,
-    );
-  }, () => undefined);
   const start = Date.now();
   const isThisSocketClosed = () =>
     delayedHostASocket.closed
     || observedCloseEvents.some((ev) => ev.socketId === delayedHostASocket.socketId);
+  // Continuously observe whether the exact delayed socket closed (including before
+  // httpFinished resolves) without settling early. A rejected httpFinished is recorded
+  // and rethrown below so it can never resolve 'closed'.
+  let exactSocketClosed = isThisSocketClosed();
+  const httpState: {
+    settled: 'pending' | 'resolved' | 'rejected';
+    error: unknown;
+    postHttpFinishedMessageBaseline: number | null;
+  } = { settled: 'pending', error: undefined, postHttpFinishedMessageBaseline: null };
+  void Promise.resolve(httpFinished).then(() => {
+    httpState.settled = 'resolved';
+    // Arm the delivery baseline at the exact moment httpFinished resolves so neither
+    // an earlier unrelated message nor a message arriving in the microtask gap can
+    // masquerade as the delayed response.
+    httpState.postHttpFinishedMessageBaseline = Math.max(
+      delayedMessageBaseline,
+      delayedHostASocket.messageCount,
+    );
+  }, (err: unknown) => {
+    httpState.settled = 'rejected';
+    httpState.error = err;
+  });
   for (;;) {
-    // Close branch: ONLY the exact delayed Host A socket closes.
+    exactSocketClosed = exactSocketClosed || isThisSocketClosed();
+    if (httpState.settled === 'rejected') throw httpState.error;
+    if (httpState.settled === 'resolved') break;
+    if (Date.now() - start > timeoutMs) throw new Error('delayed_socket_settlement_timeout');
+    await tick();
+  }
+  // httpFinished has resolved: only now may either branch settle.
+  // Close branch: ONLY the exact delayed Host A socket closes.
+  if (exactSocketClosed || isThisSocketClosed()) return 'closed';
+  for (;;) {
     if (isThisSocketClosed()) return 'closed';
     // Delivery branch: message on THAT socket strictly after httpFinished (hence after release).
-    if (httpFinishedResolved && delayedHostASocket.messageCount > postHttpFinishedMessageBaseline!) {
-      return 'delivered';
-    }
+    if (delayedHostASocket.messageCount > httpState.postHttpFinishedMessageBaseline!) return 'delivered';
     if (Date.now() - start > timeoutMs) throw new Error('delayed_socket_settlement_timeout');
     await tick();
   }
@@ -1023,6 +1043,81 @@ describe('S5 Wave 2A mounted full-stack E2E', () => {
         reason: 'relay_shutting_down',
       });
       expect(await closeSettlement).toBe('closed');
+    });
+
+    test('waitForDelayedSocketSettlement stays pending on pre-httpFinished exact socket close until httpFinished resolves', async () => {
+      for (const viaSocketFlag of [false, true]) {
+        const delayedHostASocket: ObservedSocket = {
+          socketId: 9,
+          url: 'wss://relay.example/ws?host_id=host-a',
+          hostId: 'host-a',
+          channelId: 'mob-1',
+          isOpen: true,
+          closed: false,
+          messageCount: 0,
+        };
+        const observedCloseEvents: ObservedCloseEvent[] = [];
+        let resolveHttpFinished!: () => void;
+        const httpFinished = new Promise<void>((resolve) => { resolveHttpFinished = resolve; });
+        let settled = false;
+        const settlement = waitForDelayedSocketSettlement({
+          delayedHostASocket,
+          observedCloseEvents,
+          delayedMessageBaseline: 0,
+          httpFinished,
+          tick: () => tick(5),
+          timeoutMs: 1000,
+        }).then((result) => { settled = true; return result; });
+
+        // Close the EXACT delayed socket before httpFinished resolves.
+        observedCloseEvents.push({
+          socketId: delayedHostASocket.socketId,
+          url: delayedHostASocket.url,
+          code: 1001,
+          reason: 'relay_shutting_down',
+        });
+        if (viaSocketFlag) {
+          delayedHostASocket.isOpen = false;
+          delayedHostASocket.closed = true;
+        }
+        await tick(30);
+        expect(settled).toBe(false);
+        resolveHttpFinished();
+        expect(await settlement).toBe('closed');
+      }
+    });
+
+    test('waitForDelayedSocketSettlement rejects with HTTP error even after exact socket closed', async () => {
+      const delayedHostASocket: ObservedSocket = {
+        socketId: 11,
+        url: 'wss://relay.example/ws?host_id=host-a',
+        hostId: 'host-a',
+        channelId: 'mob-1',
+        isOpen: false,
+        closed: true,
+        messageCount: 0,
+      };
+      const observedCloseEvents: ObservedCloseEvent[] = [{
+        socketId: delayedHostASocket.socketId,
+        url: delayedHostASocket.url,
+        code: 1001,
+        reason: 'relay_shutting_down',
+      }];
+      const httpError = new Error('delayed_feed_http_failed');
+      let rejectHttpFinished!: (err: unknown) => void;
+      const httpFinished = new Promise<void>((_resolve, reject) => { rejectHttpFinished = reject; });
+      const settlement = waitForDelayedSocketSettlement({
+        delayedHostASocket,
+        observedCloseEvents,
+        delayedMessageBaseline: 0,
+        httpFinished,
+        tick: () => tick(5),
+        timeoutMs: 1000,
+      });
+      // Give the observer time to record the already-closed exact socket before rejecting HTTP.
+      await tick(20);
+      rejectHttpFinished(httpError);
+      await expect(settlement).rejects.toBe(httpError);
     });
 
     test('findActiveOpenSocketForHost rejects a leaked older open Host A socket', () => {
