@@ -150,8 +150,6 @@
       "packages",
       "scripts"
     ],
-    "legacy_function_caps": {
-      "packages/relay/src/server.ts#createBlindRelayServer": 200
-    }
+    "legacy_function_caps": {}
   }
 }
