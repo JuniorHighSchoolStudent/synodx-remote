@@ -891,12 +891,20 @@ export class HostBridgeStore {
   revokeDevice(deviceId: string): boolean {
     return withStateLockSync(
       this.stateLockPath,
-      (assertLockOwned) => this.applyRevokeLocked(deviceId, assertLockOwned),
+      (assertLockOwned) => this.applyRevokeLocked(deviceId, assertLockOwned).revoked,
       this.lockOptions,
     );
   }
 
   async revokeDeviceAsync(deviceId: string, lockOptions?: StateLockOptions): Promise<boolean> {
+    return (await this.revokeDeviceWithEpoch(deviceId, lockOptions)).revoked;
+  }
+
+  /** Captures the exact revoked keyEpoch atomically inside the locked state mutation. */
+  async revokeDeviceWithEpoch(
+    deviceId: string,
+    lockOptions?: StateLockOptions,
+  ): Promise<{ revoked: boolean; revokedKeyEpoch?: number }> {
     return withStateLock(
       this.stateLockPath,
       (assertLockOwned) => this.applyRevokeLocked(deviceId, assertLockOwned),
@@ -904,17 +912,21 @@ export class HostBridgeStore {
     );
   }
 
-  private applyRevokeLocked(deviceId: string, assertLockOwned: () => void): boolean {
+  private applyRevokeLocked(
+    deviceId: string,
+    assertLockOwned: () => void,
+  ): { revoked: boolean; revokedKeyEpoch?: number } {
     const disk = this.requireAuthoritativeDiskState();
+    const target = disk.devices[deviceId];
     const merged = mergeRevokedDevice(disk, deviceId);
-    if (!merged.found) {
+    if (!merged.found || !target) {
       this.applyWrittenState(disk);
-      return false;
+      return { revoked: false };
     }
     const next = validateBridgeState(merged.next);
     writeJsonAtomic(this.filePath, next, assertLockOwned);
     this.applyWrittenState(next);
-    return true;
+    return { revoked: true, revokedKeyEpoch: target.keyEpoch };
   }
 
   private requireAuthoritativeDiskState(): HostBridgeState {

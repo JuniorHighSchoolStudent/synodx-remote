@@ -50,7 +50,10 @@ export interface WeComCallbackHandlerConfig {
   expectedProjectId?: string;
   callbackDeadlineMs?: number;
   maxSkewSec?: number;
+  /** Wall-clock source for WeCom CreateTime skew validation. */
   nowMs?: () => number;
+  /** Monotonic elapsed clock for receipt-relative deadline accounting. */
+  monotonicNowMs?: () => number;
   readAuthoritativeState?: ReadAuthStateFn;
 }
 
@@ -102,24 +105,26 @@ function isRetryableRpcStatus(status: number): boolean {
 export class WeComCallbackHandler {
   private readonly config: WeComCallbackHandlerConfig;
   private readonly nowMs: () => number;
+  private readonly monotonicNowMs: () => number;
   private readonly callbackDeadlineMs: number;
   private readonly deduper = new BoundedEventDeduper<WeComCachedHttpOutcome>();
 
   constructor(config: WeComCallbackHandlerConfig) {
     this.config = config;
     this.nowMs = config.nowMs ?? (() => Date.now());
+    this.monotonicNowMs = config.monotonicNowMs ?? (() => performance.now());
     this.callbackDeadlineMs = config.callbackDeadlineMs ?? 2200;
   }
 
   async handleRequest(req: WeComCallbackReqFrame): Promise<WeComCallbackResFrame> {
-    const receivedAtMs = this.nowMs();
+    const receivedAtMonoMs = this.monotonicNowMs();
     if (!Number.isSafeInteger(req.remaining_ms) || req.remaining_ms < 1) {
       return reply(req.callback_id, 503, 'retry_later');
     }
-    const deadlineAtMs = receivedAtMs + Math.min(this.callbackDeadlineMs, req.remaining_ms);
+    const deadlineMonoMs = receivedAtMonoMs + Math.min(this.callbackDeadlineMs, req.remaining_ms);
     if (req.method === 'GET') return this.handleGetChallenge(req);
     if (req.method !== 'POST') return reply(req.callback_id, 405, 'method_not_allowed');
-    return this.handlePost(req, deadlineAtMs);
+    return this.handlePost(req, deadlineMonoMs);
   }
 
   private handleGetChallenge(req: WeComCallbackReqFrame): WeComCallbackResFrame {
@@ -173,15 +178,15 @@ export class WeComCallbackHandler {
 
   private async handlePost(
     req: WeComCallbackReqFrame,
-    deadlineAtMs: number,
+    deadlineMonoMs: number,
   ): Promise<WeComCallbackResFrame> {
     const parsed = this.parseCallback(req);
     if (!parsed) return reply(req.callback_id, 403, 'forbidden');
-    if (deadlineAtMs - this.nowMs() <= 0) return reply(req.callback_id, 503, 'retry_later');
+    if (deadlineMonoMs - this.monotonicNowMs() <= 0) return reply(req.callback_id, 503, 'retry_later');
     const began = this.deduper.begin(parsed.eventId, this.nowMs());
     if (began.status === 'committed') return fromOutcome(req.callback_id, began.outcome);
     if (began.status !== 'acquired') return reply(req.callback_id, 503, 'retry_later');
-    return this.executeAuthorized(req, parsed, began.attemptId, deadlineAtMs);
+    return this.executeAuthorized(req, parsed, began.attemptId, deadlineMonoMs);
   }
 
   private beginSettlement(eventId: string, attemptId: number): AttemptSettlement {
@@ -203,7 +208,7 @@ export class WeComCallbackHandler {
     req: WeComCallbackReqFrame,
     parsed: AuthorizedCallback,
     attemptId: number,
-    deadlineAtMs: number,
+    deadlineMonoMs: number,
   ): Promise<WeComCallbackResFrame> {
     const settlement = this.beginSettlement(parsed.eventId, attemptId);
     try {
@@ -214,7 +219,7 @@ export class WeComCallbackHandler {
           this.config.hostId,
           this.config.hostPublicKey,
         ));
-      if (!auth.ok || deadlineAtMs - this.nowMs() <= 0) {
+      if (!auth.ok || deadlineMonoMs - this.monotonicNowMs() <= 0) {
         settlement.abort();
         return reply(req.callback_id, 503, 'retry_later');
       }
@@ -223,7 +228,7 @@ export class WeComCallbackHandler {
         settlement.commit(FORBIDDEN_OUTCOME);
         return fromOutcome(req.callback_id, FORBIDDEN_OUTCOME);
       }
-      return await this.executeIntentRpc(req, parsed, dev.deviceToken, deadlineAtMs, settlement);
+      return await this.executeIntentRpc(req, parsed, dev.deviceToken, deadlineMonoMs, settlement);
     } catch {
       settlement.abort();
       return reply(req.callback_id, 503, 'retry_later');
@@ -236,7 +241,7 @@ export class WeComCallbackHandler {
     req: WeComCallbackReqFrame,
     parsed: AuthorizedCallback,
     deviceToken: string,
-    deadlineAtMs: number,
+    deadlineMonoMs: number,
     settlement: AttemptSettlement,
   ): Promise<WeComCallbackResFrame> {
     const rpcReq: RpcRequestEnvelope = {
@@ -257,6 +262,12 @@ export class WeComCallbackHandler {
         },
       },
     };
+    // Final pre-dispatch deadline check on the monotonic clock: never call executeRpc past deadline.
+    const remainingBeforeRpc = deadlineMonoMs - this.monotonicNowMs();
+    if (remainingBeforeRpc <= 0) {
+      settlement.abort();
+      return reply(req.callback_id, 503, 'retry_later');
+    }
     const controller = new AbortController();
     let expired = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -265,7 +276,7 @@ export class WeComCallbackHandler {
         expired = true;
         controller.abort();
         resolve(null);
-      }, Math.max(1, deadlineAtMs - this.nowMs()));
+      }, Math.max(1, deadlineMonoMs - this.monotonicNowMs()));
     });
     try {
       const rpcPromise = this.config.localClient.executeRpc(rpcReq, deviceToken, {
@@ -276,7 +287,7 @@ export class WeComCallbackHandler {
         settlement.abort();
         return reply(req.callback_id, 503, 'retry_later');
       }
-      if (deadlineAtMs - this.nowMs() <= 0) {
+      if (deadlineMonoMs - this.monotonicNowMs() <= 0) {
         settlement.abort();
         return reply(req.callback_id, 503, 'retry_later');
       }

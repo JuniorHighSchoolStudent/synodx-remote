@@ -7,6 +7,7 @@ import {
   withStateLock,
   type AuthoritativeHostStateResult,
   type HostBridgeState,
+  type HostBridgeStore,
 } from './hostStore.js';
 
 const VAPID_SUBJECT = 'https://synodx.local';
@@ -198,18 +199,25 @@ function toActiveSubscription(record: WebPushSubscriptionRecord): WebPushActiveS
   };
 }
 
+export interface WebPushSubscriptionCoordinatorOptions {
+  /** Deterministic test barrier invoked before a generation-fenced purge begins. */
+  beforePurge?: () => Promise<void> | void;
+}
+
 export class WebPushSubscriptionCoordinator {
   readonly maxPerDevice = 4;
   readonly maxTotal = 128;
   readonly maxRevokedEpochByDevice = new Map<string, number>();
   private readonly filePath: string;
   private readonly lockPath: string;
+  private readonly options?: WebPushSubscriptionCoordinatorOptions;
   private mutex: Promise<void> = Promise.resolve();
 
-  constructor(stateDir: string) {
+  constructor(stateDir: string, options?: WebPushSubscriptionCoordinatorOptions) {
     mkdirSync(stateDir, { recursive: true });
     this.filePath = path.join(stateDir, 'webpush-subscriptions.json');
     this.lockPath = path.join(stateDir, 'webpush-subscriptions.lock');
+    this.options = options;
   }
 
   private async withMutex<T>(fn: () => Promise<T>): Promise<T> {
@@ -236,26 +244,42 @@ export class WebPushSubscriptionCoordinator {
     records: WebPushSubscriptionRecord[],
     identity: WebPushPairingIdentity,
     auth: HostBridgeState,
+    protectedSubscriptionId: string,
   ): void {
     const isStale = (r: WebPushSubscriptionRecord): boolean =>
       !isLiveOwner(r, auth, this.maxRevokedEpochByDevice);
-    const own = records.filter((r) => r.deviceId === identity.deviceId);
-    if (own.length > this.maxPerDevice) {
+    const isProtected = (r: WebPushSubscriptionRecord): boolean =>
+      r.subscriptionId === protectedSubscriptionId;
+    const protectedOwnCount = records.filter(
+      (r) => r.deviceId === identity.deviceId && isProtected(r),
+    ).length;
+    const own = records.filter(
+      (r) => r.deviceId === identity.deviceId && !isProtected(r),
+    );
+    const ownBudget = Math.max(0, this.maxPerDevice - protectedOwnCount);
+    if (own.length > ownBudget) {
+      // STALE records sort first so they are evicted before live records.
       const sorted = [...own].sort(
-        (a, b) => Number(isStale(a)) - Number(isStale(b)) || a.updatedAt - b.updatedAt,
+        (a, b) => Number(isStale(b)) - Number(isStale(a)) || a.updatedAt - b.updatedAt,
       );
-      const drop = new Set(sorted.slice(0, sorted.length - this.maxPerDevice).map((r) => r.subscriptionId));
+      const drop = new Set(sorted.slice(0, own.length - ownBudget).map((r) => r.subscriptionId));
       for (let i = records.length - 1; i >= 0; i -= 1) {
         if (drop.has(records[i]!.subscriptionId)) records.splice(i, 1);
       }
     }
     if (records.length <= this.maxTotal) return;
     for (let i = records.length - 1; i >= 0; i -= 1) {
-      if (isStale(records[i]!)) records.splice(i, 1);
+      const r = records[i]!;
+      if (!isProtected(r) && isStale(r)) records.splice(i, 1);
     }
     if (records.length > this.maxTotal) {
-      records.sort((a, b) => a.updatedAt - b.updatedAt);
-      records.splice(0, records.length - this.maxTotal);
+      const protectedRecord = records.find(isProtected);
+      const rest = records
+        .filter((r) => !isProtected(r))
+        .sort((a, b) => a.updatedAt - b.updatedAt);
+      const restBudget = Math.max(0, this.maxTotal - (protectedRecord ? 1 : 0));
+      const kept = rest.slice(Math.max(0, rest.length - restBudget));
+      records.splice(0, records.length, ...(protectedRecord ? [protectedRecord, ...kept] : kept));
     }
   }
 
@@ -297,7 +321,7 @@ export class WebPushSubscriptionCoordinator {
         updatedAt: Date.now(),
       };
       records.push(record);
-      this.enforceBounds(records, identity, auth.state);
+      this.enforceBounds(records, identity, auth.state, record.subscriptionId);
       this.persist(records, assertLockOwned);
       return { ok: true, status: 200, subscription_id: record.subscriptionId };
     });
@@ -355,6 +379,7 @@ export class WebPushSubscriptionCoordinator {
   }
 
   async removeSubscriptionsUpToEpoch(deviceId: string, maxRevokedEpoch: number): Promise<number> {
+    await this.options?.beforePurge?.();
     return this.runLocked((assertLockOwned) => {
       const records = readSubscriptionsFile(this.filePath);
       const next = records.filter((r) => !(r.deviceId === deviceId && r.keyEpoch <= maxRevokedEpoch));
@@ -374,5 +399,38 @@ export class WebPushSubscriptionCoordinator {
       if (removed) this.persist(next, assertLockOwned);
       return removed;
     });
+  }
+}
+
+export interface RevokeDeviceAndCleanupWebPushParams {
+  store: Pick<HostBridgeStore, 'revokeDeviceWithEpoch'>;
+  deviceId: string;
+  coordinator?: WebPushSubscriptionCoordinator;
+  stateDir: string;
+}
+
+export interface RevokeDeviceAndCleanupWebPushResult {
+  revoked: boolean;
+  revokedKeyEpoch?: number;
+  webpushCleanupOk: boolean;
+  webpushCleanupPending: boolean;
+}
+
+/** Shared generation-fenced revocation + WebPush cleanup for daemon and CLI. */
+export async function revokeDeviceAndCleanupWebPush(
+  params: RevokeDeviceAndCleanupWebPushParams,
+): Promise<RevokeDeviceAndCleanupWebPushResult> {
+  const { store, deviceId, stateDir } = params;
+  const { revoked, revokedKeyEpoch } = await store.revokeDeviceWithEpoch(deviceId);
+  const coordinator = params.coordinator ?? new WebPushSubscriptionCoordinator(stateDir);
+  if (!revoked || revokedKeyEpoch === undefined) {
+    return { revoked, revokedKeyEpoch, webpushCleanupOk: true, webpushCleanupPending: false };
+  }
+  try {
+    coordinator.recordRevocation(deviceId, revokedKeyEpoch);
+    await coordinator.removeSubscriptionsUpToEpoch(deviceId, revokedKeyEpoch);
+    return { revoked, revokedKeyEpoch, webpushCleanupOk: true, webpushCleanupPending: false };
+  } catch {
+    return { revoked, revokedKeyEpoch, webpushCleanupOk: false, webpushCleanupPending: true };
   }
 }

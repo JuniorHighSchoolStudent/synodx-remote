@@ -33,7 +33,10 @@ export interface LoopbackClientOptions {
   fetchFn?: typeof fetch;
   hostId?: string;
   getLatestCursor?: () => string;
+  supplementaryInboxTimeoutMs?: number;
 }
+
+const DEFAULT_SUPPLEMENTARY_INBOX_TIMEOUT_MS = 1500;
 
 export interface JsonFetchResult {
   status: number;
@@ -86,9 +89,14 @@ export class LoopbackSynodxClient {
   private readonly fetchImpl: typeof fetch;
   private readonly hostId: string;
   private readonly getLatestCursor?: () => string;
+  private readonly supplementaryInboxTimeoutMs: number;
 
   constructor(localBaseUrl: string, fetchFnOrOptions?: typeof fetch | LoopbackClientOptions) {
     this.baseUrl = assertLoopbackBaseUrl(localBaseUrl);
+    this.supplementaryInboxTimeoutMs =
+      typeof fetchFnOrOptions === 'function'
+        ? DEFAULT_SUPPLEMENTARY_INBOX_TIMEOUT_MS
+        : fetchFnOrOptions?.supplementaryInboxTimeoutMs ?? DEFAULT_SUPPLEMENTARY_INBOX_TIMEOUT_MS;
     if (typeof fetchFnOrOptions === 'function') {
       this.fetchImpl = fetchFnOrOptions;
       this.hostId = 'local-host';
@@ -172,10 +180,11 @@ export class LoopbackSynodxClient {
       this.fetchImpl,
     );
     if (upstream.status === 200 && isValidNativeFeedBody(upstream.body, req.query?.expected_revision)) {
+      const { resolved_help_ids: _ignored, ...cleanBody } = upstream.body;
       try {
-        return await this.attachResolvedHelpIds(req, deviceToken, headers, signal, upstream.body);
+        return await this.attachResolvedHelpIds(req, headers, signal, cleanBody);
       } catch {
-        return upstream;
+        return { status: 200, body: cleanBody };
       }
     }
     if (upstream.status !== 404) return upstream;
@@ -187,20 +196,50 @@ export class LoopbackSynodxClient {
     });
   }
 
+  private async fetchSupplementaryInbox(
+    url: string,
+    headers: Record<string, string>,
+    signal: AbortSignal | undefined,
+  ): Promise<JsonFetchResult | null> {
+    const controller = new AbortController();
+    const onUpstreamAbort = () => controller.abort();
+    if (signal?.aborted) controller.abort();
+    else signal?.addEventListener('abort', onUpstreamAbort, { once: true });
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timedOut = new Promise<null>((resolve) => {
+      timer = setTimeout(() => {
+        controller.abort();
+        resolve(null);
+      }, Math.max(1, this.supplementaryInboxTimeoutMs));
+    });
+    try {
+      return await Promise.race([
+        fetchJsonResponse(
+          url,
+          { method: 'GET', headers, redirect: 'error', signal: controller.signal },
+          this.fetchImpl,
+        ),
+        timedOut,
+      ]);
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+      signal?.removeEventListener('abort', onUpstreamAbort);
+    }
+  }
+
   private async attachResolvedHelpIds(
     req: RpcRequestEnvelope,
-    deviceToken: string,
     headers: Record<string, string>,
     signal: AbortSignal | undefined,
     feedBody: Record<string, unknown>,
   ): Promise<JsonFetchResult> {
     const query = typeof req.query?.project === 'string' ? { project: req.query.project } : undefined;
-    const inbox = await fetchJsonResponse(
+    const inbox = await this.fetchSupplementaryInbox(
       this.buildTarget('/api/v1/inbox', query),
-      { method: 'GET', headers, redirect: 'error', signal },
-      this.fetchImpl,
+      headers,
+      signal,
     );
-    if (inbox.status !== 200 || !isRecord(inbox.body)) return { status: 200, body: feedBody };
+    if (!inbox || inbox.status !== 200 || !isRecord(inbox.body)) return { status: 200, body: feedBody };
     const inboxBody = inbox.body;
     const feedRevision = feedBody.inbox_revision;
     if (!isPositiveSafeInt(inboxBody.inbox_revision) || inboxBody.inbox_revision !== feedRevision) {

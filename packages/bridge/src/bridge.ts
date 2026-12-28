@@ -24,7 +24,12 @@ import {
 } from './hostStore.js';
 import { LoopbackSynodxClient } from './localClient.js';
 import { LoopbackSseSubscriber } from './sseSubscriber.js';
-import type { ReadAuthStateFn, WebPushSubscriptionCoordinator } from './webpushStore.js';
+import path from 'node:path';
+import {
+  revokeDeviceAndCleanupWebPush,
+  type ReadAuthStateFn,
+  type WebPushSubscriptionCoordinator,
+} from './webpushStore.js';
 import type { WeComCallbackHandler, WeComCallbackReqFrame, WeComCallbackResFrame } from './wecomCallbackHandler.js';
 
 export interface HostOutboundBridgeOptions {
@@ -531,16 +536,15 @@ export class HostOutboundBridge {
   }
 
   async revokeDeviceAsync(deviceId: string): Promise<boolean> {
-    const before = this.options.store.getDevice(deviceId);
-    const revoked = await this.options.store.revokeDeviceAsync(deviceId);
+    const result = await revokeDeviceAndCleanupWebPush({
+      store: this.options.store,
+      deviceId,
+      coordinator: this.options.webPushCoordinator,
+      stateDir: path.dirname(this.options.store.stateFilePath),
+    });
     this.sessions.delete(deviceId);
     this.sendRevoke(deviceId);
-    const keyEpoch = this.options.store.getDevice(deviceId)?.keyEpoch ?? before?.keyEpoch;
-    if (keyEpoch !== undefined) {
-      this.options.webPushCoordinator?.recordRevocation(deviceId, keyEpoch);
-      await this.options.webPushCoordinator?.removeSubscriptionsUpToEpoch(deviceId, keyEpoch);
-    }
-    return revoked;
+    return result.revoked;
   }
 
   private sendRevoke(channelId: string): void {

@@ -10,6 +10,7 @@ import {
   parseFeishuBindingsJson,
   parseWeComBindingsJson,
   validateVapidConfig,
+  type WeComUserIdBinding,
   type FeishuAppNotifierConfig,
   type FeishuReceiveIdType,
   type NotifierChannel,
@@ -175,6 +176,25 @@ export function resolveWebPushEnv(
   return { vapidKeys, subject };
 }
 
+/** Side-effect-free validity check shared with `bridge info`. */
+export function isWebPushConfigValid(env: NodeJS.ProcessEnv, stateDir: string): boolean {
+  try {
+    return resolveWebPushEnv(env, stateDir) !== undefined;
+  } catch {
+    return false;
+  }
+}
+
+interface ValidatedWeComCallbackCredentials {
+  token: string;
+  aesKey: string;
+  bindings: readonly WeComUserIdBinding[];
+  corpId: string;
+  expectedAgentId?: number;
+  callbackDeadlineMs: number;
+  maxSkewSec: number;
+}
+
 function isValidWeComAesKey(aesKey: string): boolean {
   if (!/^[A-Za-z0-9+/]{43}$/.test(aesKey)) return false;
   const raw = Buffer.from(`${aesKey}=`, 'base64');
@@ -208,10 +228,9 @@ export interface WeComCallbackEnvDeps {
   readAuthoritativeState?: ReadAuthStateFn;
 }
 
-export function resolveWeComCallbackEnv(
+function validateWeComCallbackCredentials(
   env: NodeJS.ProcessEnv,
-  deps: WeComCallbackEnvDeps,
-): WeComCallbackHandlerConfig | undefined {
+): ValidatedWeComCallbackCredentials | undefined {
   const token = env.WECOM_CALLBACK_TOKEN?.trim() || '';
   const aesKey = env.WECOM_ENCODING_AES_KEY?.trim() || '';
   const bindingsRaw = env.WECOM_USERID_BINDINGS_JSON?.trim() || '';
@@ -229,23 +248,41 @@ export function resolveWeComCallbackEnv(
   const expectedAgentId = agentRaw
     ? parseStrictPositiveInt(agentRaw, 'invalid_wecom_agent_id')
     : undefined;
+  return { token, aesKey, bindings, corpId, expectedAgentId, callbackDeadlineMs, maxSkewSec };
+}
+
+/** Side-effect-free validity check shared with `bridge info`. */
+export function isWeComCallbackConfigValid(env: NodeJS.ProcessEnv): boolean {
+  try {
+    return validateWeComCallbackCredentials(env) !== undefined;
+  } catch {
+    return false;
+  }
+}
+
+export function resolveWeComCallbackEnv(
+  env: NodeJS.ProcessEnv,
+  deps: WeComCallbackEnvDeps,
+): WeComCallbackHandlerConfig | undefined {
+  const creds = validateWeComCallbackCredentials(env);
+  if (!creds) return undefined;
   const stateDir = deps.stateDir ?? resolveBridgeEnvDefaults(env).stateDir;
   const stateFilePath = deps.stateFilePath ?? path.join(stateDir, 'bridge-state.json');
   const hostId = deps.store?.hostId ?? deps.hostId ?? '';
   const hostPublicKey = deps.store?.hostPublicKey ?? deps.hostPublicKey ?? '';
   if (!hostId || !hostPublicKey) throw new Error('wecom_callback_host_identity_missing');
   return {
-    token,
-    encodingAesKey: aesKey,
-    corpId,
+    token: creds.token,
+    encodingAesKey: creds.aesKey,
+    corpId: creds.corpId,
     hostId,
     hostPublicKey,
     stateFilePath,
     localClient: deps.localClient,
-    bindings,
-    ...(expectedAgentId !== undefined ? { expectedAgentId } : {}),
-    callbackDeadlineMs,
-    maxSkewSec,
+    bindings: creds.bindings,
+    ...(creds.expectedAgentId !== undefined ? { expectedAgentId: creds.expectedAgentId } : {}),
+    callbackDeadlineMs: creds.callbackDeadlineMs,
+    maxSkewSec: creds.maxSkewSec,
     nowMs: deps.nowMs,
     readAuthoritativeState: deps.readAuthoritativeState,
   };
@@ -386,17 +423,15 @@ export async function createBridgeDaemonFromEnv(
       lookupFn: args.webPushLookupFn,
     } : undefined,
   });
-  const feishuLongConnOptions = args.feishuLongConnOptions ?? resolveFeishuLongConnEnv(env, {
+  const effectiveFeishuOpts = args.feishuLongConnOptions ?? resolveFeishuLongConnEnv(env, {
     stateDir: args.stateDir,
     store,
     localClient,
     sseProjectId: args.sseProjectId,
   });
-  const feishuLongConn = args.feishuLongConnOptions
-    ? undefined
-    : feishuLongConnOptions
-      ? new FeishuLongConnClient(feishuLongConnOptions)
-      : undefined;
+  const feishuLongConn = effectiveFeishuOpts
+    ? new FeishuLongConnClient(effectiveFeishuOpts)
+    : undefined;
   const bridge = new HostOutboundBridge({
     relayWsUrl: args.relayWsUrl,
     relayHostSecret: args.relayHostSecret,

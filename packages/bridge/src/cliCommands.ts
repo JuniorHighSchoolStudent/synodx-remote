@@ -1,4 +1,3 @@
-import { readFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {
@@ -13,7 +12,11 @@ import {
   type DeviceRole,
 } from '@synodx/protocol';
 import { HostBridgeStore } from './hostStore.js';
-import { loadOrCreateVapidKeys, WebPushSubscriptionCoordinator } from './webpushStore.js';
+import {
+  loadOrCreateVapidKeys,
+  revokeDeviceAndCleanupWebPush,
+  WebPushSubscriptionCoordinator,
+} from './webpushStore.js';
 
 export type BridgeCliSubcommand =
   | 'run' | 'info' | 'list-devices' | 'pair' | 'mint-ticket' | 'revoke' | 'vapid-keygen';
@@ -179,6 +182,10 @@ export function parseBridgeCliArgs(argv: string[]): ParsedBridgeCliArgs {
     const eq = token.indexOf('=');
     const flag = eq >= 0 ? token.slice(0, eq) : token;
     if (BOOLEAN_FLAGS.has(flag)) {
+      if (eq >= 0) {
+        result.errors.push(`invalid_boolean_flag:${flag}`);
+        continue;
+      }
       result.flags[flag] = 'true';
       result.flags[flag.slice(2)] = 'true';
       if (flag === '--force') result.force = true;
@@ -377,44 +384,21 @@ function resolveDaemonRunConfig(
   };
 }
 
-function computeWebPushEnabled(stateDir: string, env: NodeJS.ProcessEnv): boolean {
-  const subject = env.WEBPUSH_VAPID_SUBJECT?.trim() || '';
-  const publicKey = env.WEBPUSH_VAPID_PUBLIC_KEY?.trim() || '';
-  const privateKey = env.WEBPUSH_VAPID_PRIVATE_KEY?.trim() || '';
-  if (!subject) return false;
-  if (publicKey && privateKey) return true;
-  if (publicKey || privateKey) return false;
-  try {
-    const parsed: unknown = JSON.parse(readFileSync(path.join(stateDir, 'vapid-keys.json'), 'utf-8'));
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return false;
-    const rec = parsed as Record<string, unknown>;
-    return typeof rec.publicKey === 'string' && typeof rec.privateKey === 'string';
-  } catch {
-    return false;
-  }
-}
-
-function computeWeComCallbackEnabled(env: NodeJS.ProcessEnv): boolean {
-  const token = env.WECOM_CALLBACK_TOKEN?.trim() || '';
-  const aesKey = env.WECOM_ENCODING_AES_KEY?.trim() || '';
-  const bindings = env.WECOM_USERID_BINDINGS_JSON?.trim() || '';
-  const corpId = env.WECOM_CORP_ID?.trim() || '';
-  return Boolean(token && aesKey && bindings && corpId);
-}
-
 async function runInfoCommand(args: ParsedBridgeCliArgs, env: NodeJS.ProcessEnv): Promise<BridgeCliResult> {
   const { stateDir, explicitHostId } = resolveCommandContext(args, env);
   const store = await HostBridgeStore.openExisting(stateDir, explicitHostId);
   const all = store.listAllDevices();
   const active = all.filter((device) => !device.revoked).length;
+  // Share the daemon's side-effect-free env validators so invalid configs never report enabled.
+  const { isWebPushConfigValid, isWeComCallbackConfigValid } = await import('./cli.js');
   return okOutput({
     ok: true,
     host_id: store.hostId,
     host_pubkey: store.hostPublicKey,
     active_devices: active,
     total_devices: all.length,
-    webpush_enabled: computeWebPushEnabled(stateDir, env),
-    wecom_callback_enabled: computeWeComCallbackEnabled(env),
+    webpush_enabled: isWebPushConfigValid(env, stateDir),
+    wecom_callback_enabled: isWeComCallbackConfigValid(env),
   });
 }
 
@@ -425,7 +409,6 @@ function runVapidKeygenCommand(args: ParsedBridgeCliArgs, env: NodeJS.ProcessEnv
     ok: true,
     public_key: loaded.publicKey,
     vapid_keys_file: loaded.filePath,
-    created: loaded.created,
   };
   if (args.showPrivateKey === true) output.private_key = loaded.privateKey;
   return okOutput(output);
@@ -539,17 +522,21 @@ async function runRevokeCommand(args: ParsedBridgeCliArgs, env: NodeJS.ProcessEn
   const before = store.getDevice(deviceId);
   if (!before) throw new Error('device_not_found');
   const alreadyRevoked = before.revoked === true;
-  const revoked = await store.revokeDeviceAsync(deviceId);
-  if (!revoked) throw new Error('device_not_found');
-  await new WebPushSubscriptionCoordinator(stateDir)
-    .removeSubscriptionsUpToEpoch(deviceId, before.keyEpoch)
-    .catch(() => undefined);
+  const result = await revokeDeviceAndCleanupWebPush({
+    store,
+    deviceId,
+    coordinator: new WebPushSubscriptionCoordinator(stateDir),
+    stateDir,
+  });
+  if (!result.revoked) throw new Error('device_not_found');
   return okOutput({
     ok: true,
     host_id: store.hostId,
     device_id: deviceId,
     revoked: true,
     already_revoked: alreadyRevoked,
+    webpush_cleanup_ok: result.webpushCleanupOk,
+    ...(result.webpushCleanupPending ? { webpush_cleanup_pending: true } : {}),
   });
 }
 

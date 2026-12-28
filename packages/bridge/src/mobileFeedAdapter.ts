@@ -72,17 +72,37 @@ export function extractPositiveResolvedHelpIds(
   return resolved;
 }
 
-function collectPendingApprovalIds(raw: unknown): Set<string> {
-  const ids = new Set<string>();
-  if (!Array.isArray(raw)) return ids;
-  for (const entry of raw) {
-    if (!isRecord(entry)) continue;
-    for (const field of ['turn_id', 'id', 'help_id']) {
-      const value = entry[field];
-      if (isSafeTargetId(value)) ids.add(value.trim());
-    }
+function projectScopeMatches(rawProjectId: unknown, effectiveProjectId: string): boolean {
+  if (typeof rawProjectId !== 'string') return true;
+  const trimmed = rawProjectId.trim();
+  return !trimmed || trimmed === effectiveProjectId;
+}
+
+function computeResolvedHelpIds(
+  params: MobileFeedAdapterParams,
+  inbox: Record<string, unknown>,
+  turns: Record<string, unknown>,
+  inboxRevision: number,
+  pendingIds: ReadonlySet<string>,
+): string[] | undefined {
+  if (inboxRevision < 1) return undefined;
+  if (params.expectedFeedRevision !== undefined && params.expectedFeedRevision !== inboxRevision) {
+    return undefined;
   }
-  return ids;
+  if (turns.inbox_revision !== undefined && turns.inbox_revision !== inboxRevision) {
+    return undefined;
+  }
+  const effectiveProjectId = params.projectId.trim() || 'default';
+  if (!projectScopeMatches(inbox.project_id, effectiveProjectId)) return undefined;
+  if (!projectScopeMatches(turns.project_id, effectiveProjectId)) return undefined;
+  if (inbox.help_requests !== undefined && !Array.isArray(inbox.help_requests)) return undefined;
+  if (turns.pending_approvals !== undefined && !Array.isArray(turns.pending_approvals)) return undefined;
+  return extractPositiveResolvedHelpIds(
+    inbox.help_requests,
+    inboxRevision,
+    inboxRevision,
+    pendingIds,
+  );
 }
 
 function mapHelpRequests(raw: unknown, inboxRevision: number): MobileApprovalItem[] {
@@ -151,25 +171,21 @@ function buildSnapshot(
   const inboxRevision = isPositiveSafeInt(inbox.inbox_revision) ? inbox.inbox_revision : 0;
   const helpRequestsValid = inbox.help_requests === undefined || Array.isArray(inbox.help_requests);
   const pendingApprovalsValid = turns.pending_approvals === undefined || Array.isArray(turns.pending_approvals);
-  const expectedFeedRevision = params.expectedFeedRevision ?? (isPositiveSafeInt(turns.inbox_revision) ? turns.inbox_revision : 0);
-  const resolvedHelpIds = inboxRevision >= 1 && helpRequestsValid && pendingApprovalsValid
-    ? extractPositiveResolvedHelpIds(
-      inbox.help_requests,
-      inbox.inbox_revision,
-      expectedFeedRevision,
-      collectPendingApprovalIds(turns.pending_approvals),
-    )
-    : undefined;
+  const pendingApprovals: MobileApprovalItem[] = [
+    ...mapHelpRequests(helpRequestsValid ? inbox.help_requests : undefined, inboxRevision),
+    ...mapTurnApprovals(pendingApprovalsValid ? turns.pending_approvals : undefined),
+  ];
+  const pendingIds = new Set(pendingApprovals.map((a) => a.id));
+  const resolvedHelpIds = computeResolvedHelpIds(
+    params, inbox, turns, inboxRevision, pendingIds,
+  );
   const snapshot: MobileFeedSnapshot = {
     schema: MOBILE_FEED_SCHEMA,
     host_id: params.hostId || 'local-host',
     project_id: params.projectId.trim() || 'default',
     dispatch_state: typeof inbox.dispatch_state === 'string' ? inbox.dispatch_state : 'unknown',
     inbox_revision: inboxRevision,
-    pending_approvals: [
-      ...mapHelpRequests(helpRequestsValid ? inbox.help_requests : undefined, inboxRevision),
-      ...mapTurnApprovals(pendingApprovalsValid ? turns.pending_approvals : undefined),
-    ],
+    pending_approvals: pendingApprovals,
     active_tasks: mapActiveTasks(turns.turns),
     latest_cursor: params.latestCursor || '',
   };

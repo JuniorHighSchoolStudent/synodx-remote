@@ -16,7 +16,7 @@
         "package.json",
         "packages/bridge/src/cliCommands.ts"
       ],
-      "bound_code_digest": "4faab1d888b28d934421f4b3335adccad0ac05dfc2bcc21f47d27a4a7106d59d"
+      "bound_code_digest": "60fef39423eab7271abda35613106c509cec214b9de34e245d659d7961b5543d"
     },
     {
       "doc_slot": "architecture_contract",
