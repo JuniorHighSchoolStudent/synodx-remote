@@ -1699,8 +1699,7 @@ describe('WeCom callback crypto, RBAC, and notifier egress hardening', () => {
       expect(postedTokens).toEqual(['fresh_token']);
       // Late resolution of the orphaned Call #1 must never pollute the cached token.
       resolveFirstToken(new Response(JSON.stringify({ errcode: 0, access_token: 'stale_token', expires_in: 7200 }), { status: 200 }));
-      await Promise.resolve();
-      await Promise.resolve();
+      await vi.advanceTimersByTimeAsync(0);
       await expect(notifier.send(helpSummary())).resolves.toEqual({ channel: 'wecom-app', ok: true });
       expect(tokenFetches).toBe(2);
       expect(postedTokens).toEqual(['fresh_token', 'fresh_token']);
