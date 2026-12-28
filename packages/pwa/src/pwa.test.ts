@@ -11556,6 +11556,7 @@ describe('S7 Wave 2C (WP-S7-4): tabLeadership, accessFence, ticketRenewal, conti
         const { storage } = await seedS7Storage();
         const { locks } = createMockWebLocks();
         let role: 'owner' | 'viewer' = 'owner';
+        let accessRev = 1;
         let firstIntentReturns403 = true;
         const mock = createS7RemoteTransport(async (method, path) => {
           if (method === 'GET' && path === REMOTE_SESSION_PATH) {
@@ -11564,7 +11565,7 @@ describe('S7 Wave 2C (WP-S7-4): tabLeadership, accessFence, ticketRenewal, conti
               body: {
                 ok: true, host_id: 'host-s7', device_id: 'dev-s7', role,
                 allowed_projects: null, key_epoch: 1, host_key_epoch: 1,
-                access_revision: role === 'viewer' ? 2 : 3, ticket_renewal_enabled: false,
+                access_revision: accessRev, ticket_renewal_enabled: false,
               } satisfies RemoteSessionInfoResponse,
             };
           }
@@ -11583,6 +11584,7 @@ describe('S7 Wave 2C (WP-S7-4): tabLeadership, accessFence, ticketRenewal, conti
             if (firstIntentReturns403) {
               firstIntentReturns403 = false;
               role = 'viewer';
+              accessRev = 2;
               return { status: 403, body: { error: 'role_forbidden_write' } };
             }
             return { status: 200, body: { ok: true, inbox_revision: 6 } };
@@ -11603,6 +11605,7 @@ describe('S7 Wave 2C (WP-S7-4): tabLeadership, accessFence, ticketRenewal, conti
 
           // Restore role to owner via access_updated -> same inbox_revision=5 -> button MUST NOT be stuck in submitting!
           role = 'owner';
+          accessRev = 4;
           await React.act(async () => {
             mock.emitEvent({
               schema: RPC_SCHEMA, kind: 'event', cursor_id: 'c4', event_type: 'access_updated', state_revision: '4',
@@ -13203,6 +13206,276 @@ describe('S7 Wave 2C (WP-S7-4): tabLeadership, accessFence, ticketRenewal, conti
           expect(mock.calls.filter((c) => c.path === '/api/v1/intents')).toHaveLength(0);
         } finally {
           gate2.resolve();
+          peerFence.dispose();
+          await env.dispose();
+        }
+      });
+    });
+
+    describe('S7 R6->R7 audit regressions (R6-01, R6-02a, R6-02b)', () => {
+      function findOptionValues(root: Record<string, unknown>): string[] {
+        const out: string[] = [];
+        const walk = (n: Record<string, unknown>) => {
+          if (n.tagName === 'OPTION') {
+            const raw = n.value ?? (n.getAttribute as ((k: string) => string | null) | undefined)?.('value') ?? n.textContent ?? '';
+            out.push(String(raw));
+          }
+          for (const ch of ((n.childNodes as Array<Record<string, unknown>>) ?? [])) walk(ch);
+        };
+        walk(root);
+        return out;
+      }
+
+      it('R6-01: superseded handleS7AccessUpdated rev 2 fence-lock continuation does NOT launch /projects or overwrite rev 3 [B] reconciliation', async () => {
+        const { storage, profile } = await seedS7Storage();
+        const hub = createMockBroadcastHub();
+        const peerFence = createAccessFenceCoordinator({ storage, locks: null, broadcastChannelFactory: hub });
+        const rev2FenceLockEntered = deferred<void>();
+        const rev2FenceLockRelease = deferred<void>();
+        let holdNextFenceLock = false;
+        const baseLocks = createSerialLockManager();
+        const gatedLocks: LockManagerLike = {
+          request<T>(name: string, callback: () => Promise<T>): Promise<T> {
+            if (name === ACCESS_FENCE_LOCK_NAME && holdNextFenceLock) {
+              holdNextFenceLock = false;
+              return baseLocks.request(name, async () => {
+                rev2FenceLockEntered.resolve();
+                await rev2FenceLockRelease.promise;
+                return callback();
+              });
+            }
+            return baseLocks.request(name, callback);
+          },
+        };
+
+        let coreProjects = ['proj-a'];
+        let projectsFetches = 0;
+        const mock = createS7RemoteTransport(async (method, path, init) => {
+          if (method === 'GET' && path === REMOTE_SESSION_PATH) {
+            return {
+              status: 200,
+              body: {
+                ok: true, host_id: 'host-s7', device_id: 'dev-s7', role: 'operator',
+                allowed_projects: ['proj-a'], key_epoch: 1, host_key_epoch: 1,
+                access_revision: 1, ticket_renewal_enabled: false,
+              } satisfies RemoteSessionInfoResponse,
+            };
+          }
+          if (method === 'GET' && path === '/api/v1/projects') {
+            projectsFetches += 1;
+            return {
+              status: 200,
+              body: {
+                ok: true, schema: 'synodx-projects-list/2',
+                data: { active_project_id: coreProjects[0] ?? null, projects: coreProjects.map((project_id) => ({ project_id })) },
+              },
+            };
+          }
+          if (method === 'GET' && path === '/api/v1/mobile/feed') {
+            const pid = init?.query?.project ?? 'proj-a';
+            return {
+              status: 200,
+              body: {
+                schema: MOBILE_FEED_SCHEMA, host_id: 'host-s7', project_id: pid, dispatch_state: 'idle',
+                inbox_revision: 1, pending_approvals: [], active_tasks: [], latest_cursor: '1',
+              } satisfies MobileFeedSnapshot,
+            };
+          }
+          return { status: 200, body: { ok: true } };
+        });
+
+        const env = createS7MiniEnv(storage, '#/feed');
+        try {
+          await env.render({
+            locks: gatedLocks,
+            leaderLocks: null,
+            broadcastChannelFactory: hub,
+            transportFactory: () => mock.transport,
+          });
+          await React.act(async () => { mock.emitStatus(ONLINE); await flushMicrotasks(6); });
+          expect(projectsFetches).toBe(1);
+
+          // Receive rev 2 [proj-a] with delayed fence-lock callback in handleS7AccessUpdated
+          holdNextFenceLock = true;
+          await React.act(async () => {
+            mock.emitEvent({
+              schema: RPC_SCHEMA, kind: 'event', cursor_id: 'c-r601-2', event_type: 'access_updated', state_revision: '2',
+              payload: { role: 'operator', allowed_projects: ['proj-a'], access_revision: 2, host_key_epoch: 1 } satisfies AccessUpdatedEventPayload,
+            });
+            await flushMicrotasks(4);
+          });
+          await rev2FenceLockEntered.promise;
+          expect(projectsFetches).toBe(1);
+
+          // Peer project_forbidden rev 3 [proj-b] arrives and replacement /projects completes with [proj-b]
+          coreProjects = ['proj-b'];
+          const fenceKey = accessFenceKey(profile);
+          await React.act(async () => {
+            await peerFence.recordFence({
+              key: fenceKey,
+              kind: 'project_forbidden',
+              projectId: 'proj-a',
+              role: 'operator',
+              allowedProjects: ['proj-b'],
+              accessRevision: 3,
+              nowMs: Date.now() + 500,
+            }, fenceKey);
+            await flushMicrotasks(8);
+          });
+          expect(projectsFetches).toBe(2);
+          expect(env.findButtons('proj-b')).toHaveLength(1);
+          expect(findFirstAttr(env.container, 'data-empty-intersection')).toBeNull();
+
+          // Release superseded rev 2 fence-lock callback -> MUST NOT start /projects #3 or clobber rev 3 [proj-b]!
+          await React.act(async () => {
+            rev2FenceLockRelease.resolve();
+            await flushMicrotasks(8);
+          });
+          expect(projectsFetches).toBe(2);
+          expect(env.findButtons('proj-b')).toHaveLength(1);
+          expect(findFirstAttr(env.container, 'data-empty-intersection')).toBeNull();
+          expect(findFirstAttr(env.container, 'data-projects-reconciling')).toBeNull();
+        } finally {
+          rev2FenceLockRelease.resolve();
+          peerFence.dispose();
+          await env.dispose();
+        }
+      });
+
+      it('R6-02a: offline external fence removing [A] and supplying [B] prunes stale Project A buttons & options and settles reconciling to null', async () => {
+        const { storage, profile } = await seedS7Storage();
+        const hub = createMockBroadcastHub();
+        const peerFence = createAccessFenceCoordinator({ storage, locks: null, broadcastChannelFactory: hub });
+        const mock = createS7RemoteTransport(async (method, path) => {
+          if (method === 'GET' && path === REMOTE_SESSION_PATH) {
+            return {
+              status: 200,
+              body: {
+                ok: true, host_id: 'host-s7', device_id: 'dev-s7', role: 'operator',
+                allowed_projects: ['proj-a'], key_epoch: 1, host_key_epoch: 1,
+                access_revision: 1, ticket_renewal_enabled: false,
+              } satisfies RemoteSessionInfoResponse,
+            };
+          }
+          if (method === 'GET' && path === '/api/v1/projects') {
+            return {
+              status: 200,
+              body: {
+                ok: true, schema: 'synodx-projects-list/2',
+                data: { active_project_id: 'proj-a', projects: [{ project_id: 'proj-a' }] },
+              },
+            };
+          }
+          if (method === 'GET' && path === '/api/v1/mobile/feed') {
+            return {
+              status: 200,
+              body: {
+                schema: MOBILE_FEED_SCHEMA, host_id: 'host-s7', project_id: 'proj-a', dispatch_state: 'idle',
+                inbox_revision: 1, pending_approvals: [], active_tasks: [], latest_cursor: '1',
+              } satisfies MobileFeedSnapshot,
+            };
+          }
+          return { status: 200, body: { ok: true } };
+        });
+
+        const env = createS7MiniEnv(storage, '#/feed');
+        try {
+          await env.render({ leaderLocks: null, broadcastChannelFactory: hub, transportFactory: () => mock.transport });
+          await React.act(async () => { mock.emitStatus(ONLINE); await flushMicrotasks(6); });
+          expect(findOptionValues(env.container)).toContain('proj-a');
+
+          // Disconnect transport, then peer broadcasts project_forbidden removing proj-a -> [proj-b]
+          await React.act(async () => {
+            mock.emitStatus({ connected: false, hostOnline: false, note: '已断开', phase: 'disconnected' });
+            await flushMicrotasks(4);
+          });
+          const fenceKey = accessFenceKey(profile);
+          await React.act(async () => {
+            await peerFence.recordFence({
+              key: fenceKey,
+              kind: 'project_forbidden',
+              projectId: 'proj-a',
+              role: 'operator',
+              allowedProjects: ['proj-b'],
+              accessRevision: 2,
+              nowMs: Date.now() + 500,
+            }, fenceKey);
+            await flushMicrotasks(6);
+          });
+
+          expect(env.findButtons('proj-a')).toHaveLength(0);
+          expect(findOptionValues(env.container)).not.toContain('proj-a');
+          expect(findFirstAttr(env.container, 'data-projects-reconciling')).toBeNull();
+        } finally {
+          peerFence.dispose();
+          await env.dispose();
+        }
+      });
+
+      it('R6-02b: online external role_downgraded narrowing [A, B] -> [A] triggers replacement /projects and prunes B from <option> list', async () => {
+        const { storage, profile } = await seedS7Storage();
+        const hub = createMockBroadcastHub();
+        const peerFence = createAccessFenceCoordinator({ storage, locks: null, broadcastChannelFactory: hub });
+        let projectsFetches = 0;
+        const mock = createS7RemoteTransport(async (method, path, init) => {
+          if (method === 'GET' && path === REMOTE_SESSION_PATH) {
+            return {
+              status: 200,
+              body: {
+                ok: true, host_id: 'host-s7', device_id: 'dev-s7', role: 'operator',
+                allowed_projects: ['proj-a', 'proj-b'], key_epoch: 1, host_key_epoch: 1,
+                access_revision: 1, ticket_renewal_enabled: false,
+              } satisfies RemoteSessionInfoResponse,
+            };
+          }
+          if (method === 'GET' && path === '/api/v1/projects') {
+            projectsFetches += 1;
+            return {
+              status: 200,
+              body: {
+                ok: true, schema: 'synodx-projects-list/2',
+                data: { active_project_id: 'proj-a', projects: [{ project_id: 'proj-a' }, { project_id: 'proj-b' }] },
+              },
+            };
+          }
+          if (method === 'GET' && path === '/api/v1/mobile/feed') {
+            const pid = init?.query?.project ?? 'proj-a';
+            return {
+              status: 200,
+              body: {
+                schema: MOBILE_FEED_SCHEMA, host_id: 'host-s7', project_id: pid, dispatch_state: 'idle',
+                inbox_revision: 1, pending_approvals: [], active_tasks: [], latest_cursor: '1',
+              } satisfies MobileFeedSnapshot,
+            };
+          }
+          return { status: 200, body: { ok: true } };
+        });
+
+        const env = createS7MiniEnv(storage, '#/feed');
+        try {
+          await env.render({ leaderLocks: null, broadcastChannelFactory: hub, transportFactory: () => mock.transport });
+          await React.act(async () => { mock.emitStatus(ONLINE); await flushMicrotasks(6); });
+          expect(projectsFetches).toBe(1);
+          expect(findOptionValues(env.container)).toEqual(['proj-a', 'proj-b']);
+
+          // Online peer role_downgraded narrows allowedProjects from [proj-a, proj-b] -> [proj-a]
+          const fenceKey = accessFenceKey(profile);
+          await React.act(async () => {
+            await peerFence.recordFence({
+              key: fenceKey,
+              kind: 'role_downgraded',
+              role: 'viewer',
+              allowedProjects: ['proj-a'],
+              accessRevision: 2,
+              nowMs: Date.now() + 500,
+            }, fenceKey);
+            await flushMicrotasks(8);
+          });
+
+          expect(projectsFetches).toBe(2);
+          expect(findOptionValues(env.container)).toEqual(['proj-a']);
+          expect(findFirstAttr(env.container, 'data-session-role')).toBe('viewer');
+        } finally {
           peerFence.dispose();
           await env.dispose();
         }

@@ -5047,6 +5047,10 @@ async function runSingleFlightRemoteSession(
     triggerFeed();
     return;
   }
+  if (core.accessRevisionRef.current !== null && info.access_revision < core.accessRevisionRef.current) {
+    return;
+  }
+  const capturedSessionReconcileGen = core.projectReconcileGenRef.current.advance();
   core.accessRevisionRef.current = info.access_revision;
   core.setSessionRole(info.role);
   core.setAllowedProjects(info.allowed_projects);
@@ -5057,7 +5061,13 @@ async function runSingleFlightRemoteSession(
     { role: info.role, allowedProjects: info.allowed_projects, accessRevision: info.access_revision },
     fenceKey,
   );
-  if (!guardHandlers.guard.generationRef.current.isCurrent(gen)) return;
+  if (
+    !guardHandlers.guard.generationRef.current.isCurrent(gen)
+    || !core.projectReconcileGenRef.current.isCurrent(capturedSessionReconcileGen)
+    || (core.accessRevisionRef.current !== null && info.access_revision < core.accessRevisionRef.current)
+  ) {
+    return;
+  }
   if (reconciled.storageWriteFailed) core.setFenceStorageError(true);
   core.setActiveFence(reconciled.fence);
   void mergeRenewedTicketLocked(
@@ -5152,6 +5162,12 @@ async function handleS7AccessUpdated(
       if (core.projectReconcileGenRef.current.isCurrent(capturedAccessReconcileGen)) {
         core.setProjectsReconciling(false);
       }
+      return;
+    }
+    if (
+      !core.projectReconcileGenRef.current.isCurrent(capturedAccessReconcileGen)
+      || (core.accessRevisionRef.current !== null && payload.access_revision < core.accessRevisionRef.current)
+    ) {
       return;
     }
     if (reconciled.storageWriteFailed) core.setFenceStorageError(true);
@@ -5293,6 +5309,14 @@ function useS7TabLeadershipEffect(env: S7BridgeEnv): boolean {
   return webLocks === null;
 }
 
+function sameProjectList(a: readonly string[] | null, b: readonly string[] | null): boolean {
+  if (a === b) return true;
+  if (a === null || b === null || a.length !== b.length) return false;
+  const sortedA = [...a].sort();
+  const sortedB = [...b].sort();
+  return sortedA.every((v, i) => v === sortedB[i]);
+}
+
 function handleExternalNonTerminalFence(
   env: S7BridgeEnv,
   actions: ReturnType<typeof createS7FenceActions>,
@@ -5300,19 +5324,36 @@ function handleExternalNonTerminalFence(
   wasReconciling: boolean,
 ): void {
   const { core, local, guardHandlers, freeze } = env;
+  const prevAllowed = core.allowedProjectsRef.current;
   core.projectReconcileGenRef.current.advance();
   actions.bumpAuthGen();
   freeze.refreshGenRef.current.advanceProfile();
   clearLiveScreenForFence(env);
+  if (
+    entry.accessRevision !== undefined
+    && (core.accessRevisionRef.current === null || entry.accessRevision > core.accessRevisionRef.current)
+  ) {
+    core.accessRevisionRef.current = entry.accessRevision;
+  }
   if (entry.role !== undefined) core.setSessionRole(entry.role);
   if (entry.allowedProjects !== undefined) core.setAllowedProjects(entry.allowedProjects);
   const nextAllowed = core.allowedProjectsRef.current;
+  const scopeChanged = !sameProjectList(prevAllowed, nextAllowed);
+  if (nextAllowed !== null) {
+    const pruned = core.effectiveVisibleProjectsRef.current.filter(
+      (id) => nextAllowed.includes(id) && !entry.forbiddenProjects.includes(id),
+    );
+    core.setEffectiveVisibleProjects(pruned);
+  } else {
+    core.setEffectiveVisibleProjects([]);
+    core.setEmptyIntersection(false);
+    core.setPendingManualProjectSwitch(false);
+  }
   const activeProj = local.activeProjectIdRef.current;
-  if (
-    entry.kind === 'project_forbidden'
-    && activeProj !== null
-    && ((nextAllowed !== null && !nextAllowed.includes(activeProj)) || entry.forbiddenProjects.includes(activeProj))
-  ) {
+  const activeExcluded = activeProj !== null
+    && ((nextAllowed !== null && !nextAllowed.includes(activeProj))
+      || (entry.kind === 'project_forbidden' && entry.forbiddenProjects.includes(activeProj)));
+  if (activeExcluded) {
     guardHandlers.setActiveProjectId(null);
     core.setPendingManualProjectSwitch(true);
   }
@@ -5325,7 +5366,8 @@ function handleExternalNonTerminalFence(
     && guardHandlers.guard.generationRef.current.isCurrent(sess.gen),
   );
   const needsReconcile = nextAllowed !== null && (
-    wasReconciling
+    scopeChanged
+    || wasReconciling
     || entry.kind === 'project_forbidden'
     || local.activeProjectIdRef.current === null
     || !nextAllowed.includes(local.activeProjectIdRef.current)
@@ -5579,7 +5621,9 @@ function createS7BridgeMethods(
   const isProjectScopeAllowed = (projectId: string | null) => {
     const allowed = core.allowedProjectsRef.current;
     if (allowed === null) return true;
-    return projectId !== null && core.effectiveVisibleProjectsRef.current.includes(projectId);
+    return projectId !== null
+      && allowed.includes(projectId)
+      && core.effectiveVisibleProjectsRef.current.includes(projectId);
   };
   const runSessionSingleFlight = (
     transport: RemoteTransport,
@@ -5622,7 +5666,12 @@ function createS7BridgeMethods(
   const applyRenewedMetadata: S7SessionBridge['applyRenewedMetadata'] = (res, profile, transport, guards) =>
     applyS7RenewedMetadata(env, res, profile, transport, guards);
   const selectRestrictedProject = (projectId: string, triggerFeed: (projectId: string) => void) => {
-    if (core.projectsReconcilingRef.current || !core.effectiveVisibleProjectsRef.current.includes(projectId)) return;
+    const allowed = core.allowedProjectsRef.current;
+    if (
+      core.projectsReconcilingRef.current
+      || !core.effectiveVisibleProjectsRef.current.includes(projectId)
+      || (allowed !== null && !allowed.includes(projectId))
+    ) return;
     core.projectReconcileGenRef.current.advance();
     const sameProject = local.activeProjectIdRef.current === projectId;
     core.setPendingManualProjectSwitch(false);
