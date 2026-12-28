@@ -12,8 +12,14 @@ import {
   type DeviceRole,
 } from '@synodx/protocol';
 import { HostBridgeStore } from './hostStore.js';
+import {
+  loadOrCreateVapidKeys,
+  revokeDeviceAndCleanupWebPush,
+  WebPushSubscriptionCoordinator,
+} from './webpushStore.js';
 
-export type BridgeCliSubcommand = 'run' | 'info' | 'list-devices' | 'pair' | 'mint-ticket' | 'revoke';
+export type BridgeCliSubcommand =
+  | 'run' | 'info' | 'list-devices' | 'pair' | 'mint-ticket' | 'revoke' | 'vapid-keygen';
 
 export interface BridgeEnvDefaults {
   explicitHostId?: string;
@@ -45,6 +51,8 @@ export interface ParsedBridgeCliArgs {
   pwaBaseUrl?: string;
   stateDir?: string;
   hostId?: string;
+  force?: boolean;
+  showPrivateKey?: boolean;
   flags: Record<string, string>;
   errors: string[];
 }
@@ -64,6 +72,7 @@ const COMMANDS = new Set<BridgeCliSubcommand>([
   'pair',
   'mint-ticket',
   'revoke',
+  'vapid-keygen',
 ]);
 
 const FLAG_NAMES = new Set([
@@ -77,7 +86,11 @@ const FLAG_NAMES = new Set([
   '--pwa-base-url',
   '--state-dir',
   '--host-id',
+  '--force',
+  '--show-private-key',
 ]);
+
+const BOOLEAN_FLAGS = new Set(['--force', '--show-private-key']);
 
 const RUN_ALLOWED_FLAGS = new Set([
   '--state-dir',
@@ -168,6 +181,17 @@ export function parseBridgeCliArgs(argv: string[]): ParsedBridgeCliArgs {
     }
     const eq = token.indexOf('=');
     const flag = eq >= 0 ? token.slice(0, eq) : token;
+    if (BOOLEAN_FLAGS.has(flag)) {
+      if (eq >= 0) {
+        result.errors.push(`invalid_boolean_flag:${flag}`);
+        continue;
+      }
+      result.flags[flag] = 'true';
+      result.flags[flag.slice(2)] = 'true';
+      if (flag === '--force') result.force = true;
+      if (flag === '--show-private-key') result.showPrivateKey = true;
+      continue;
+    }
     let value: string | undefined;
     if (eq >= 0) {
       value = token.slice(eq + 1);
@@ -207,6 +231,10 @@ function redactSecrets(message: string, env: NodeJS.ProcessEnv, args: ParsedBrid
     args.deviceTokenEnv ? env[args.deviceTokenEnv] : undefined,
     env.SYNODX_DEVICE_TOKEN,
     env.RELAY_TICKET_SECRET,
+    env.WEBPUSH_VAPID_PRIVATE_KEY,
+    env.WECOM_CALLBACK_TOKEN,
+    env.WECOM_ENCODING_AES_KEY,
+    env.WECOM_USERID_BINDINGS_JSON,
   ].filter((value): value is string => typeof value === 'string' && value.length >= 4);
   let redacted = message;
   for (const secret of secretValues) {
@@ -361,13 +389,29 @@ async function runInfoCommand(args: ParsedBridgeCliArgs, env: NodeJS.ProcessEnv)
   const store = await HostBridgeStore.openExisting(stateDir, explicitHostId);
   const all = store.listAllDevices();
   const active = all.filter((device) => !device.revoked).length;
+  // Share the daemon's side-effect-free env validators so invalid configs never report enabled.
+  const { isWebPushConfigValid, isWeComCallbackConfigValid } = await import('./cli.js');
   return okOutput({
     ok: true,
     host_id: store.hostId,
     host_pubkey: store.hostPublicKey,
     active_devices: active,
     total_devices: all.length,
+    webpush_enabled: isWebPushConfigValid(env, stateDir),
+    wecom_callback_enabled: isWeComCallbackConfigValid(env),
   });
+}
+
+function runVapidKeygenCommand(args: ParsedBridgeCliArgs, env: NodeJS.ProcessEnv): BridgeCliResult {
+  const { stateDir } = resolveCommandContext(args, env);
+  const loaded = loadOrCreateVapidKeys(stateDir, { force: args.force === true });
+  const output: Record<string, unknown> = {
+    ok: true,
+    public_key: loaded.publicKey,
+    vapid_keys_file: loaded.filePath,
+  };
+  if (args.showPrivateKey === true) output.private_key = loaded.privateKey;
+  return okOutput(output);
 }
 
 async function runListDevicesCommand(args: ParsedBridgeCliArgs, env: NodeJS.ProcessEnv): Promise<BridgeCliResult> {
@@ -478,14 +522,21 @@ async function runRevokeCommand(args: ParsedBridgeCliArgs, env: NodeJS.ProcessEn
   const before = store.getDevice(deviceId);
   if (!before) throw new Error('device_not_found');
   const alreadyRevoked = before.revoked === true;
-  const revoked = await store.revokeDeviceAsync(deviceId);
-  if (!revoked) throw new Error('device_not_found');
+  const result = await revokeDeviceAndCleanupWebPush({
+    store,
+    deviceId,
+    coordinator: new WebPushSubscriptionCoordinator(stateDir),
+    stateDir,
+  });
+  if (!result.revoked) throw new Error('device_not_found');
   return okOutput({
     ok: true,
     host_id: store.hostId,
     device_id: deviceId,
     revoked: true,
     already_revoked: alreadyRevoked,
+    webpush_cleanup_ok: result.webpushCleanupOk,
+    ...(result.webpushCleanupPending ? { webpush_cleanup_pending: true } : {}),
   });
 }
 
@@ -511,6 +562,8 @@ export async function runBridgeCliCommand(
         return await runMintTicketCommand(args, env);
       case 'revoke':
         return await runRevokeCommand(args, env);
+      case 'vapid-keygen':
+        return runVapidKeygenCommand(args, env);
       default:
         return errorOutput('unknown_command');
     }

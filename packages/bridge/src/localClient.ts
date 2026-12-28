@@ -1,6 +1,11 @@
 import type { RpcRequestEnvelope, RpcResponseEnvelope } from '@synodx/protocol';
-import { RPC_SCHEMA } from '@synodx/protocol';
-import { fetchAggregatedMobileFeed, type AdapterFetchJson } from './mobileFeedAdapter.js';
+import { isSafeTargetId, MOBILE_FEED_SCHEMA, RPC_SCHEMA } from '@synodx/protocol';
+import {
+  extractPositiveResolvedHelpIds,
+  fetchAggregatedMobileFeed,
+  validateProjectScopeForResolved,
+  type AdapterFetchJson,
+} from './mobileFeedAdapter.js';
 
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);
 
@@ -29,7 +34,10 @@ export interface LoopbackClientOptions {
   fetchFn?: typeof fetch;
   hostId?: string;
   getLatestCursor?: () => string;
+  supplementaryInboxTimeoutMs?: number;
 }
+
+const DEFAULT_SUPPLEMENTARY_INBOX_TIMEOUT_MS = 1500;
 
 export interface JsonFetchResult {
   status: number;
@@ -82,9 +90,14 @@ export class LoopbackSynodxClient {
   private readonly fetchImpl: typeof fetch;
   private readonly hostId: string;
   private readonly getLatestCursor?: () => string;
+  private readonly supplementaryInboxTimeoutMs: number;
 
   constructor(localBaseUrl: string, fetchFnOrOptions?: typeof fetch | LoopbackClientOptions) {
     this.baseUrl = assertLoopbackBaseUrl(localBaseUrl);
+    this.supplementaryInboxTimeoutMs =
+      typeof fetchFnOrOptions === 'function'
+        ? DEFAULT_SUPPLEMENTARY_INBOX_TIMEOUT_MS
+        : fetchFnOrOptions?.supplementaryInboxTimeoutMs ?? DEFAULT_SUPPLEMENTARY_INBOX_TIMEOUT_MS;
     if (typeof fetchFnOrOptions === 'function') {
       this.fetchImpl = fetchFnOrOptions;
       this.hostId = 'local-host';
@@ -167,12 +180,133 @@ export class LoopbackSynodxClient {
       { method: 'GET', headers, redirect: 'error', signal },
       this.fetchImpl,
     );
-    if (upstream.status !== 404) return upstream;
+    let cleanBody: unknown = upstream.body;
+    if (upstream.status === 200 && isRecord(upstream.body)) {
+      const { resolved_help_ids: _ignored, ...rest } = upstream.body;
+      cleanBody = rest;
+    }
+    const parsedExpectedRevision = parseExpectedFeedRevision(req.query?.expected_revision);
+    const expectedFeedRevision = parsedExpectedRevision === 'invalid' ? -1 : parsedExpectedRevision;
+    if (upstream.status === 200 && isValidNativeFeedBody(cleanBody, expectedFeedRevision)) {
+      try {
+        return await this.attachResolvedHelpIds(req, headers, signal, cleanBody);
+      } catch {
+        return { status: 200, body: cleanBody };
+      }
+    }
+    if (upstream.status !== 404) return { ...upstream, body: cleanBody };
     return fetchAggregatedMobileFeed({
       fetchJson: createLoopbackFetchJson(this.baseUrl.toString(), deviceToken, this.fetchImpl),
       hostId: this.hostId,
-      projectId: req.query?.project ?? '',
+      projectId: typeof req.query?.project === 'string' ? req.query.project : '',
       latestCursor: this.getLatestCursor?.() ?? '',
+      expectedFeedRevision,
     });
   }
+
+  private async fetchSupplementaryInbox(
+    url: string,
+    headers: Record<string, string>,
+    signal: AbortSignal | undefined,
+  ): Promise<JsonFetchResult | null> {
+    const controller = new AbortController();
+    const onUpstreamAbort = () => controller.abort();
+    if (signal?.aborted) controller.abort();
+    else signal?.addEventListener('abort', onUpstreamAbort, { once: true });
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timedOut = new Promise<null>((resolve) => {
+      timer = setTimeout(() => {
+        controller.abort();
+        resolve(null);
+      }, Math.max(1, this.supplementaryInboxTimeoutMs));
+    });
+    try {
+      return await Promise.race([
+        fetchJsonResponse(
+          url,
+          { method: 'GET', headers, redirect: 'error', signal: controller.signal },
+          this.fetchImpl,
+        ),
+        timedOut,
+      ]);
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+      signal?.removeEventListener('abort', onUpstreamAbort);
+    }
+  }
+
+  private async attachResolvedHelpIds(
+    req: RpcRequestEnvelope,
+    headers: Record<string, string>,
+    signal: AbortSignal | undefined,
+    feedBody: Record<string, unknown>,
+  ): Promise<JsonFetchResult> {
+    const query = typeof req.query?.project === 'string' ? { project: req.query.project } : undefined;
+    const inbox = await this.fetchSupplementaryInbox(
+      this.buildTarget('/api/v1/inbox', query),
+      headers,
+      signal,
+    );
+    if (!inbox || inbox.status !== 200 || !isRecord(inbox.body)) return { status: 200, body: feedBody };
+    const inboxBody = inbox.body;
+    const feedRevision = feedBody.inbox_revision;
+    if (!isPositiveSafeInt(inboxBody.inbox_revision) || inboxBody.inbox_revision !== feedRevision) {
+      return { status: 200, body: feedBody };
+    }
+    const effectiveProjectId = typeof feedBody.project_id === 'string' ? feedBody.project_id.trim() : '';
+    const requestedProject = typeof req.query?.project === 'string' ? req.query.project.trim() : undefined;
+    if (requestedProject !== undefined && requestedProject !== effectiveProjectId) {
+      return { status: 200, body: feedBody };
+    }
+    if (!validateProjectScopeForResolved(inboxBody.project_id, effectiveProjectId)) {
+      return { status: 200, body: feedBody };
+    }
+    const pendingApprovalIds = new Set<string>();
+    for (const entry of feedBody.pending_approvals as Array<Record<string, unknown>>) {
+      if (isSafeTargetId(entry.id)) pendingApprovalIds.add(entry.id.trim());
+    }
+    const resolved = extractPositiveResolvedHelpIds(
+      inboxBody.help_requests,
+      inboxBody.inbox_revision,
+      feedRevision,
+      pendingApprovalIds,
+      effectiveProjectId,
+    );
+    if (resolved === undefined || resolved.length === 0) return { status: 200, body: feedBody };
+    return { status: 200, body: { ...feedBody, resolved_help_ids: resolved } };
+  }
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return !!value && typeof value === 'object' && !Array.isArray(value);
+}
+
+function isPositiveSafeInt(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 1;
+}
+
+function parseExpectedFeedRevision(raw: unknown): number | 'invalid' | undefined {
+  if (raw === undefined) return undefined;
+  if (typeof raw !== 'string' || !/^[1-9]\d*$/.test(raw)) return 'invalid';
+  const parsed = Number(raw);
+  return Number.isSafeInteger(parsed) ? parsed : 'invalid';
+}
+
+function isValidNativeFeedBody(body: unknown, expectedRevision?: number): body is Record<string, unknown> {
+  if (!isRecord(body) || body.schema !== MOBILE_FEED_SCHEMA) return false;
+  if (typeof body.host_id !== 'string' || !body.host_id.trim()) return false;
+  if (typeof body.project_id !== 'string' || !body.project_id.trim()) return false;
+  if (!isPositiveSafeInt(body.inbox_revision)) return false;
+  const revision = body.inbox_revision;
+  if (body.expected_revision !== undefined && body.expected_revision !== revision) return false;
+  if (expectedRevision !== undefined && expectedRevision !== revision) return false;
+  if (!Array.isArray(body.pending_approvals)) return false;
+  for (const entry of body.pending_approvals) {
+    if (!isRecord(entry)) return false;
+    if (typeof entry.id !== 'string' || !entry.id.trim()) return false;
+    if (entry.kind !== 'help_request' && entry.kind !== 'turn_approval') return false;
+    if (typeof entry.status !== 'string' || !entry.status.trim()) return false;
+    if (entry.expected_revision !== undefined && entry.expected_revision !== revision) return false;
+  }
+  return true;
 }

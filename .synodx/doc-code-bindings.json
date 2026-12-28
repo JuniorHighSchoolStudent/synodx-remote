@@ -16,7 +16,7 @@
         "package.json",
         "packages/bridge/src/cliCommands.ts"
       ],
-      "bound_code_digest": "d37e4bc5d0cf1e3cf18a22ec3b77d01ba877be59e637a0803f354d7ca54ec3f0"
+      "bound_code_digest": "28fad9103ba5f923b1cb853eb180fcafdf19804cc92eb2bd96929bc5e952f7be"
     },
     {
       "doc_slot": "architecture_contract",
@@ -37,7 +37,7 @@
         "packages/bridge/src/index.ts",
         "packages/pwa/src/lib/transport.ts"
       ],
-      "bound_code_digest": "2d28c29e141310c62ba8ae0e56259e0eba36748dd8e174eda38ddbd885381efd"
+      "bound_code_digest": "74273b717ea819ac0d62b3f3cc8da06432b95c151ffcc73ae6016666b7bf0c77"
     },
     {
       "doc_slot": "protocol_v1_contract",
