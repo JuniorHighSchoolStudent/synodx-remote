@@ -4,9 +4,15 @@
 <dict>
   <key>Label</key>
   <string>io.synodx.bridge</string>
+  <!--
+    /etc/synodx/bridge.env (chmod 600, owned by root) must supply mandatory
+    RELAY_HOST_SECRET and other bridge env vars at launch time via Node 24's
+    --env-file flag; never embed secrets inside this plist.
+  -->
   <key>ProgramArguments</key>
   <array>
     <string>/usr/local/bin/node</string>
+    <string>--env-file=/etc/synodx/bridge.env</string>
     <string>/opt/synodx-remote/packages/bridge/dist/cli.js</string>
     <string>run</string>
   </array>

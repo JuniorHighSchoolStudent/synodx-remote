@@ -19,28 +19,37 @@ if (-not (Test-Path -LiteralPath $StateDir)) {
   New-Item -ItemType Directory -Path $StateDir -Force | Out-Null
 }
 
-# Load generic key=value pairs from $EnvFile into the process and machine
-# environment so the scheduled task inherits them on startup.
-if (Test-Path -LiteralPath $EnvFile) {
-  foreach ($line in Get-Content -LiteralPath $EnvFile) {
-    if ($line -match '^\s*#') { continue }
-    if ($line -match '^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*?)\s*$') {
-      $key = $Matches[1]
-      $val = $Matches[2]
-      if ($val -match '^"(.*)"$' -or $val -match "^'(.*)'$") {
-        $val = $Matches[1]
-      }
-      [Environment]::SetEnvironmentVariable($key, $val, 'Process')
-      [Environment]::SetEnvironmentVariable($key, $val, 'Machine')
+# Fail closed if the access-controlled env file is missing or still holds placeholders.
+# Parse non-comment KEY=VALUE lines in memory ONLY to validate mandatory startup
+# configuration; never persist credentials into machine-wide or user-wide env vars.
+if (-not (Test-Path -LiteralPath $EnvFile)) {
+  throw "Env file not found: $EnvFile"
+}
+$envValues = @{}
+foreach ($line in Get-Content -LiteralPath $EnvFile) {
+  if ($line -match '^\s*#') { continue }
+  if ($line -match '^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*?)\s*$') {
+    $key = $Matches[1]
+    $val = $Matches[2]
+    if ($val -match '^"(.*)"$' -or $val -match "^'(.*)'$") {
+      $val = $Matches[1]
     }
+    $envValues[$key] = $val
+  }
+}
+foreach ($requiredKey in @('RELAY_HOST_SECRET', 'RELAY_WS_URL')) {
+  $val = if ($envValues.ContainsKey($requiredKey)) { [string]$envValues[$requiredKey] } else { '' }
+  if ([string]::IsNullOrWhiteSpace($val) -or $val -match '(?i)(replace-with-|changeme|your-|<.*>|example)') {
+    throw "Mandatory $requiredKey is missing or still a placeholder in $EnvFile"
   }
 }
 
-# Pin BRIDGE_STATE_DIR to the resolved state directory.
-$env:BRIDGE_STATE_DIR = $StateDir
-[Environment]::SetEnvironmentVariable('BRIDGE_STATE_DIR', $StateDir, 'Machine')
-
-$action = New-ScheduledTaskAction -Execute $NodeExe -Argument "`"$bridgeCli`" run" -WorkingDirectory $RepoDir
+# Node 24 --env-file loads $EnvFile into the task process at execution time only.
+# BRIDGE_STATE_DIR can also be set inside $EnvFile (ACL restricted to the service account);
+# --state-dir preserves the parameterized override within the task process only.
+$action = New-ScheduledTaskAction -Execute $NodeExe `
+  -Argument "--env-file=`"$EnvFile`" `"$RepoDir\packages\bridge\dist\cli.js`" run --state-dir `"$StateDir`"" `
+  -WorkingDirectory $RepoDir
 $trigger = New-ScheduledTaskTrigger -AtStartup
 $settings = New-ScheduledTaskSettingsSet `
   -AllowStartIfOnBatteries `

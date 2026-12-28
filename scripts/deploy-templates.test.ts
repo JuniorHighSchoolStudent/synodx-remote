@@ -57,6 +57,43 @@ function parseEnvAssignments(content: string): Record<string, string> {
   return result;
 }
 
+// REV-003: assignment-aware secret hygiene across deploy/**.
+// Scans KEY=value and YAML KEY: value assignments for secret/token-bearing keys;
+// only empty values, explicit placeholders, or Compose interpolation are allowed.
+function findSecretHygieneViolations(content: string): string[] {
+  const violations: string[] = [];
+  const withoutXmlComments = content.replace(/<!--[\s\S]*?-->/g, '');
+  for (const line of withoutXmlComments.split(/\r?\n/)) {
+    if (/^\s*#/.test(line)) continue;
+    const match = /^\s*([A-Za-z_][A-Za-z0-9_]*)\s*(?:=|:)\s*(.*)$/.exec(line);
+    if (!match) continue;
+    const key = match[1]!;
+    if (!/_(SECRET|TOKEN)\b/i.test(key)) continue;
+    let value = match[2]!.trim();
+    if (
+      (value.startsWith('"') && value.endsWith('"') && value.length >= 2) ||
+      (value.startsWith("'") && value.endsWith("'") && value.length >= 2)
+    ) {
+      value = value.slice(1, -1).trim();
+    }
+    value = value.replace(/\s+#.*$/, '').trim();
+    if (value === '') continue;
+    if (/^(?:replace-with-|example|changeme|your-|<[^>]*>)/i.test(value)) continue;
+    if (/^\$\{[^}]*\}$/.test(value)) continue;
+    violations.push(line.trim());
+  }
+  return violations;
+}
+
+// REV-004: any non-comment `ports:` key (multiline or inline) publishes host ports.
+function hasPublishedComposePorts(yamlText: string): boolean {
+  const withoutComments = yamlText
+    .split(/\r?\n/)
+    .map((line) => line.replace(/#.*$/, ''))
+    .join('\n');
+  return /^\s*ports\s*:/m.test(withoutComments);
+}
+
 function extractStaticCliEnvKeys(content: string): Set<string> {
   const keys = new Set<string>();
   // Dot access: process.env.FOO_BAR / env.FOO_BAR
@@ -174,8 +211,9 @@ describe('AC-S5-03 deploy templates', () => {
       expect(compose).toMatch(/^\s*stop_grace_period:\s*10s\s*$/m);
       expect(compose).toMatch(/^\s*external:\s*true\s*$/m);
       expect(compose).toMatch(/^\s*-\s*proxy_network\s*$/m);
-      // Zero host port exposure.
+      // Zero host port exposure (multiline and inline).
       expect(compose).not.toMatch(/^\s*ports:\s*$/m);
+      expect(hasPublishedComposePorts(compose)).toBe(false);
     });
 
     it('declares the /health healthcheck with expected timings', () => {
@@ -280,6 +318,88 @@ describe('AC-S5-03 deploy templates', () => {
           expect(content, label).not.toMatch(pattern);
         }
       }
+    });
+  });
+
+  describe('5. REVIEW-1 R1 remediation', () => {
+    it('REV-001: launchd loads an access-controlled env file before the CLI and embeds no secrets', () => {
+      const plist = read(LAUNCHD_FILE);
+      expect(plist).toContain('--env-file=/etc/synodx/bridge.env');
+      expect(plist).toMatch(/chmod 600/);
+      const programArgs = /<key>ProgramArguments<\/key>\s*<array>([\s\S]*?)<\/array>/.exec(plist)?.[1] ?? '';
+      const args = [...programArgs.matchAll(/<string>([^<]*)<\/string>/g)].map((match) => match[1]!);
+      expect(args[0]).toBe('/usr/local/bin/node');
+      const envFileIdx = args.findIndex((arg) => arg.startsWith('--env-file='));
+      const cliIdx = args.findIndex((arg) => arg.includes('packages/bridge/dist/cli.js'));
+      expect(envFileIdx).toBeGreaterThan(0);
+      expect(cliIdx).toBeGreaterThan(envFileIdx);
+      expect(args).toContain('run');
+      expect(findSecretHygieneViolations(plist)).toEqual([]);
+    });
+
+    it('REV-002: Windows task never persists machine-wide secrets and loads env at task runtime', () => {
+      const ps1 = read(WINDOWS_FILE);
+      expect(ps1).toContain('Test-Path -LiteralPath $EnvFile');
+      expect(ps1).toContain('RELAY_HOST_SECRET');
+      expect(ps1).toContain('RELAY_WS_URL');
+      expect(ps1).toContain('--env-file=');
+      expect(ps1).toContain('--state-dir');
+      expect(ps1).not.toMatch(/SetEnvironmentVariable|\[Environment\]::SetEnvironmentVariable/i);
+      expect(findSecretHygieneViolations(ps1)).toEqual([]);
+    });
+
+    it('REV-003: all deploy/** assignments pass secret hygiene', () => {
+      const files = listDeployFiles(DEPLOY_DIR);
+      expect(files.length).toBeGreaterThanOrEqual(6);
+      for (const file of files) {
+        expect(findSecretHygieneViolations(read(file)), path.relative(REPO_ROOT, file)).toEqual([]);
+      }
+    });
+
+    it('REV-003: rejects hardcoded secret/token literals in assignments (negative fixtures)', () => {
+      expect(
+        findSecretHygieneViolations('RELAY_HOST_SECRET=a1b2c3d4e5f60718293a4b5c6d7e8f90'),
+      ).toEqual(['RELAY_HOST_SECRET=a1b2c3d4e5f60718293a4b5c6d7e8f90']);
+      expect(
+        findSecretHygieneViolations('FEISHU_APP_SECRET=9f8e7d6c5b4a39281716151413121110'),
+      ).toEqual(['FEISHU_APP_SECRET=9f8e7d6c5b4a39281716151413121110']);
+      expect(
+        findSecretHygieneViolations('YAML:\n  WECOM_CORP_SECRET: a1b2c3d4e5f60718293a4b5c6d7e8f90'),
+      ).toEqual(['WECOM_CORP_SECRET: a1b2c3d4e5f60718293a4b5c6d7e8f90']);
+      // Explicit placeholders, empty values, and Compose interpolation remain allowed.
+      expect(
+        findSecretHygieneViolations(
+          [
+            'RELAY_HOST_SECRET=',
+            'RELAY_HOST_SECRET=replace-with-strong-random-host-secret',
+            'FEISHU_APP_SECRET=example-app-secret',
+            'WECOM_CORP_SECRET=changeme',
+            'SYNODX_DEVICE_TOKEN=your-device-token',
+            'FEISHU_VERIFICATION_TOKEN=<verification-token>',
+            'RELAY_TICKET_SECRET: ${RELAY_TICKET_SECRET:?RELAY_TICKET_SECRET is required}',
+          ].join('\n'),
+        ),
+      ).toEqual([]);
+    });
+
+    it('REV-004: rejects both multiline and inline published compose ports (negative fixtures)', () => {
+      const multiline = [
+        'services:',
+        '  synodx_relay:',
+        '    image: node:24-alpine',
+        '    ports:',
+        '      - "8790:8790"',
+      ].join('\n');
+      const inline = [
+        'services:',
+        '  synodx_relay:',
+        '    image: node:24-alpine',
+        '    ports: ["8790:8790"]',
+      ].join('\n');
+      expect(hasPublishedComposePorts(multiline)).toBe(true);
+      expect(hasPublishedComposePorts(inline)).toBe(true);
+      expect(hasPublishedComposePorts('# ports: ["8790:8790"]\n#   - "8790:8790"')).toBe(false);
+      expect(hasPublishedComposePorts(read(COMPOSE_FILE))).toBe(false);
     });
   });
 });
