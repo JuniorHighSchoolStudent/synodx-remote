@@ -10907,6 +10907,12 @@ describe('S7 Wave 2C (WP-S7-4): tabLeadership, accessFence, ticketRenewal, conti
             await flushMicrotasks();
           });
         },
+        async renderElement(el: React.ReactElement) {
+          await React.act(async () => {
+            root.render(el);
+            await flushMicrotasks();
+          });
+        },
         async unmountOnly() {
           await React.act(async () => { root.unmount(); });
         },
@@ -11230,41 +11236,45 @@ describe('S7 Wave 2C (WP-S7-4): tabLeadership, accessFence, ticketRenewal, conti
     });
 
     // -------------------------------------------------------------------------
+    // Shared mini-DOM inspection helpers for S7 audit regressions
+    // -------------------------------------------------------------------------
+    function findFirstAttr(root: Record<string, unknown>, attr: string): string | null {
+      const val = (root.getAttribute as ((k: string) => string | null) | undefined)?.(attr);
+      if (val !== null && val !== undefined) return val;
+      for (const ch of ((root.childNodes as Array<Record<string, unknown>>) ?? [])) {
+        const found = findFirstAttr(ch, attr);
+        if (found !== null) return found;
+      }
+      return null;
+    }
+
+    function findInputs(root: Record<string, unknown>, placeholder: string): Array<Record<string, unknown>> {
+      const out: Array<Record<string, unknown>> = [];
+      const walk = (n: Record<string, unknown>) => {
+        if (n.tagName === 'INPUT' && (n.getAttribute as (k: string) => string | null)('placeholder') === placeholder) {
+          out.push(n);
+        }
+        for (const ch of ((n.childNodes as Array<Record<string, unknown>>) ?? [])) walk(ch);
+      };
+      walk(root);
+      return out;
+    }
+
+    function setMiniInput(node: Record<string, unknown>, val: string) {
+      if (!Object.getOwnPropertyDescriptor(node, 'type')) {
+        Object.defineProperty(node, 'type', { value: 'text', configurable: true, writable: true });
+      }
+      if (!node.attachEvent) node.attachEvent = () => undefined;
+      if (!node.detachEvent) node.detachEvent = () => undefined;
+      (node.dispatchEvent as (e: Record<string, unknown>) => void)({ type: 'focusin' });
+      node.value = val;
+      (node.dispatchEvent as (e: Record<string, unknown>) => void)({ type: 'keyup' });
+    }
+
+    // -------------------------------------------------------------------------
     // R1 -> R2 Audit Remediation Regressions (R1-01..R1-07, SUP-01, SUP-02)
     // -------------------------------------------------------------------------
     describe('S7 R1->R2 audit regressions (R1-01..R1-07, SUP-01, SUP-02)', () => {
-      function findFirstAttr(root: Record<string, unknown>, attr: string): string | null {
-        const val = (root.getAttribute as ((k: string) => string | null) | undefined)?.(attr);
-        if (val !== null && val !== undefined) return val;
-        for (const ch of ((root.childNodes as Array<Record<string, unknown>>) ?? [])) {
-          const found = findFirstAttr(ch, attr);
-          if (found !== null) return found;
-        }
-        return null;
-      }
-
-      function findInputs(root: Record<string, unknown>, placeholder: string): Array<Record<string, unknown>> {
-        const out: Array<Record<string, unknown>> = [];
-        const walk = (n: Record<string, unknown>) => {
-          if (n.tagName === 'INPUT' && (n.getAttribute as (k: string) => string | null)('placeholder') === placeholder) {
-            out.push(n);
-          }
-          for (const ch of ((n.childNodes as Array<Record<string, unknown>>) ?? [])) walk(ch);
-        };
-        walk(root);
-        return out;
-      }
-
-      function setMiniInput(node: Record<string, unknown>, val: string) {
-        if (!Object.getOwnPropertyDescriptor(node, 'type')) {
-          Object.defineProperty(node, 'type', { value: 'text', configurable: true, writable: true });
-        }
-        if (!node.attachEvent) node.attachEvent = () => undefined;
-        if (!node.detachEvent) node.detachEvent = () => undefined;
-        (node.dispatchEvent as (e: Record<string, unknown>) => void)({ type: 'focusin' });
-        node.value = val;
-        (node.dispatchEvent as (e: Record<string, unknown>) => void)({ type: 'keyup' });
-      }
 
       it('R1-01: delayed local Web Lock fence callback does NOT double-advance authGenRef or drop in-flight /projects', async () => {
         const { storage } = await seedS7Storage();
@@ -11942,6 +11952,595 @@ describe('S7 Wave 2C (WP-S7-4): tabLeadership, accessFence, ticketRenewal, conti
           expect(findFirstAttr(env.container, 'data-session-role')).toBe('viewer');
         } finally {
           await env.dispose();
+        }
+      });
+    });
+
+    describe('S7 R2->R3 audit regressions (R2-01..R2-03, SUP-01a/b, SUP-R2-REG)', () => {
+      it('R2-01: delayed host-book lock during ticket renewal + newer access_updated aborts persistence via shouldCommit with 0 hot swaps', async () => {
+        const storage = createS7MemoryStorage();
+        const clientKeys = await generateX25519KeyPair();
+        const hostKeys = await generateX25519KeyPair();
+        storage.setItem(DEVICE_KEYPAIR_STORAGE_KEY, JSON.stringify(clientKeys));
+        const nowSec = Math.floor(Date.now() / 1000);
+        const ticket0 = await mintRelayTicket(S7_SECRET, {
+          hostId: 'host-s7', deviceId: 'dev-s7', role: 'owner', ttlSec: 60, nowSec: nowSec - 35, keyEpoch: 1,
+        });
+        const staleTicket = await mintRelayTicket(S7_SECRET, {
+          hostId: 'host-s7', deviceId: 'dev-s7', role: 'owner', ttlSec: 600, nowSec, keyEpoch: 1,
+        });
+        upsertHostProfile(loadHostProfileBook(storage), {
+          mode: 'relay_e2ee', hostId: 'host-s7', deviceId: 'dev-s7', keyEpoch: 1, hostKeyEpoch: 1,
+          role: 'owner', allowedProjects: null, accessRevision: 1,
+          relayWsUrl: 'wss://relay.example/ws', relayTicket: ticket0, hostPublicKey: hostKeys.publicKey,
+          clientPrivateKeyPkcs8: clientKeys.privateKeyPkcs8, clientPublicKey: clientKeys.publicKey,
+          directBaseUrl: '', directToken: '',
+        }, { storage, nowMs: 1 });
+
+        const { locks: leaderLocks } = createMockWebLocks();
+        const hostLockEntered = deferred<void>();
+        const hostLockRelease = deferred<void>();
+        let holdNextHostBookLock = false;
+        const baseHostLocks = createSerialLockManager();
+        const gatedHostLocks: LockManagerLike = {
+          request<T>(name: string, callback: () => Promise<T>): Promise<T> {
+            if (name === HOST_BOOK_LOCK_NAME && holdNextHostBookLock) {
+              holdNextHostBookLock = false;
+              return baseHostLocks.request(name, async () => {
+                hostLockEntered.resolve();
+                await hostLockRelease.promise;
+                return callback();
+              });
+            }
+            return baseHostLocks.request(name, callback);
+          },
+        };
+
+        const hotSwapped: string[] = [];
+        const mock = createS7RemoteTransport(async (method, path) => {
+          if (method === 'GET' && path === REMOTE_SESSION_PATH) {
+            return {
+              status: 200,
+              body: {
+                ok: true, host_id: 'host-s7', device_id: 'dev-s7', role: 'owner',
+                allowed_projects: null, key_epoch: 1, host_key_epoch: 1,
+                access_revision: 1, ticket_renewal_enabled: true,
+              } satisfies RemoteSessionInfoResponse,
+            };
+          }
+          if (method === 'POST' && path === REMOTE_TICKET_RENEW_PATH) {
+            // Hold the host-book lock that applyS7RenewedMetadata is about to acquire
+            holdNextHostBookLock = true;
+            return {
+              status: 200,
+              body: {
+                ok: true, relay_ticket: staleTicket, host_id: 'host-s7', device_id: 'dev-s7',
+                role: 'owner', allowed_projects: null, key_epoch: 1, access_revision: 1,
+                expires_at: nowSec + 600, issued_ttl_sec: 600,
+              } satisfies RemoteTicketRenewResponse,
+            };
+          }
+          if (method === 'GET' && path === '/api/v1/mobile/feed') {
+            return {
+              status: 200,
+              body: {
+                schema: MOBILE_FEED_SCHEMA, host_id: 'host-s7', project_id: 'default', dispatch_state: 'idle',
+                inbox_revision: 1, pending_approvals: [], active_tasks: [], latest_cursor: '1',
+              } satisfies MobileFeedSnapshot,
+            };
+          }
+          return { status: 404, body: {} };
+        });
+        mock.transport.updateRelayTicket = (nextTicket) => { hotSwapped.push(nextTicket); return true; };
+
+        const env = createS7MiniEnv(storage, '#/feed');
+        try {
+          await env.render({
+            locks: gatedHostLocks,
+            leaderLocks,
+            transportFactory: () => mock.transport,
+          });
+          await React.act(async () => { mock.emitStatus(ONLINE); await flushMicrotasks(10); });
+          await hostLockEntered.promise;
+
+          // Newer access_updated arrives BEFORE host-book lock is released!
+          await React.act(async () => {
+            mock.emitEvent({
+              schema: RPC_SCHEMA, kind: 'event', cursor_id: 'c-r2-01', event_type: 'access_updated', state_revision: '2',
+              payload: { role: 'viewer', allowed_projects: null, access_revision: 2, host_key_epoch: 1 } satisfies AccessUpdatedEventPayload,
+            });
+            await flushMicrotasks(6);
+          });
+
+          // Release host-book lock -> shouldCommit MUST abort persistence of staleTicket!
+          await React.act(async () => {
+            hostLockRelease.resolve();
+            await flushMicrotasks(10);
+          });
+
+          expect(loadHostProfileBook(storage).hosts[0]!.profile.relayTicket).toBe(ticket0);
+          expect(hotSwapped).toEqual([]);
+          expect(findFirstAttr(env.container, 'data-session-role')).toBe('viewer');
+        } finally {
+          hostLockRelease.resolve();
+          await env.dispose();
+        }
+      });
+
+      it('R2-02/SUP-01a: delayed revision-2 viewer /remote/session pre-write response after revision-3 owner restoration is discarded fail-closed', async () => {
+        const { storage } = await seedS7Storage();
+        const delayedPreWriteSession = deferred<{ status: number; body: RemoteSessionInfoResponse }>();
+        let sessionCalls = 0;
+        let currentSessionRole: 'owner' | 'viewer' = 'owner';
+        let currentSessionRev = 1;
+        const mock = createS7RemoteTransport(async (method, path) => {
+          if (method === 'GET' && path === REMOTE_SESSION_PATH) {
+            sessionCalls += 1;
+            if (sessionCalls === 2) {
+              return await delayedPreWriteSession.promise;
+            }
+            return {
+              status: 200,
+              body: {
+                ok: true, host_id: 'host-s7', device_id: 'dev-s7', role: currentSessionRole,
+                allowed_projects: null, key_epoch: 1, host_key_epoch: 1,
+                access_revision: currentSessionRev, ticket_renewal_enabled: false,
+              } satisfies RemoteSessionInfoResponse,
+            };
+          }
+          if (method === 'GET' && path === '/api/v1/mobile/feed') {
+            return {
+              status: 200,
+              body: {
+                schema: MOBILE_FEED_SCHEMA, host_id: 'host-s7', project_id: 'default', dispatch_state: 'idle',
+                inbox_revision: 1,
+                pending_approvals: [makeItem({ id: 'help-r2-02', title: 'R2-02 审批', expected_revision: 1 })],
+                active_tasks: [], latest_cursor: '1',
+              } satisfies MobileFeedSnapshot,
+            };
+          }
+          if (method === 'POST' && path === '/api/v1/intents') {
+            return { status: 200, body: { ok: true, inbox_revision: 2 } };
+          }
+          return { status: 404, body: {} };
+        });
+
+        const env = createS7MiniEnv(storage, '#/approvals');
+        try {
+          await env.render({ leaderLocks: null, transportFactory: () => mock.transport });
+          await React.act(async () => { mock.emitStatus(ONLINE); await flushMicrotasks(); });
+          expect(sessionCalls).toBe(1);
+          expect(findFirstAttr(env.container, 'data-session-role')).toBe('owner');
+          expect(findFirstAttr(env.container, 'data-write-frozen')).toBe('false');
+
+          // Click approve -> starts pre-write GET /api/v1/remote/session (call #2, delayed)
+          await React.act(async () => { env.clickButton('批准'); await flushMicrotasks(2); });
+          expect(sessionCalls).toBe(2);
+
+          // Meanwhile, revision 2 viewer then revision 3 owner restoration arrive via access_updated!
+          currentSessionRole = 'owner';
+          currentSessionRev = 3;
+          await React.act(async () => {
+            mock.emitEvent({
+              schema: RPC_SCHEMA, kind: 'event', cursor_id: 'c-v2', event_type: 'access_updated', state_revision: '2',
+              payload: { role: 'viewer', allowed_projects: null, access_revision: 2, host_key_epoch: 1 } satisfies AccessUpdatedEventPayload,
+            });
+            await flushMicrotasks(4);
+            mock.emitEvent({
+              schema: RPC_SCHEMA, kind: 'event', cursor_id: 'c-o3', event_type: 'access_updated', state_revision: '3',
+              payload: { role: 'owner', allowed_projects: null, access_revision: 3, host_key_epoch: 1 } satisfies AccessUpdatedEventPayload,
+            });
+            await flushMicrotasks(6);
+          });
+          expect(findFirstAttr(env.container, 'data-session-role')).toBe('owner');
+          expect(findFirstAttr(env.container, 'data-write-frozen')).toBe('false');
+
+          // Now the stale revision-2 viewer pre-write response finally resolves!
+          await React.act(async () => {
+            delayedPreWriteSession.resolve({
+              status: 200,
+              body: {
+                ok: true, host_id: 'host-s7', device_id: 'dev-s7', role: 'viewer',
+                allowed_projects: null, key_epoch: 1, host_key_epoch: 1,
+                access_revision: 2, ticket_renewal_enabled: false,
+              },
+            });
+            await flushMicrotasks(6);
+          });
+
+          // Superseded click MUST fail closed (0 POSTs sent), AND role/writes MUST stay owner & unfrozen!
+          expect(mock.calls.filter((c) => c.path === '/api/v1/intents')).toHaveLength(0);
+          expect(findFirstAttr(env.container, 'data-session-role')).toBe('owner');
+          expect(findFirstAttr(env.container, 'data-write-frozen')).toBe('false');
+
+          // A fresh click now proceeds cleanly against revision 3 owner session!
+          await React.act(async () => { env.clickButton('批准'); await flushMicrotasks(6); });
+          expect(mock.calls.filter((c) => c.path === '/api/v1/intents')).toHaveLength(1);
+        } finally {
+          await env.dispose();
+        }
+      });
+
+      it('R2-03: lockless pre-write project removal reconciles /projects and shows Project B switch OR empty-intersection recovery while suppressing write POST', async () => {
+        // Subcase A: Project A removed, valid Project B remains
+        {
+          const { storage } = await seedS7Storage();
+          let allowed = ['proj-a', 'proj-b'];
+          let rev = 1;
+          let projectsFetches = 0;
+          const mock = createS7RemoteTransport(async (method, path, init) => {
+            if (method === 'GET' && path === REMOTE_SESSION_PATH) {
+              return {
+                status: 200,
+                body: {
+                  ok: true, host_id: 'host-s7', device_id: 'dev-s7', role: 'operator',
+                  allowed_projects: allowed, key_epoch: 1, host_key_epoch: 1,
+                  access_revision: rev, ticket_renewal_enabled: false,
+                } satisfies RemoteSessionInfoResponse,
+              };
+            }
+            if (method === 'GET' && path === '/api/v1/projects') {
+              projectsFetches += 1;
+              return {
+                status: 200,
+                body: {
+                  ok: true, schema: 'synodx-projects-list/2',
+                  data: { active_project_id: 'proj-a', projects: [{ project_id: 'proj-a' }, { project_id: 'proj-b' }] },
+                },
+              };
+            }
+            if (method === 'GET' && path === '/api/v1/mobile/feed') {
+              const pid = init?.query?.project ?? 'proj-a';
+              return {
+                status: 200,
+                body: {
+                  schema: MOBILE_FEED_SCHEMA, host_id: 'host-s7', project_id: pid, dispatch_state: 'idle',
+                  inbox_revision: 1, pending_approvals: [makeItem({ id: `h-${pid}`, title: `Item-${pid}`, expected_revision: 1 })],
+                  active_tasks: [], latest_cursor: '1',
+                } satisfies MobileFeedSnapshot,
+              };
+            }
+            return { status: 200, body: { ok: true, inbox_revision: 2 } };
+          });
+
+          const env = createS7MiniEnv(storage, '#/approvals');
+          try {
+            await env.render({ leaderLocks: null, transportFactory: () => mock.transport });
+            await React.act(async () => { mock.emitStatus(ONLINE); await flushMicrotasks(); });
+            expect(String(env.container.textContent)).toContain('Item-proj-a');
+            const projectsBefore = projectsFetches;
+
+            // Remove proj-a on server before user clicks Approve (no WS event pushed)
+            allowed = ['proj-b'];
+            rev = 2;
+            await React.act(async () => { env.clickButton('批准'); await flushMicrotasks(8); });
+
+            expect(mock.calls.filter((c) => c.path === '/api/v1/intents')).toHaveLength(0);
+            expect(projectsFetches).toBeGreaterThan(projectsBefore);
+            expect(env.findButtons('proj-b').length).toBeGreaterThan(0);
+            expect(findFirstAttr(env.container, 'data-write-frozen')).toBe('true');
+
+            // User clicks manual Project B switch -> loads proj-b and unfreezes writes!
+            await React.act(async () => { env.clickButton('proj-b'); await flushMicrotasks(8); });
+            expect(String(env.container.textContent)).toContain('Item-proj-b');
+            expect(findFirstAttr(env.container, 'data-write-frozen')).toBe('false');
+          } finally {
+            await env.dispose();
+          }
+        }
+
+        // Subcase B: Project A removed -> empty intersection with Core visible projects
+        {
+          const { storage } = await seedS7Storage();
+          let allowed = ['proj-a'];
+          let rev = 1;
+          let projectsFetches = 0;
+          const mock = createS7RemoteTransport(async (method, path) => {
+            if (method === 'GET' && path === REMOTE_SESSION_PATH) {
+              return {
+                status: 200,
+                body: {
+                  ok: true, host_id: 'host-s7', device_id: 'dev-s7', role: 'operator',
+                  allowed_projects: allowed, key_epoch: 1, host_key_epoch: 1,
+                  access_revision: rev, ticket_renewal_enabled: false,
+                } satisfies RemoteSessionInfoResponse,
+              };
+            }
+            if (method === 'GET' && path === '/api/v1/projects') {
+              projectsFetches += 1;
+              return {
+                status: 200,
+                body: {
+                  ok: true, schema: 'synodx-projects-list/2',
+                  data: { active_project_id: 'proj-a', projects: [{ project_id: 'proj-a' }] },
+                },
+              };
+            }
+            if (method === 'GET' && path === '/api/v1/mobile/feed') {
+              return {
+                status: 200,
+                body: {
+                  schema: MOBILE_FEED_SCHEMA, host_id: 'host-s7', project_id: 'proj-a', dispatch_state: 'idle',
+                  inbox_revision: 1, pending_approvals: [makeItem({ id: 'h-empty', title: 'Item-empty', expected_revision: 1 })],
+                  active_tasks: [], latest_cursor: '1',
+                } satisfies MobileFeedSnapshot,
+              };
+            }
+            return { status: 200, body: { ok: true } };
+          });
+
+          const env = createS7MiniEnv(storage, '#/approvals');
+          try {
+            await env.render({ leaderLocks: null, transportFactory: () => mock.transport });
+            await React.act(async () => { mock.emitStatus(ONLINE); await flushMicrotasks(); });
+            const projectsBefore = projectsFetches;
+
+            allowed = ['proj-orphan'];
+            rev = 2;
+            await React.act(async () => { env.clickButton('批准'); await flushMicrotasks(8); });
+
+            expect(mock.calls.filter((c) => c.path === '/api/v1/intents')).toHaveLength(0);
+            expect(projectsFetches).toBeGreaterThan(projectsBefore);
+            expect(String(env.container.textContent)).toContain('当前无可用授权项目（宿主机未注册或无可见项目），请检查宿主机项目配置或联系管理员');
+            expect(env.findButtons('重新拉取项目列表').length).toBeGreaterThan(0);
+          } finally {
+            await env.dispose();
+          }
+        }
+      });
+
+      it('SUP-01b: VoiceBar beforeWrite receives exact target projectId and aborts intake/transcribe if authGenRef advances during await', async () => {
+        // Part A: Direct VoiceBar verifies exact target projectId passed and aborts when authResetKey/projectId changes mid-await
+        {
+          const posted: Array<{ method: string; path: string; query?: Record<string, string>; body?: Record<string, unknown> }> = [];
+          const transport: RemoteTransport = {
+            mode: 'relay_e2ee',
+            request: async <T = unknown>(method: 'GET' | 'POST', path: string, init?: { query?: Record<string, string>; body?: Record<string, unknown> }) => {
+              posted.push({ method, path, query: init?.query, body: init?.body });
+              return { status: 200, body: { ok: true, transcript: 'hello' } as T };
+            },
+            onEvent: () => () => {},
+            onStatus: () => () => {},
+            close: () => {},
+          };
+          const seenGuards: Array<{ kind: string; projectId: string }> = [];
+          const gate = deferred<boolean>();
+          const beforeWrite = async (kind: 'voice_intake' | 'voice_transcribe', projectId: string) => {
+            seenGuards.push({ kind, projectId });
+            return gate.promise;
+          };
+
+          const storage = createS7MemoryStorage();
+          const env = createS7MiniEnv(storage, '#/feed');
+          try {
+            await env.renderElement(createElement(VoiceBar, {
+              transport, projectId: 'proj-target', authResetKey: 1, beforeWrite, onDispatched: () => undefined,
+            }));
+            const voiceInput = findInputs(env.container, '输入法语音口述或输入指令…')[0]!;
+            await React.act(async () => { setMiniInput(voiceInput, '执行任务'); await flushMicrotasks(); });
+            await React.act(async () => {
+              env.clickButton('派活');
+              await flushMicrotasks(2);
+            });
+            expect(seenGuards).toEqual([{ kind: 'voice_intake', projectId: 'proj-target' }]);
+
+            // Advance authResetKey (simulating authGenRef bump) while beforeWrite is awaiting!
+            await env.renderElement(createElement(VoiceBar, {
+              transport, projectId: 'proj-target', authResetKey: 2, beforeWrite, onDispatched: () => undefined,
+            }));
+            await React.act(async () => {
+              gate.resolve(true);
+              await flushMicrotasks(4);
+            });
+            expect(posted).toEqual([]);
+          } finally {
+            await env.dispose();
+          }
+        }
+
+        // Part B: Mounted App in lockless mode verifies authGenRef bump during pre-write await aborts BOTH voice_intake and voice_transcribe
+        {
+          const { storage } = await seedS7Storage();
+          let intakeGate = deferred<{ status: number; body: RemoteSessionInfoResponse }>();
+          let transcribeGate = deferred<{ status: number; body: RemoteSessionInfoResponse }>();
+          let sessionCalls = 0;
+          const mock = createS7RemoteTransport(async (method, path) => {
+            if (method === 'GET' && path === REMOTE_SESSION_PATH) {
+              sessionCalls += 1;
+              if (sessionCalls === 2) return await intakeGate.promise;
+              if (sessionCalls === 3) return await transcribeGate.promise;
+              return {
+                status: 200,
+                body: {
+                  ok: true, host_id: 'host-s7', device_id: 'dev-s7', role: 'owner',
+                  allowed_projects: ['proj-target'], key_epoch: 1, host_key_epoch: 1,
+                  access_revision: 1, ticket_renewal_enabled: false,
+                } satisfies RemoteSessionInfoResponse,
+              };
+            }
+            if (method === 'GET' && path === '/api/v1/projects') {
+              return {
+                status: 200,
+                body: { ok: true, schema: 'synodx-projects-list/2', data: { active_project_id: 'proj-target', projects: [{ project_id: 'proj-target' }] } },
+              };
+            }
+            if (method === 'GET' && path === '/api/v1/mobile/feed') {
+              return {
+                status: 200,
+                body: {
+                  schema: MOBILE_FEED_SCHEMA, host_id: 'host-s7', project_id: 'proj-target', dispatch_state: 'idle',
+                  inbox_revision: 1, pending_approvals: [], active_tasks: [], latest_cursor: '1',
+                } satisfies MobileFeedSnapshot,
+              };
+            }
+            return { status: 200, body: { ok: true, transcript: 'ignored' } };
+          });
+
+          const prevNav = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+          const prevRec = Object.getOwnPropertyDescriptor(globalThis, 'MediaRecorder');
+          const fakeNav = Object.create((globalThis as { navigator?: unknown }).navigator ?? {}) as Record<string, unknown>;
+          fakeNav.mediaDevices = { getUserMedia: async () => ({ getTracks: () => [{ stop: () => undefined }] }) };
+          class FakeRec {
+            ondataavailable: ((ev: { data: Blob }) => void) | null = null;
+            onstop: (() => void) | null = null;
+            start() {}
+            stop() {
+              this.ondataavailable?.({ data: new Blob([new Uint8Array([1, 2, 3])], { type: 'audio/webm' }) });
+              this.onstop?.();
+            }
+          }
+          Object.defineProperty(globalThis, 'navigator', { value: fakeNav, configurable: true, writable: true });
+          Object.defineProperty(globalThis, 'MediaRecorder', { value: FakeRec, configurable: true, writable: true });
+
+          const env = createS7MiniEnv(storage, '#/feed');
+          try {
+            await env.render({ leaderLocks: null, transportFactory: () => mock.transport });
+            await React.act(async () => { mock.emitStatus(ONLINE); await flushMicrotasks(); });
+
+            // 1. Voice intake: authGenRef advances during beforeWrite await
+            const voiceInput = findInputs(env.container, '输入法语音口述或输入指令…')[0]!;
+            await React.act(async () => { setMiniInput(voiceInput, '构建版本'); await flushMicrotasks(); });
+            await React.act(async () => { env.clickButton('派活'); await flushMicrotasks(2); });
+            expect(sessionCalls).toBe(2);
+            await React.act(async () => {
+              mock.emitEvent({
+                schema: RPC_SCHEMA, kind: 'event', cursor_id: 'c-voice-1', event_type: 'access_updated', state_revision: '2',
+                payload: { role: 'owner', allowed_projects: ['proj-target'], access_revision: 2, host_key_epoch: 1 } satisfies AccessUpdatedEventPayload,
+              });
+              await flushMicrotasks(4);
+              intakeGate.resolve({
+                status: 200,
+                body: {
+                  ok: true, host_id: 'host-s7', device_id: 'dev-s7', role: 'owner',
+                  allowed_projects: ['proj-target'], key_epoch: 1, host_key_epoch: 1,
+                  access_revision: 2, ticket_renewal_enabled: false,
+                },
+              });
+              await flushMicrotasks(6);
+            });
+            expect(mock.calls.filter((c) => c.path === '/api/v1/voice/intake')).toHaveLength(0);
+
+            // 2. Voice transcribe: authGenRef advances during beforeWrite await
+            await React.act(async () => { env.clickButton('录音'); await flushMicrotasks(); });
+            await React.act(async () => { env.clickButton('停止'); await flushMicrotasks(2); });
+            expect(sessionCalls).toBe(3);
+            await React.act(async () => {
+              mock.emitEvent({
+                schema: RPC_SCHEMA, kind: 'event', cursor_id: 'c-voice-2', event_type: 'access_updated', state_revision: '3',
+                payload: { role: 'owner', allowed_projects: ['proj-target'], access_revision: 3, host_key_epoch: 1 } satisfies AccessUpdatedEventPayload,
+              });
+              await flushMicrotasks(4);
+              transcribeGate.resolve({
+                status: 200,
+                body: {
+                  ok: true, host_id: 'host-s7', device_id: 'dev-s7', role: 'owner',
+                  allowed_projects: ['proj-target'], key_epoch: 1, host_key_epoch: 1,
+                  access_revision: 3, ticket_renewal_enabled: false,
+                },
+              });
+              await flushMicrotasks(6);
+            });
+            expect(mock.calls.filter((c) => c.path === '/api/v1/voice/transcribe')).toHaveLength(0);
+          } finally {
+            await env.dispose();
+            if (prevNav) Object.defineProperty(globalThis, 'navigator', prevNav);
+            if (prevRec) Object.defineProperty(globalThis, 'MediaRecorder', prevRec);
+          }
+        }
+      });
+
+      it('SUP-R2-REG: submitTrackedDecision losing authGenRef after 409 or 500 does NOT record ok:true and releases cleanly on same-revision feed', async () => {
+        for (const non2xxStatus of [409, 500] as const) {
+          const { storage } = await seedS7Storage();
+          const { locks } = createMockWebLocks();
+          const postGate = deferred<{ status: number; body: Record<string, unknown> }>();
+          let intentCalls = 0;
+          let holdNextFeed = false;
+          const nextFeedGate = deferred<{ status: number; body: MobileFeedSnapshot }>();
+          const mock = createS7RemoteTransport(async (method, path) => {
+            if (method === 'GET' && path === REMOTE_SESSION_PATH) {
+              return {
+                status: 200,
+                body: {
+                  ok: true, host_id: 'host-s7', device_id: 'dev-s7', role: 'owner',
+                  allowed_projects: null, key_epoch: 1, host_key_epoch: 1,
+                  access_revision: 1, ticket_renewal_enabled: false,
+                } satisfies RemoteSessionInfoResponse,
+              };
+            }
+            if (method === 'GET' && path === '/api/v1/mobile/feed') {
+              if (holdNextFeed) {
+                holdNextFeed = false;
+                return await nextFeedGate.promise;
+              }
+              return {
+                status: 200,
+                body: {
+                  schema: MOBILE_FEED_SCHEMA, host_id: 'host-s7', project_id: 'default', dispatch_state: 'idle',
+                  inbox_revision: 7,
+                  pending_approvals: [makeItem({ id: `help-${non2xxStatus}`, title: `待办-${non2xxStatus}`, expected_revision: 7 })],
+                  active_tasks: [], latest_cursor: '7',
+                } satisfies MobileFeedSnapshot,
+              };
+            }
+            if (method === 'POST' && path === '/api/v1/intents') {
+              intentCalls += 1;
+              if (intentCalls === 1) return await postGate.promise;
+              return { status: 200, body: { ok: true, inbox_revision: 8 } };
+            }
+            return { status: 404, body: {} };
+          });
+
+          const env = createS7MiniEnv(storage, '#/approvals');
+          try {
+            await env.render({ leaderLocks: locks, transportFactory: () => mock.transport });
+            await React.act(async () => { mock.emitStatus(ONLINE); await flushMicrotasks(); });
+            expect(String(env.container.textContent)).toContain(`待办-${non2xxStatus}`);
+
+            // Click Approve -> POST /api/v1/intents is in flight
+            await React.act(async () => { env.clickButton('批准'); await flushMicrotasks(2); });
+            expect(intentCalls).toBe(1);
+
+            // Advance authGenRef while POST is in flight (hold subsequent feed so we resolve POST first)
+            holdNextFeed = true;
+            await React.act(async () => {
+              mock.emitEvent({
+                schema: RPC_SCHEMA, kind: 'event', cursor_id: `c-${non2xxStatus}`, event_type: 'access_updated', state_revision: '2',
+                payload: { role: 'owner', allowed_projects: null, access_revision: 2, host_key_epoch: 1 } satisfies AccessUpdatedEventPayload,
+              });
+              await flushMicrotasks(4);
+            });
+
+            // Stale POST now resolves with 409 or 500 -> MUST NOT record ok:true (confirmed_success / conflict_blocked)!
+            await React.act(async () => {
+              postGate.resolve({ status: non2xxStatus, body: { error: `err_${non2xxStatus}` } });
+              await flushMicrotasks(4);
+            });
+            expect(String(env.container.textContent)).not.toContain('已提交：批准');
+
+            // Deliver refreshed feed at the SAME inbox_revision=7 -> if tracker wrongly recorded ok:true (200/409),
+            // button would stay locked; recording { ok: false } transitions to retry_eligible_same_decision -> ENABLED!
+            await React.act(async () => {
+              nextFeedGate.resolve({
+                status: 200,
+                body: {
+                  schema: MOBILE_FEED_SCHEMA, host_id: 'host-s7', project_id: 'default', dispatch_state: 'idle',
+                  inbox_revision: 7,
+                  pending_approvals: [makeItem({ id: `help-${non2xxStatus}`, title: `待办-${non2xxStatus}`, expected_revision: 7 })],
+                  active_tasks: [], latest_cursor: '7',
+                },
+              });
+              await flushMicrotasks(6);
+            });
+            expect((env.findButtons('批准')[0]?.hasAttribute as (k: string) => boolean)('disabled')).toBe(false);
+
+            // Retrying same decision succeeds cleanly!
+            await React.act(async () => { env.clickButton('批准'); await flushMicrotasks(6); });
+            expect(intentCalls).toBe(2);
+            expect(String(env.container.textContent)).toContain('已提交：批准');
+          } finally {
+            await env.dispose();
+          }
         }
       });
     });

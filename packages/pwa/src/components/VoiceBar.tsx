@@ -57,14 +57,15 @@ function createVoiceControllers(args: VoiceControllersArgs): {
   const isActive = () => generationRef.current === effectGen && !frozenRef.current;
   const handleClipReady = async (bytes: Uint8Array) => {
     if (!isActive() || !transport) return;
+    const targetProject = projectIdRef.current.trim();
     args.setBusy(true);
     try {
       const guard = beforeWriteRef.current;
       if (guard) {
-        const allowed = await guard('voice_transcribe', projectIdRef.current);
-        if (!allowed || !isActive()) return;
+        const allowed = await guard('voice_transcribe', targetProject);
+        if (!allowed || !isActive() || projectIdRef.current.trim() !== targetProject) return;
       }
-      const result = await transcribeClip(transport, bytes, projectIdRef.current);
+      const result = await transcribeClip(transport, bytes, targetProject);
       if (!isActive()) return;
       if (result.transcript) {
         args.setText(result.transcript);
@@ -181,6 +182,7 @@ function useVoiceRuntime(
 async function dispatchVoiceIntake(args: {
   prompt: string;
   projectId: string;
+  projectIdRef: React.RefObject<string>;
   source: VoiceSource;
   transport: RemoteTransport;
   beforeWrite?: VoiceBeforeWriteGuard;
@@ -196,7 +198,12 @@ async function dispatchVoiceIntake(args: {
   try {
     if (args.beforeWrite) {
       const allowed = await args.beforeWrite('voice_intake', scopedProject || args.projectId);
-      if (!allowed || args.generationRef.current !== args.opGen || args.frozenRef.current) return;
+      if (
+        !allowed
+        || args.generationRef.current !== args.opGen
+        || args.frozenRef.current
+        || args.projectIdRef.current.trim() !== scopedProject
+      ) return;
     }
     const res = await args.transport.request('POST', '/api/v1/voice/intake', {
       ...(scopedProject ? { query: { project: scopedProject } } : {}),
@@ -226,6 +233,17 @@ async function dispatchVoiceIntake(args: {
   }
 }
 
+interface VoiceBarProps {
+  transport: RemoteTransport | null;
+  projectId: string;
+  onDispatched: (notice: string) => void;
+  frozen?: boolean;
+  readOnly?: boolean;
+  projectLocked?: boolean;
+  authResetKey?: number;
+  beforeWrite?: VoiceBeforeWriteGuard;
+}
+
 export function VoiceBar({
   transport,
   projectId,
@@ -235,16 +253,7 @@ export function VoiceBar({
   projectLocked = false,
   authResetKey = 0,
   beforeWrite,
-}: {
-  transport: RemoteTransport | null;
-  projectId: string;
-  onDispatched: (notice: string) => void;
-  frozen?: boolean;
-  readOnly?: boolean;
-  projectLocked?: boolean;
-  authResetKey?: number;
-  beforeWrite?: VoiceBeforeWriteGuard;
-}) {
+}: VoiceBarProps) {
   const [text, setText] = useState('');
   const [busy, setBusy] = useState(false);
   const [source, setSource] = useState<VoiceSource>('keyboard_dictation');
@@ -268,6 +277,7 @@ export function VoiceBar({
     await dispatchVoiceIntake({
       prompt,
       projectId: projectIdRef.current,
+      projectIdRef,
       source,
       transport,
       beforeWrite: beforeWriteRef.current,

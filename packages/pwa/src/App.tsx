@@ -1286,8 +1286,13 @@ async function submitTrackedDecision(args: TrackedDecisionArgs): Promise<boolean
   try {
     const res = await args.active.request(req.method, req.path, decisionRequestOptions(args.activeProjectId, req.body));
     if (!stillAuthorized()) {
-      if (res.status === 403) args.tracker.abandonSubmitting(begun.key);
-      else args.tracker.recordResult(begun.key, { ok: true, status: res.status, body: res.body });
+      if (res.status >= 200 && res.status < 300) {
+        args.tracker.recordResult(begun.key, { ok: true, status: res.status, body: res.body });
+      } else if (res.status === 403) {
+        args.tracker.abandonSubmitting(begun.key);
+      } else {
+        args.tracker.recordResult(begun.key, { ok: false, error: new Error(`http_${res.status}`) });
+      }
       args.bumpTracker();
       return false;
     }
@@ -2058,6 +2063,7 @@ interface S7SessionBridge {
     res: RemoteTicketRenewResponse,
     profile: ConnectionProfile,
     transport: RemoteTransport,
+    guards: { capturedGen: number; capturedAuthGen: number },
   ) => Promise<boolean>;
 }
 
@@ -2338,7 +2344,7 @@ async function dispatchSessionDecision(args: {
     const verified = await args.s7.verifyPreWriteAuthorization({
       transport: args.active,
       profile: args.profile,
-      projectId: activeProjectId,
+      projectId: activeProjectId ?? bound.feed.project_id,
       writeKind: 'approval',
     });
     if (!verified.ok) {
@@ -5021,7 +5027,12 @@ async function runSingleFlightRemoteSession(
       accessRevision: info.access_revision,
       hostKeyEpoch: info.host_key_epoch,
     },
-    { storage: env.props.storage, locks: env.props.locks },
+    {
+      storage: env.props.storage,
+      locks: env.props.locks,
+      shouldCommit: () => guardHandlers.guard.generationRef.current.isCurrent(gen)
+        && (core.accessRevisionRef.current === null || info.access_revision >= core.accessRevisionRef.current),
+    },
   ).then((merged) => {
     if (merged.updated) local.setHostBook(merged.book);
   }).catch(() => undefined);
@@ -5042,6 +5053,7 @@ async function handleS7AccessUpdated(
   payload: AccessUpdatedEventPayload,
   triggerFeed: (projectId?: string | null) => void,
   recordNonTerminal: S7SessionBridge['applyNonTerminalFence'],
+  targetProjectId?: string | null,
 ): Promise<void> {
   const { core, local, guardHandlers, freeze } = env;
   const profile = local.profileRef.current;
@@ -5052,7 +5064,7 @@ async function handleS7AccessUpdated(
   const prevRole = core.sessionRoleRef.current;
   core.accessRevisionRef.current = payload.access_revision;
   const downgradedToViewer = payload.role === 'viewer' && prevRole !== 'viewer';
-  const activeProj = local.activeProjectIdRef.current;
+  const activeProj = local.activeProjectIdRef.current ?? targetProjectId ?? null;
   const activeProjForbidden = payload.allowed_projects !== null
     && activeProj !== null
     && !payload.allowed_projects.includes(activeProj);
@@ -5296,6 +5308,61 @@ function useS7FenceSyncEffect(
   }, [fenceKey, windowTarget]);
 }
 
+async function applyLocklessPreWriteSession(
+  env: S7BridgeEnv,
+  actions: ReturnType<typeof createS7FenceActions>,
+  args: {
+    transport: RemoteTransport;
+    profile: ConnectionProfile | null;
+    projectId: string | null;
+    writeKind: 'approval' | 'voice_intake' | 'voice_transcribe' | 'webpush_manage';
+  },
+  capturedGen: number,
+  isStillCurrent: () => boolean,
+  info: RemoteSessionInfoResponse,
+  checkLocal: (profile: ConnectionProfile | null, projectId: string | null) => boolean,
+): Promise<{ ok: true } | { ok: false; notice: string }> {
+  const { core } = env;
+  if (core.accessRevisionRef.current !== null && info.access_revision < core.accessRevisionRef.current) {
+    return { ok: false, notice: '收到过期权限快照，已阻止写操作' };
+  }
+  const payload: AccessUpdatedEventPayload = {
+    role: info.role,
+    allowed_projects: info.allowed_projects,
+    access_revision: info.access_revision,
+    host_key_epoch: info.host_key_epoch,
+  };
+  if (info.role === 'viewer') {
+    await handleS7AccessUpdated(
+      env, args.transport, capturedGen, payload, () => undefined, actions.applyNonTerminalFence, args.projectId,
+    );
+    return { ok: false, notice: '当前设备已降级为只读访客（viewer），已阻止写操作' };
+  }
+  if (info.allowed_projects !== null) {
+    const scopedDenied = args.writeKind === 'webpush_manage'
+      ? (info.allowed_projects.length === 0 || (args.projectId !== null && !info.allowed_projects.includes(args.projectId)))
+      : (!args.projectId || !info.allowed_projects.includes(args.projectId));
+    if (scopedDenied) {
+      await handleS7AccessUpdated(
+        env, args.transport, capturedGen, payload, () => undefined, actions.applyNonTerminalFence, args.projectId,
+      );
+      return { ok: false, notice: '当前项目无写权限，已阻止操作' };
+    }
+  }
+  core.accessRevisionRef.current = info.access_revision;
+  core.setSessionRole(info.role);
+  core.setAllowedProjects(info.allowed_projects);
+  if (info.allowed_projects !== null && args.projectId && !core.effectiveVisibleProjectsRef.current.includes(args.projectId)) {
+    await reconcileS7RestrictedProjects(
+      env, args.transport, capturedGen, info.allowed_projects, () => undefined, actions.applyNonTerminalFence,
+    );
+    if (!isStillCurrent()) return { ok: false, notice: '权限状态已变更，已取消写操作' };
+  }
+  return checkLocal(args.profile, args.projectId)
+    ? { ok: true }
+    : { ok: false, notice: '当前权限状态禁止写操作' };
+}
+
 async function verifyLocklessPreWriteSession(
   env: S7BridgeEnv,
   actions: ReturnType<typeof createS7FenceActions>,
@@ -5307,7 +5374,7 @@ async function verifyLocklessPreWriteSession(
   },
   checkLocal: (profile: ConnectionProfile | null, projectId: string | null) => boolean,
 ): Promise<{ ok: true } | { ok: false; notice: string }> {
-  const { core, props, windowTarget } = env;
+  const { core, props, windowTarget, guardHandlers } = env;
   if (!checkLocal(args.profile, args.projectId)) {
     return { ok: false, notice: '当前权限状态禁止写操作' };
   }
@@ -5315,13 +5382,23 @@ async function verifyLocklessPreWriteSession(
   if (hasWebLocks || !isRemoteSessionTransport(args.transport) || !args.transport) {
     return { ok: true };
   }
+  const capturedGen = guardHandlers.guard.generationRef.current.current();
+  const capturedAuthGen = core.authGenRef.current.current();
+  const isStillCurrent = () =>
+    guardHandlers.guard.generationRef.current.isCurrent(capturedGen)
+    && core.authGenRef.current.isCurrent(capturedAuthGen);
   let res: { status: number; body: unknown };
   try {
     res = await args.transport.request<unknown>('GET', REMOTE_SESSION_PATH);
   } catch {
     return { ok: false, notice: '无法确认最新权限状态，已阻止写操作' };
   }
-  if (res.status === 404) return checkLocal(args.profile, args.projectId) ? { ok: true } : { ok: false, notice: '当前权限状态禁止写操作' };
+  if (!isStillCurrent()) {
+    return { ok: false, notice: '权限状态已变更，已取消写操作' };
+  }
+  if (res.status === 404) {
+    return checkLocal(args.profile, args.projectId) ? { ok: true } : { ok: false, notice: '当前权限状态禁止写操作' };
+  }
   if (res.status === 403) {
     const code = extract403ErrorCode(res.body);
     actions.applyNonTerminalFence({
@@ -5333,40 +5410,15 @@ async function verifyLocklessPreWriteSession(
   }
   const info = res.status === 200 ? parseRemoteSessionInfo(res.body) : null;
   if (!info) return { ok: false, notice: '权限校验失败，已阻止写操作' };
-  if (core.accessRevisionRef.current === null || info.access_revision >= core.accessRevisionRef.current) {
-    core.accessRevisionRef.current = info.access_revision;
-    core.setSessionRole(info.role);
-    core.setAllowedProjects(info.allowed_projects);
-  }
-  if (info.role === 'viewer') {
-    actions.applyNonTerminalFence({
-      kind: 'role_downgraded',
-      role: 'viewer',
-      allowedProjects: info.allowed_projects,
-      accessRevision: info.access_revision,
-      reason: 'prewrite_viewer_downgrade',
-    });
-    return { ok: false, notice: '当前设备已降级为只读访客（viewer），已阻止写操作' };
-  }
-  if (info.allowed_projects !== null) {
-    const scopedDenied = args.writeKind === 'webpush_manage'
-      ? (info.allowed_projects.length === 0 || (args.projectId !== null && !info.allowed_projects.includes(args.projectId)))
-      : (!args.projectId || !info.allowed_projects.includes(args.projectId));
-    if (scopedDenied) {
-      actions.applyNonTerminalFence({
-        kind: 'project_forbidden',
-        projectId: args.projectId,
-        role: info.role,
-        allowedProjects: info.allowed_projects,
-        accessRevision: info.access_revision,
-        reason: 'prewrite_project_forbidden',
-      });
-      return { ok: false, notice: '当前项目无写权限，已阻止操作' };
-    }
-  }
-  return checkLocal(args.profile, args.projectId)
-    ? { ok: true }
-    : { ok: false, notice: '当前权限状态禁止写操作' };
+  return applyLocklessPreWriteSession(
+    env,
+    actions,
+    { ...args, transport: args.transport },
+    capturedGen,
+    isStillCurrent,
+    info,
+    checkLocal,
+  );
 }
 
 async function applyS7RenewedMetadata(
@@ -5374,11 +5426,14 @@ async function applyS7RenewedMetadata(
   res: RemoteTicketRenewResponse,
   profile: ConnectionProfile,
   transport: RemoteTransport,
+  guards: { capturedGen: number; capturedAuthGen: number },
 ): Promise<boolean> {
-  const { core, props, local } = env;
-  if (core.accessRevisionRef.current !== null && res.access_revision < core.accessRevisionRef.current) {
-    return false;
-  }
+  const { core, props, local, guardHandlers } = env;
+  const isStillFresh = () =>
+    guardHandlers.guard.generationRef.current.isCurrent(guards.capturedGen)
+    && core.authGenRef.current.isCurrent(guards.capturedAuthGen)
+    && (core.accessRevisionRef.current === null || res.access_revision >= core.accessRevisionRef.current);
+  if (!isStillFresh()) return false;
   let merged: Awaited<ReturnType<typeof mergeRenewedTicketLocked>>;
   try {
     merged = await mergeRenewedTicketLocked(
@@ -5390,15 +5445,12 @@ async function applyS7RenewedMetadata(
         allowedProjects: res.allowed_projects,
         accessRevision: res.access_revision,
       },
-      { storage: props.storage, locks: props.locks },
+      { storage: props.storage, locks: props.locks, shouldCommit: isStillFresh },
     );
   } catch {
     return false;
   }
-  if (!merged.updated || !merged.profile) return false;
-  if (core.accessRevisionRef.current !== null && res.access_revision < core.accessRevisionRef.current) {
-    return false;
-  }
+  if (!merged.updated || !merged.profile || !isStillFresh()) return false;
   transport.updateRelayTicket?.(res.relay_ticket, transportIdentityOf(profile));
   local.profileRef.current = merged.profile;
   local.setHostBook(merged.book);
@@ -5456,8 +5508,8 @@ function createS7BridgeMethods(
   };
   const verifyPreWriteAuthorization: S7SessionBridge['verifyPreWriteAuthorization'] = (args) =>
     verifyLocklessPreWriteSession(env, actions, args, checkPreWriteAllowed);
-  const applyRenewedMetadata: S7SessionBridge['applyRenewedMetadata'] = (res, profile, transport) =>
-    applyS7RenewedMetadata(env, res, profile, transport);
+  const applyRenewedMetadata: S7SessionBridge['applyRenewedMetadata'] = (res, profile, transport, guards) =>
+    applyS7RenewedMetadata(env, res, profile, transport, guards);
   const selectRestrictedProject = (projectId: string, triggerFeed: (projectId: string) => void) => {
     if (!core.effectiveVisibleProjectsRef.current.includes(projectId)) return;
     const sameProject = local.activeProjectIdRef.current === projectId;
@@ -5606,7 +5658,10 @@ function useS7TicketRenewalEffect(args: {
           const parsed = parseRenewResponse(res.body);
           if (parsed) {
             const currentProfile = profileRef.current ?? profile;
-            const applied = await s7.applyRenewedMetadata(parsed, currentProfile, transport);
+            const applied = await s7.applyRenewedMetadata(parsed, currentProfile, transport, {
+              capturedGen,
+              capturedAuthGen,
+            });
             if (!applied) return { kind: 'stale_discarded' };
             if (!generationRef.current.isCurrent(capturedGen) || !s7.authGenRef.current.isCurrent(capturedAuthGen)) {
               return { kind: 'stale_discarded' };
@@ -5720,16 +5775,35 @@ function makeBeforeVoiceWrite(
   s7: S7SessionBridge,
   session: ReturnType<typeof useAppController>['session'],
   local: ReturnType<typeof useAppLocalState>,
+  generationRef: React.RefObject<ProfileGenerationGuard>,
 ) {
   return async (kind: 'voice_intake' | 'voice_transcribe', projectId: string): Promise<boolean> => {
+    const targetProjectId = projectId.trim() || null;
+    if (local.activeProjectIdRef.current !== null && targetProjectId !== local.activeProjectIdRef.current) {
+      session.setNotice('目标项目与当前活动项目不一致，已阻止语音写操作');
+      return false;
+    }
+    const capturedGen = generationRef.current.current();
+    const capturedAuthGen = s7.authGenRef.current.current();
     const res = await s7.verifyPreWriteAuthorization({
       transport: session.transport,
       profile: local.profileRef.current,
-      projectId: local.activeProjectIdRef.current ?? (projectId || null),
+      projectId: targetProjectId,
       writeKind: kind,
     });
-    if (!res.ok) session.setNotice(res.notice);
-    return res.ok;
+    if (!res.ok) {
+      session.setNotice(res.notice);
+      return false;
+    }
+    if (!generationRef.current.isCurrent(capturedGen) || !s7.authGenRef.current.isCurrent(capturedAuthGen)) {
+      session.setNotice('权限状态已变更，已取消语音写操作');
+      return false;
+    }
+    if (local.activeProjectIdRef.current !== null && targetProjectId !== local.activeProjectIdRef.current) {
+      session.setNotice('当前活动项目已变更，已取消语音写操作');
+      return false;
+    }
+    return true;
   };
 }
 
@@ -5804,7 +5878,7 @@ export function App(props: AppProps = {}) {
       onSelectProject={(pid) => s7.selectRestrictedProject(pid, (p) => { void session.refreshFeed(session.transport, session.sessionGen, p); })}
       onConfirmRetireHost={confirmRetireHost}
       onDismissRetireHost={() => s7.setPendingRetirementEntries([])}
-      onBeforeVoiceWrite={makeBeforeVoiceWrite(s7, session, local)}
+      onBeforeVoiceWrite={makeBeforeVoiceWrite(s7, session, local, guardHandlers.guard.generationRef)}
     />
   );
 }
