@@ -24,12 +24,7 @@ import {
 } from './hostStore.js';
 import { LoopbackSynodxClient } from './localClient.js';
 import { LoopbackSseSubscriber } from './sseSubscriber.js';
-import path from 'node:path';
-import {
-  revokeDeviceAndCleanupWebPush,
-  type ReadAuthStateFn,
-  type WebPushSubscriptionCoordinator,
-} from './webpushStore.js';
+import type { ReadAuthStateFn, WebPushSubscriptionCoordinator } from './webpushStore.js';
 import type { WeComCallbackHandler, WeComCallbackReqFrame, WeComCallbackResFrame } from './wecomCallbackHandler.js';
 
 export interface HostOutboundBridgeOptions {
@@ -243,11 +238,18 @@ export class HostOutboundBridge {
         initialSendSeq: watermarks.sendSeq,
         initialLastRecvSeq: watermarks.lastRecvSeq,
       });
-      this.sessions.set(device.deviceId, {
-        session,
-        keyEpoch: device.keyEpoch,
-        clientPublicKey: device.clientPublicKey,
-      });
+      const live = this.options.store.getDevice(device.deviceId);
+      if (
+        live && !live.revoked &&
+        live.keyEpoch === device.keyEpoch &&
+        live.clientPublicKey === device.clientPublicKey
+      ) {
+        this.sessions.set(device.deviceId, {
+          session,
+          keyEpoch: device.keyEpoch,
+          clientPublicKey: device.clientPublicKey,
+        });
+      }
       return session;
     })().finally(() => {
       if (this.pendingSessions.get(pendingKey) === derivation) this.pendingSessions.delete(pendingKey);
@@ -521,30 +523,49 @@ export class HostOutboundBridge {
     }
   }
 
-  revokeDevice(deviceId: string): boolean {
-    const before = this.options.store.getDevice(deviceId);
-    const revoked = this.options.store.revokeDevice(deviceId);
-    this.sessions.delete(deviceId);
+  private invalidateRevokedGeneration(deviceId: string, revokedKeyEpoch?: number): void {
+    const cached = this.sessions.get(deviceId);
+    if (cached && (revokedKeyEpoch === undefined || cached.keyEpoch <= revokedKeyEpoch)) {
+      this.sessions.delete(deviceId);
+    }
     this.sendRevoke(deviceId);
-    const keyEpoch = this.options.store.getDevice(deviceId)?.keyEpoch ?? before?.keyEpoch;
-    if (keyEpoch !== undefined) {
-      this.options.webPushCoordinator?.recordRevocation(deviceId, keyEpoch);
-      void this.options.webPushCoordinator?.removeSubscriptionsUpToEpoch(deviceId, keyEpoch)
+  }
+
+  private async cleanupRevokedWebPush(
+    deviceId: string,
+    revokedKeyEpoch: number | undefined,
+  ): Promise<{ webpushCleanupOk: boolean; webpushCleanupPending: boolean }> {
+    const coordinator = this.options.webPushCoordinator;
+    if (!coordinator || revokedKeyEpoch === undefined) {
+      return { webpushCleanupOk: true, webpushCleanupPending: false };
+    }
+    try {
+      coordinator.recordRevocation(deviceId, revokedKeyEpoch);
+      await coordinator.removeSubscriptionsUpToEpoch(deviceId, revokedKeyEpoch);
+      return { webpushCleanupOk: true, webpushCleanupPending: false };
+    } catch {
+      return { webpushCleanupOk: false, webpushCleanupPending: true };
+    }
+  }
+
+  revokeDevice(deviceId: string): boolean {
+    const { revoked, revokedKeyEpoch } = this.options.store.revokeDeviceWithEpoch(deviceId);
+    if (!revoked) return false;
+    this.invalidateRevokedGeneration(deviceId, revokedKeyEpoch);
+    if (revokedKeyEpoch !== undefined) {
+      this.options.webPushCoordinator?.recordRevocation(deviceId, revokedKeyEpoch);
+      void this.options.webPushCoordinator?.removeSubscriptionsUpToEpoch(deviceId, revokedKeyEpoch)
         .catch(() => undefined);
     }
-    return revoked;
+    return true;
   }
 
   async revokeDeviceAsync(deviceId: string): Promise<boolean> {
-    const result = await revokeDeviceAndCleanupWebPush({
-      store: this.options.store,
-      deviceId,
-      coordinator: this.options.webPushCoordinator,
-      stateDir: path.dirname(this.options.store.stateFilePath),
-    });
-    this.sessions.delete(deviceId);
-    this.sendRevoke(deviceId);
-    return result.revoked;
+    const { revoked, revokedKeyEpoch } = await this.options.store.revokeDeviceWithEpochAsync(deviceId);
+    if (!revoked) return false;
+    this.invalidateRevokedGeneration(deviceId, revokedKeyEpoch);
+    await this.cleanupRevokedWebPush(deviceId, revokedKeyEpoch);
+    return true;
   }
 
   private sendRevoke(channelId: string): void {

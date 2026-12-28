@@ -889,19 +889,27 @@ export class HostBridgeStore {
   }
 
   revokeDevice(deviceId: string): boolean {
-    return withStateLockSync(
-      this.stateLockPath,
-      (assertLockOwned) => this.applyRevokeLocked(deviceId, assertLockOwned).revoked,
-      this.lockOptions,
-    );
+    return this.revokeDeviceWithEpoch(deviceId).revoked;
   }
 
   async revokeDeviceAsync(deviceId: string, lockOptions?: StateLockOptions): Promise<boolean> {
-    return (await this.revokeDeviceWithEpoch(deviceId, lockOptions)).revoked;
+    return (await this.revokeDeviceWithEpochAsync(deviceId, lockOptions)).revoked;
   }
 
-  /** Captures the exact revoked keyEpoch atomically inside the locked state mutation. */
-  async revokeDeviceWithEpoch(
+  /** Synchronous locked revoke capturing the exact revoked keyEpoch atomically. */
+  revokeDeviceWithEpoch(
+    deviceId: string,
+    lockOptions?: StateLockOptions,
+  ): { revoked: boolean; revokedKeyEpoch?: number } {
+    return withStateLockSync(
+      this.stateLockPath,
+      (assertLockOwned) => this.applyRevokeLocked(deviceId, assertLockOwned),
+      lockOptions ?? this.lockOptions,
+    );
+  }
+
+  /** Async locked revoke capturing the exact revoked keyEpoch atomically. */
+  async revokeDeviceWithEpochAsync(
     deviceId: string,
     lockOptions?: StateLockOptions,
   ): Promise<{ revoked: boolean; revokedKeyEpoch?: number }> {

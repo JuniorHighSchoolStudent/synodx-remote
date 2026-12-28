@@ -31,6 +31,10 @@ function nonEmptyString(value: unknown): string {
   return typeof value === 'string' && value.trim() ? value : '';
 }
 
+function trimmedNonEmptyString(value: unknown): string {
+  return typeof value === 'string' && value.trim() ? value.trim() : '';
+}
+
 function isPositiveSafeInt(value: unknown): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 1;
 }
@@ -49,6 +53,7 @@ export function extractPositiveResolvedHelpIds(
   inboxRevision: unknown,
   expectedFeedRevision: number,
   pendingApprovalIds: ReadonlySet<string>,
+  effectiveProjectId?: string,
 ): string[] | undefined {
   if (
     !isPositiveSafeInt(inboxRevision) ||
@@ -64,6 +69,11 @@ export function extractPositiveResolvedHelpIds(
     if (resolved.length >= MAX_RESOLVED_HELP_IDS) break;
     if (!isRecord(entry) || entry.status !== 'resolved') continue;
     if (!isSafeTargetId(entry.help_id)) continue;
+    if (
+      effectiveProjectId !== undefined &&
+      (!validateProjectScopeForResolved(entry.project_id, effectiveProjectId) ||
+        !validateProjectScopeForResolved(entry.project, effectiveProjectId))
+    ) continue;
     const helpId = entry.help_id.trim();
     if (!helpId || seen.has(helpId) || pendingApprovalIds.has(helpId)) continue;
     seen.add(helpId);
@@ -72,10 +82,14 @@ export function extractPositiveResolvedHelpIds(
   return resolved;
 }
 
-function projectScopeMatches(rawProjectId: unknown, effectiveProjectId: string): boolean {
-  if (typeof rawProjectId !== 'string') return true;
-  const trimmed = rawProjectId.trim();
-  return !trimmed || trimmed === effectiveProjectId;
+/** Omitted legacy `project_id` is allowed; any explicit value must be a non-empty string matching scope. */
+export function validateProjectScopeForResolved(
+  rawProjectId: unknown,
+  effectiveProjectId: string,
+): boolean {
+  if (rawProjectId === undefined) return true;
+  if (typeof rawProjectId !== 'string') return false;
+  return rawProjectId.trim() === effectiveProjectId;
 }
 
 function computeResolvedHelpIds(
@@ -93,8 +107,8 @@ function computeResolvedHelpIds(
     return undefined;
   }
   const effectiveProjectId = params.projectId.trim() || 'default';
-  if (!projectScopeMatches(inbox.project_id, effectiveProjectId)) return undefined;
-  if (!projectScopeMatches(turns.project_id, effectiveProjectId)) return undefined;
+  if (!validateProjectScopeForResolved(inbox.project_id, effectiveProjectId)) return undefined;
+  if (!validateProjectScopeForResolved(turns.project_id, effectiveProjectId)) return undefined;
   if (inbox.help_requests !== undefined && !Array.isArray(inbox.help_requests)) return undefined;
   if (turns.pending_approvals !== undefined && !Array.isArray(turns.pending_approvals)) return undefined;
   return extractPositiveResolvedHelpIds(
@@ -102,6 +116,7 @@ function computeResolvedHelpIds(
     inboxRevision,
     inboxRevision,
     pendingIds,
+    effectiveProjectId,
   );
 }
 
@@ -110,7 +125,7 @@ function mapHelpRequests(raw: unknown, inboxRevision: number): MobileApprovalIte
   const items: MobileApprovalItem[] = [];
   for (const entry of raw) {
     if (!isRecord(entry) || entry.status !== 'open') continue;
-    const helpId = nonEmptyString(entry.help_id);
+    const helpId = trimmedNonEmptyString(entry.help_id);
     if (!helpId) continue;
     items.push({
       id: helpId,
@@ -130,7 +145,7 @@ function mapTurnApprovals(raw: unknown): MobileApprovalItem[] {
   const items: MobileApprovalItem[] = [];
   for (const entry of raw) {
     if (!isRecord(entry)) continue;
-    const turnId = nonEmptyString(entry.turn_id);
+    const turnId = trimmedNonEmptyString(entry.turn_id);
     if (!turnId) continue;
     items.push({
       id: turnId,
@@ -150,7 +165,7 @@ function mapActiveTasks(raw: unknown): MobileFeedSnapshot['active_tasks'] {
   const tasks: MobileFeedSnapshot['active_tasks'] = [];
   for (const entry of raw) {
     if (!isRecord(entry)) continue;
-    const turnId = nonEmptyString(entry.turn_id);
+    const turnId = trimmedNonEmptyString(entry.turn_id);
     const status = nonEmptyString(entry.status);
     if (!turnId || !ACTIVE_TASK_STATUSES.has(status)) continue;
     tasks.push({
@@ -175,7 +190,7 @@ function buildSnapshot(
     ...mapHelpRequests(helpRequestsValid ? inbox.help_requests : undefined, inboxRevision),
     ...mapTurnApprovals(pendingApprovalsValid ? turns.pending_approvals : undefined),
   ];
-  const pendingIds = new Set(pendingApprovals.map((a) => a.id));
+  const pendingIds = new Set(pendingApprovals.map((a) => a.id.trim()));
   const resolvedHelpIds = computeResolvedHelpIds(
     params, inbox, turns, inboxRevision, pendingIds,
   );

@@ -3,6 +3,7 @@ import { isSafeTargetId, MOBILE_FEED_SCHEMA, RPC_SCHEMA } from '@synodx/protocol
 import {
   extractPositiveResolvedHelpIds,
   fetchAggregatedMobileFeed,
+  validateProjectScopeForResolved,
   type AdapterFetchJson,
 } from './mobileFeedAdapter.js';
 
@@ -179,20 +180,27 @@ export class LoopbackSynodxClient {
       { method: 'GET', headers, redirect: 'error', signal },
       this.fetchImpl,
     );
-    if (upstream.status === 200 && isValidNativeFeedBody(upstream.body, req.query?.expected_revision)) {
-      const { resolved_help_ids: _ignored, ...cleanBody } = upstream.body;
+    let cleanBody: unknown = upstream.body;
+    if (upstream.status === 200 && isRecord(upstream.body)) {
+      const { resolved_help_ids: _ignored, ...rest } = upstream.body;
+      cleanBody = rest;
+    }
+    const parsedExpectedRevision = parseExpectedFeedRevision(req.query?.expected_revision);
+    const expectedFeedRevision = parsedExpectedRevision === 'invalid' ? -1 : parsedExpectedRevision;
+    if (upstream.status === 200 && isValidNativeFeedBody(cleanBody, expectedFeedRevision)) {
       try {
         return await this.attachResolvedHelpIds(req, headers, signal, cleanBody);
       } catch {
         return { status: 200, body: cleanBody };
       }
     }
-    if (upstream.status !== 404) return upstream;
+    if (upstream.status !== 404) return { ...upstream, body: cleanBody };
     return fetchAggregatedMobileFeed({
       fetchJson: createLoopbackFetchJson(this.baseUrl.toString(), deviceToken, this.fetchImpl),
       hostId: this.hostId,
-      projectId: req.query?.project ?? '',
+      projectId: typeof req.query?.project === 'string' ? req.query.project : '',
       latestCursor: this.getLatestCursor?.() ?? '',
+      expectedFeedRevision,
     });
   }
 
@@ -245,11 +253,15 @@ export class LoopbackSynodxClient {
     if (!isPositiveSafeInt(inboxBody.inbox_revision) || inboxBody.inbox_revision !== feedRevision) {
       return { status: 200, body: feedBody };
     }
-    if (
-      typeof inboxBody.project_id === 'string' &&
-      inboxBody.project_id.trim() &&
-      inboxBody.project_id !== feedBody.project_id
-    ) {
+    const effectiveProjectId = typeof feedBody.project_id === 'string' ? feedBody.project_id.trim() : '';
+    const requestedProject = typeof req.query?.project === 'string' ? req.query.project.trim() : undefined;
+    if (requestedProject !== undefined && requestedProject !== effectiveProjectId) {
+      return { status: 200, body: feedBody };
+    }
+    if (!validateProjectScopeForResolved(inboxBody.project_id, effectiveProjectId)) {
+      return { status: 200, body: feedBody };
+    }
+    if (requestedProject !== undefined && inboxBody.project_id === undefined) {
       return { status: 200, body: feedBody };
     }
     const pendingApprovalIds = new Set<string>();
@@ -261,6 +273,7 @@ export class LoopbackSynodxClient {
       inboxBody.inbox_revision,
       feedRevision,
       pendingApprovalIds,
+      effectiveProjectId,
     );
     if (resolved === undefined || resolved.length === 0) return { status: 200, body: feedBody };
     return { status: 200, body: { ...feedBody, resolved_help_ids: resolved } };
@@ -275,14 +288,21 @@ function isPositiveSafeInt(value: unknown): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 1;
 }
 
-function isValidNativeFeedBody(body: unknown, queryExpectedRevision?: string): body is Record<string, unknown> {
+function parseExpectedFeedRevision(raw: unknown): number | 'invalid' | undefined {
+  if (raw === undefined) return undefined;
+  if (typeof raw !== 'string' || !/^[1-9]\d*$/.test(raw)) return 'invalid';
+  const parsed = Number(raw);
+  return Number.isSafeInteger(parsed) ? parsed : 'invalid';
+}
+
+function isValidNativeFeedBody(body: unknown, expectedRevision?: number): body is Record<string, unknown> {
   if (!isRecord(body) || body.schema !== MOBILE_FEED_SCHEMA) return false;
   if (typeof body.host_id !== 'string' || !body.host_id.trim()) return false;
   if (typeof body.project_id !== 'string' || !body.project_id.trim()) return false;
   if (!isPositiveSafeInt(body.inbox_revision)) return false;
   const revision = body.inbox_revision;
   if (body.expected_revision !== undefined && body.expected_revision !== revision) return false;
-  if (queryExpectedRevision !== undefined && Number(queryExpectedRevision) !== revision) return false;
+  if (expectedRevision !== undefined && expectedRevision !== revision) return false;
   if (!Array.isArray(body.pending_approvals)) return false;
   for (const entry of body.pending_approvals) {
     if (!isRecord(entry)) return false;

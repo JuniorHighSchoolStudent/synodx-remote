@@ -52,6 +52,14 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return !!value && typeof value === 'object' && !Array.isArray(value);
 }
 
+/** Raised when persisted WebPush subscriptions are corrupt; callers must fail closed without overwriting. */
+export class WebPushStoreCorruptError extends Error {
+  constructor(message = 'webpush_store_corrupt') {
+    super(message);
+    this.name = 'WebPushStoreCorruptError';
+  }
+}
+
 function writeJsonAtomic(filePath: string, value: unknown, assertLockOwned?: () => void): void {
   const tmp = `${filePath}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`;
   writeFileSync(tmp, JSON.stringify(value, null, 2) + '\n', { encoding: 'utf-8', mode: 0o600 });
@@ -158,12 +166,17 @@ function readSubscriptionsFile(filePath: string): WebPushSubscriptionRecord[] {
   try {
     parsed = JSON.parse(text);
   } catch {
-    return [];
+    throw new WebPushStoreCorruptError();
   }
   if (!isRecord(parsed) || parsed.schema !== SUBS_SCHEMA || !Array.isArray(parsed.subscriptions)) {
-    return [];
+    throw new WebPushStoreCorruptError();
   }
-  return parsed.subscriptions.filter(isValidSubscriptionRecord);
+  const records: WebPushSubscriptionRecord[] = [];
+  for (const entry of parsed.subscriptions) {
+    if (!isValidSubscriptionRecord(entry)) throw new WebPushStoreCorruptError();
+    records.push(entry);
+  }
+  return records;
 }
 
 function samePairing(
