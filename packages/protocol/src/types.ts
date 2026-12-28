@@ -1,3 +1,5 @@
+import { PAIRING_BUNDLE_SCHEMA } from './pairing.js';
+
 export const WIRE_SCHEMA = 'synodx-relay-wire/1' as const;
 export const E2EE_FRAME_SCHEMA = 'synodx-e2ee-frame/1' as const;
 export const E2EE_INFO = 'synodx-e2ee/1' as const;
@@ -11,6 +13,10 @@ export const MAX_WECOM_CALLBACK_REMAINING_MS = 4000 as const;
 export const WEBPUSH_VAPID_KEY_PATH = '/api/v1/remote/webpush/vapid-key' as const;
 export const WEBPUSH_SUBSCRIBE_PATH = '/api/v1/remote/webpush/subscribe' as const;
 export const WEBPUSH_UNSUBSCRIBE_PATH = '/api/v1/remote/webpush/unsubscribe' as const;
+export const REMOTE_TICKET_RENEW_PATH = '/api/v1/remote/ticket/renew' as const;
+export const REMOTE_SESSION_PATH = '/api/v1/remote/session' as const;
+
+export type RevokeChannelReason = 'channel_revoked' | 'key_rotation_required';
 
 export type DeviceRole = 'viewer' | 'operator' | 'owner';
 export type PeerSide = 'host' | 'client';
@@ -35,7 +41,15 @@ export type RelayControlFrame =
   | { type: 'ping'; ts: number }
   | { type: 'pong'; ts: number }
   | { type: 'presence'; host_id: string; online: boolean; since: number }
-  | { type: 'revoke_channel'; host_id: string; channel_id: string }
+  | {
+      type: 'revoke_channel';
+      host_id: string;
+      channel_id: string;
+      reason?: RevokeChannelReason;
+      up_to_key_epoch?: number;
+      reset_id?: string;
+    }
+  | { type: 'revoke_channel_ack'; host_id: string; channel_id: string; reset_id?: string }
   | { type: 'resync_required'; reason: string; latest_seq: number }
   | { type: 'error'; code: string; message: string }
   | {
@@ -104,7 +118,65 @@ export interface RelayTicketPayload {
   device_id: string;
   role: DeviceRole;
   exp: number;
+  iat?: number;
+  key_epoch?: number;
 }
+
+export interface RemoteTicketRenewRequest {
+  requested_ttl_sec?: number;
+}
+
+export interface RemoteTicketRenewResponse {
+  ok: true;
+  relay_ticket: string;
+  host_id: string;
+  device_id: string;
+  role: DeviceRole;
+  allowed_projects: string[] | null;
+  key_epoch: number;
+  access_revision: number;
+  expires_at: number;
+  issued_ttl_sec: number;
+}
+
+export interface RemoteSessionInfoResponse {
+  ok: true;
+  host_id: string;
+  device_id: string;
+  role: DeviceRole;
+  allowed_projects: string[] | null;
+  key_epoch: number;
+  host_key_epoch: number;
+  access_revision: number;
+  ticket_renewal_enabled: boolean;
+}
+
+export interface AccessUpdatedEventPayload {
+  role: DeviceRole;
+  allowed_projects: string[] | null;
+  access_revision: number;
+  host_key_epoch: number;
+}
+
+export const PROTOCOL_COMPAT_MATRIX = {
+  protocol_package_version: '0.2.0',
+  wire_schema: WIRE_SCHEMA,
+  e2ee_frame_schema: E2EE_FRAME_SCHEMA,
+  e2ee_info: E2EE_INFO,
+  rpc_schema: RPC_SCHEMA,
+  mobile_feed_schema: MOBILE_FEED_SCHEMA,
+  pairing_bundle_schema: PAIRING_BUNDLE_SCHEMA,
+  supported_ticket_versions: [1] as const,
+  min_node_major: 22,
+  ws_close_codes: {
+    replaced: 4001,
+    revoked: 4003,
+    key_rotation_required: 4004,
+    shutting_down: 1001,
+  } as const,
+} as const;
+
+export type ProtocolCompatMatrix = typeof PROTOCOL_COMPAT_MATRIX;
 
 export interface MobileApprovalItem {
   id: string;

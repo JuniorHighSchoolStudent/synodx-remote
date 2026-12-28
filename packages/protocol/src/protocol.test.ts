@@ -2,20 +2,25 @@ import { describe, expect, it, vi } from 'vitest';
 import {
   assertUsableX25519PublicKey,
   assertValidRelayWsUrl,
+  authorizeRpcRequest,
   buildPairingUrl,
   buildWeComMessageBody,
   buildWeComTaskId,
   channelWatermarkKey,
+  classifyRpcRoute,
+  decodeRelayTicketPayloadUnsafe,
   decodeWeComActionKey,
   deriveE2eeSession,
   E2eeSecurityError,
   encodePairingFragment,
   encodeWeComActionKey,
   generateX25519KeyPair,
+  isProjectAllowed,
   isSafeHostId,
   isSafeProjectScopeId,
   isSafeTargetId,
   isValidWeComTaskId,
+  MAX_ALLOWED_PROJECTS,
   MAX_DEEP_LINK_FRAGMENT_LENGTH,
   MAX_PAIRING_INPUT_LENGTH,
   MAX_WECOM_ACTION_KEY_BYTES,
@@ -23,27 +28,41 @@ import {
   MAX_WECOM_CALLBACK_RESPONSE_BODY_BYTES,
   MAX_WECOM_CALLBACK_REMAINING_MS,
   mintRelayTicket,
+  normalizeAllowedProjects,
   PAIRING_BUNDLE_SCHEMA,
   parsePairingInput,
   PATH_OR_SECRET_TEST_RE,
   projectExternalNotifySummary,
+  PROTOCOL_COMPAT_MATRIX,
+  REMOTE_ALLOWED_RPC_ROUTES,
+  REMOTE_SESSION_PATH,
+  REMOTE_TICKET_RENEW_PATH,
   SAFE_HOST_ID_RE,
   SAFE_PROJECT_ID_RE,
   SAFE_TARGET_ID_RE,
   sanitizeNotifySummary,
+  signHostRotationProof,
   toBase64,
   toBase64Url,
   utf8Encode,
   validatePairingBundle,
+  verifyHostRotationProof,
   verifyRelayTicket,
+  verifyRelayTicketWithMeta,
   WEBPUSH_SUBSCRIBE_PATH,
   WEBPUSH_UNSUBSCRIBE_PATH,
   WEBPUSH_VAPID_KEY_PATH,
   WECOM_TASK_ID_RE,
+  type AccessUpdatedEventPayload,
   type MobileFeedSnapshot,
   type NotifySummary,
   type PairingBundleV1,
+  type ProtocolCompatMatrix,
   type RelayControlFrame,
+  type RemoteSessionInfoResponse,
+  type RemoteTicketRenewRequest,
+  type RemoteTicketRenewResponse,
+  type RevokeChannelReason,
   type WeComActionKeyPayload,
   type WeComEgressPayload,
   type WebPushLockscreenPayload,
@@ -1035,4 +1054,406 @@ describe('@synodx/protocol S6 WeCom message body builder', () => {
     }
   });
 
+});
+
+describe('@synodx/protocol S7 ticket rollover, metadata & compatibility matrix', () => {
+  const secretCurrent = 'current-relay-ticket-secret-2026';
+  const secretPrev = 'previous-relay-ticket-secret-2025';
+
+  it('exposes PROTOCOL_COMPAT_MATRIX and S7 route/frame contracts', () => {
+    const matrix: ProtocolCompatMatrix = PROTOCOL_COMPAT_MATRIX;
+    expect(matrix.protocol_package_version).toBe('0.2.0');
+    expect(matrix.pairing_bundle_schema).toBe(PAIRING_BUNDLE_SCHEMA);
+    expect(matrix.supported_ticket_versions).toEqual([1]);
+    expect(matrix.min_node_major).toBe(22);
+    expect(matrix.ws_close_codes).toEqual({
+      replaced: 4001,
+      revoked: 4003,
+      key_rotation_required: 4004,
+      shutting_down: 1001,
+    });
+    expect(REMOTE_TICKET_RENEW_PATH).toBe('/api/v1/remote/ticket/renew');
+    expect(REMOTE_SESSION_PATH).toBe('/api/v1/remote/session');
+
+    const reason: RevokeChannelReason = 'key_rotation_required';
+    const revokeFrame: RelayControlFrame = {
+      type: 'revoke_channel',
+      host_id: 'pc-1',
+      channel_id: 'dev-1',
+      reason,
+      up_to_key_epoch: 2,
+      reset_id: 'reset-1',
+    };
+    const ackFrame: RelayControlFrame = {
+      type: 'revoke_channel_ack',
+      host_id: 'pc-1',
+      channel_id: 'dev-1',
+      reset_id: 'reset-1',
+    };
+    const renewReq: RemoteTicketRenewRequest = { reason: 'expiring_soon' };
+    const renewRes: RemoteTicketRenewResponse = {
+      ok: true,
+      relay_ticket: 'a.b',
+      exp: 2000,
+      role: 'operator',
+      allowed_projects: ['proj-a'],
+      key_epoch: 2,
+      host_key_epoch: 1,
+      access_revision: 4,
+      issued_ttl_sec: 3600,
+    };
+    const sessionRes: RemoteSessionInfoResponse = {
+      ok: true,
+      host_id: 'pc-1',
+      device_id: 'dev-1',
+      role: 'viewer',
+      allowed_projects: null,
+      key_epoch: 1,
+      host_key_epoch: 1,
+      access_revision: 1,
+      ticket_renewal_enabled: true,
+    };
+    const accessEvt: AccessUpdatedEventPayload = {
+      role: 'operator',
+      allowed_projects: ['proj-a'],
+      access_revision: 5,
+      host_key_epoch: 2,
+    };
+    expect([revokeFrame.type, ackFrame.type, renewReq.reason, renewRes.issued_ttl_sec, sessionRes.ticket_renewal_enabled, accessEvt.access_revision]).toEqual([
+      'revoke_channel',
+      'revoke_channel_ack',
+      'expiring_soon',
+      3600,
+      true,
+      5,
+    ]);
+  });
+
+  it('embeds iat and optional key_epoch and verifies across primary/previous secrets', async () => {
+    const tCurrent = await mintRelayTicket(secretCurrent, {
+      hostId: 'pc-home',
+      deviceId: 'dev-1',
+      role: 'operator',
+      ttlSec: 600,
+      nowSec: 1000,
+      keyEpoch: 3,
+    });
+    const tPrev = await mintRelayTicket(secretPrev, {
+      hostId: 'pc-home',
+      deviceId: 'dev-1',
+      role: 'viewer',
+      ttlSec: 600,
+      nowSec: 1000,
+    });
+
+    const resCurrent = await verifyRelayTicketWithMeta([secretCurrent, secretPrev], tCurrent, {
+      expectedHostId: 'pc-home',
+      expectedDeviceId: 'dev-1',
+      nowSec: 1100,
+    });
+    expect(resCurrent.matchedSecretIndex).toBe(0);
+    expect(resCurrent.payload).toEqual({
+      v: 1,
+      host_id: 'pc-home',
+      device_id: 'dev-1',
+      role: 'operator',
+      iat: 1000,
+      exp: 1600,
+      key_epoch: 3,
+    });
+
+    const resPrev = await verifyRelayTicketWithMeta([secretCurrent, secretPrev], tPrev, { nowSec: 1100 });
+    expect(resPrev.matchedSecretIndex).toBe(1);
+    expect(resPrev.payload.iat).toBe(1000);
+    expect(resPrev.payload.key_epoch).toBeUndefined();
+
+    const single = await verifyRelayTicket([secretCurrent, secretPrev], tPrev, { nowSec: 1100 });
+    expect(single.role).toBe('viewer');
+
+    await expect(verifyRelayTicketWithMeta(['another-unused-secret-2026'], tCurrent, { nowSec: 1100 })).rejects.toThrow('invalid_ticket_signature');
+    await expect(verifyRelayTicketWithMeta([], tCurrent, { nowSec: 1100 })).rejects.toThrow('relay_ticket_secret_too_short');
+    await expect(verifyRelayTicketWithMeta([secretCurrent, 'short'], tCurrent, { nowSec: 1100 })).rejects.toThrow('relay_ticket_secret_too_short');
+    await expect(mintRelayTicket(secretCurrent, { hostId: 'h', deviceId: 'd', role: 'owner', keyEpoch: 0 })).rejects.toThrow('invalid_ticket_params');
+    await expect(mintRelayTicket(secretCurrent, { hostId: 'h', deviceId: 'd', role: 'owner', ttlSec: 0 })).rejects.toThrow('invalid_ticket_params');
+  });
+
+  it('keeps legacy v1 tickets without iat/key_epoch valid and rejects malformed iat/key_epoch claims', async () => {
+    const signRaw = async (secret: string, obj: Record<string, unknown>): Promise<string> => {
+      const body = toBase64Url(utf8Encode(JSON.stringify(obj)));
+      const key = await globalThis.crypto.subtle.importKey('raw', utf8Encode(secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+      const sig = new Uint8Array(await globalThis.crypto.subtle.sign('HMAC', key, utf8Encode(body)));
+      return `${body}.${toBase64Url(sig)}`;
+    };
+
+    const legacy = await signRaw(secretCurrent, { v: 1, host_id: 'h1', device_id: 'd1', role: 'owner', exp: 2000 });
+    const verifiedLegacy = await verifyRelayTicketWithMeta(secretCurrent, legacy, { nowSec: 1500 });
+    expect(verifiedLegacy.matchedSecretIndex).toBe(0);
+    expect(verifiedLegacy.payload).toEqual({ v: 1, host_id: 'h1', device_id: 'd1', role: 'owner', exp: 2000 });
+
+    const badIat = await signRaw(secretCurrent, { v: 1, host_id: 'h1', device_id: 'd1', role: 'owner', iat: 2000, exp: 2000 });
+    const badEpoch = await signRaw(secretCurrent, { v: 1, host_id: 'h1', device_id: 'd1', role: 'owner', exp: 2000, key_epoch: 0 });
+    await expect(verifyRelayTicket(secretCurrent, badIat, { nowSec: 1500 })).rejects.toThrow('invalid_ticket_payload');
+    await expect(verifyRelayTicket(secretCurrent, badEpoch, { nowSec: 1500 })).rejects.toThrow('invalid_ticket_payload');
+
+    expect(decodeRelayTicketPayloadUnsafe(legacy)).toEqual({ v: 1, host_id: 'h1', device_id: 'd1', role: 'owner', exp: 2000 });
+    expect(decodeRelayTicketPayloadUnsafe(badIat)).toBeNull();
+    expect(decodeRelayTicketPayloadUnsafe(badEpoch)).toBeNull();
+    expect(decodeRelayTicketPayloadUnsafe('not-a-ticket')).toBeNull();
+    expect(decodeRelayTicketPayloadUnsafe('a.b.c')).toBeNull();
+  });
+});
+
+describe('@synodx/protocol S7 host rotation proof & pairing continuity', () => {
+  it('signs and verifies host rotation proof with URL normalization and rejects any tampering', async () => {
+    const prevHost = await generateX25519KeyPair();
+    const nextHost = await generateX25519KeyPair();
+    const client = await generateX25519KeyPair();
+    const wrongClient = await generateX25519KeyPair();
+
+    const proof = await signHostRotationProof({
+      previousHostPrivateKeyPkcs8: prevHost.privateKeyPkcs8,
+      clientPublicKey: client.publicKey,
+      hostId: 'pc-home',
+      deviceId: 'dev-1',
+      previousHostPubkey: prevHost.publicKey,
+      nextHostPubkey: nextHost.publicKey,
+      nextHostKeyEpoch: 2,
+      nextDeviceKeyEpoch: 2,
+      relayWsUrl: '  wss://relay.example.com/ws  ',
+    });
+
+    const bundle: PairingBundleV1 = validatePairingBundle({
+      schema: PAIRING_BUNDLE_SCHEMA,
+      v: 1,
+      mode: 'relay_e2ee',
+      host_id: 'pc-home',
+      device_id: 'dev-1',
+      key_epoch: 2,
+      host_key_epoch: 2,
+      relay_ws_url: 'wss://relay.example.com/ws',
+      host_pubkey: nextHost.publicKey,
+      previous_host_pubkey: prevHost.publicKey,
+      rotation_proof: proof,
+      relay_ticket: 'abc.def',
+    });
+
+    expect(await verifyHostRotationProof({
+      clientPrivateKeyPkcs8: client.privateKeyPkcs8,
+      previousHostPubkey: prevHost.publicKey,
+      bundle,
+    })).toBe(true);
+
+    // Wrong client private key or wrong pinned previous host pubkey must fail closed.
+    expect(await verifyHostRotationProof({
+      clientPrivateKeyPkcs8: wrongClient.privateKeyPkcs8,
+      previousHostPubkey: prevHost.publicKey,
+      bundle,
+    })).toBe(false);
+    expect(await verifyHostRotationProof({
+      clientPrivateKeyPkcs8: client.privateKeyPkcs8,
+      previousHostPubkey: nextHost.publicKey,
+      bundle,
+    })).toBe(false);
+
+    // Any tampered field in the bundle must fail verification.
+    const tamperedCases: PairingBundleV1[] = [
+      { ...bundle, host_id: 'pc-other' },
+      { ...bundle, device_id: 'dev-2' },
+      { ...bundle, key_epoch: 3 },
+      { ...bundle, host_key_epoch: 3 },
+      { ...bundle, relay_ws_url: 'wss://relay.example.com/ws2' },
+      { ...bundle, host_pubkey: wrongClient.publicKey },
+      { ...bundle, rotation_proof: undefined },
+    ];
+    for (const bad of tamperedCases) {
+      expect(await verifyHostRotationProof({
+        clientPrivateKeyPkcs8: client.privateKeyPkcs8,
+        previousHostPubkey: prevHost.publicKey,
+        bundle: bad,
+      })).toBe(false);
+    }
+
+    // Continuity validation rejects malformed or incomplete rotation metadata.
+    expect(() => validatePairingBundle({ ...bundle, previous_host_pubkey: nextHost.publicKey })).toThrow('invalid_pairing_bundle');
+    expect(() => validatePairingBundle({ ...bundle, host_key_epoch: 1 })).toThrow('invalid_pairing_bundle');
+    expect(() => validatePairingBundle({ ...bundle, previous_host_pubkey: undefined })).toThrow('invalid_pairing_bundle');
+    expect(() => validatePairingBundle({ ...bundle, host_key_epoch: 0, previous_host_pubkey: undefined, rotation_proof: undefined })).toThrow('invalid_pairing_bundle');
+
+    await expect(signHostRotationProof({
+      previousHostPrivateKeyPkcs8: prevHost.privateKeyPkcs8,
+      clientPublicKey: client.publicKey,
+      hostId: 'pc-home',
+      deviceId: 'dev-1',
+      previousHostPubkey: prevHost.publicKey,
+      nextHostPubkey: prevHost.publicKey,
+      nextHostKeyEpoch: 2,
+      nextDeviceKeyEpoch: 2,
+      relayWsUrl: 'wss://relay.example.com/ws',
+    })).rejects.toThrow('invalid_rotation_proof_params');
+
+    await expect(signHostRotationProof({
+      previousHostPrivateKeyPkcs8: prevHost.privateKeyPkcs8,
+      clientPublicKey: client.publicKey,
+      hostId: 'pc-home',
+      deviceId: 'dev-1',
+      previousHostPubkey: prevHost.publicKey,
+      nextHostPubkey: nextHost.publicKey,
+      nextHostKeyEpoch: 1,
+      nextDeviceKeyEpoch: 2,
+      relayWsUrl: 'wss://relay.example.com/ws',
+    })).rejects.toThrow('invalid_rotation_proof_params');
+  });
+});
+
+describe('@synodx/protocol S7 RBAC & strict deny-by-default RPC authorization', () => {
+  it('normalizes and checks allowed_projects fail-closed', () => {
+    expect(normalizeAllowedProjects(undefined)).toBeUndefined();
+    expect(normalizeAllowedProjects(null)).toBeUndefined();
+    expect(normalizeAllowedProjects([' proj-b ', 'proj-a', 'proj-b'])).toEqual(['proj-a', 'proj-b']);
+    expect(() => normalizeAllowedProjects([])).toThrow('invalid_allowed_projects');
+    expect(() => normalizeAllowedProjects('proj-a')).toThrow('invalid_allowed_projects');
+    expect(() => normalizeAllowedProjects(['../escape'])).toThrow('invalid_allowed_projects');
+    expect(() => normalizeAllowedProjects(['sk-secret1234567890'])).toThrow('invalid_allowed_projects');
+    expect(() => normalizeAllowedProjects(Array.from({ length: MAX_ALLOWED_PROJECTS + 1 }, (_, i) => `p${i}`))).toThrow('invalid_allowed_projects');
+
+    expect(isProjectAllowed('proj-a', undefined)).toBe(true);
+    expect(isProjectAllowed(undefined, null)).toBe(true);
+    expect(isProjectAllowed('proj-a', [])).toBe(false);
+    expect(isProjectAllowed(' proj-a ', ['proj-a', 'proj-b'])).toBe(true);
+    expect(isProjectAllowed('proj-c', ['proj-a', 'proj-b'])).toBe(false);
+    expect(isProjectAllowed('', ['proj-a'])).toBe(false);
+    expect(isProjectAllowed(undefined, ['proj-a'])).toBe(false);
+  });
+
+  it('classifies all 17 allowed routes and denies all other method/path combinations by default', () => {
+    expect(REMOTE_ALLOWED_RPC_ROUTES).toHaveLength(17);
+    for (const spec of REMOTE_ALLOWED_RPC_ROUTES) {
+      expect(classifyRpcRoute(spec.method, spec.path)).toBe(spec.kind);
+    }
+    for (const [method, path] of [
+      ['DELETE', '/api/v1/projects'],
+      ['POST', '/api/v1/projects'],
+      ['GET', '/api/v1/intents'],
+      ['GET', '/api/v1/admin/secrets'],
+      ['POST', '/api/v1/unknown'],
+    ] as const) {
+      expect(classifyRpcRoute(method, path)).toBe('unknown');
+      expect(authorizeRpcRequest('owner', undefined, { method, path })).toEqual({
+        allowed: false,
+        status: 403,
+        error: 'rpc_route_not_allowed',
+      });
+    }
+  });
+
+  it('enforces role and project-scope rules across bridge_local, admin_only, projects_list, scoped_read, and scoped_write', () => {
+    // bridge_local allowed for all roles & scopes
+    expect(authorizeRpcRequest('viewer', ['proj-a'], { method: 'GET', path: REMOTE_SESSION_PATH })).toEqual({
+      allowed: true,
+      routeKind: 'bridge_local',
+    });
+    expect(authorizeRpcRequest('viewer', ['proj-a'], { method: 'POST', path: REMOTE_TICKET_RENEW_PATH })).toEqual({
+      allowed: true,
+      routeKind: 'bridge_local',
+    });
+
+    // admin_only strictly requires unrestricted owner
+    expect(authorizeRpcRequest('owner', undefined, { method: 'POST', path: '/api/v1/devices/revoke' })).toEqual({
+      allowed: true,
+      routeKind: 'admin_only',
+    });
+    expect(authorizeRpcRequest('owner', ['proj-a'], { method: 'POST', path: '/api/v1/devices/revoke' })).toEqual({
+      allowed: false,
+      status: 403,
+      error: 'role_forbidden_admin',
+    });
+    expect(authorizeRpcRequest('operator', undefined, { method: 'POST', path: '/api/v1/pair/challenge' })).toEqual({
+      allowed: false,
+      status: 403,
+      error: 'role_forbidden_admin',
+    });
+    expect(authorizeRpcRequest('viewer', undefined, { method: 'POST', path: '/api/v1/pair/complete' })).toEqual({
+      allowed: false,
+      status: 403,
+      error: 'role_forbidden_admin',
+    });
+
+    // projects_list fails closed on empty allowlist []
+    expect(authorizeRpcRequest('viewer', ['proj-a'], { method: 'GET', path: '/api/v1/projects' })).toEqual({
+      allowed: true,
+      routeKind: 'projects_list',
+    });
+    expect(authorizeRpcRequest('owner', [], { method: 'GET', path: '/api/v1/projects' })).toEqual({
+      allowed: false,
+      status: 403,
+      error: 'project_scope_forbidden',
+    });
+
+    // scoped_read
+    expect(authorizeRpcRequest('viewer', undefined, { method: 'GET', path: '/api/v1/mobile/feed' })).toEqual({
+      allowed: true,
+      routeKind: 'scoped_read',
+    });
+    expect(authorizeRpcRequest('viewer', ['proj-a'], { method: 'GET', path: '/api/v1/mobile/feed' })).toEqual({
+      allowed: false,
+      status: 403,
+      error: 'project_scope_forbidden',
+    });
+    expect(authorizeRpcRequest('viewer', ['proj-a'], { method: 'GET', path: '/api/v1/mobile/feed', query: { project: 'proj-b' } })).toEqual({
+      allowed: false,
+      status: 403,
+      error: 'project_scope_forbidden',
+    });
+    expect(authorizeRpcRequest('viewer', ['proj-a'], { method: 'GET', path: '/api/v1/turns', query: { project: 'proj-a' } })).toEqual({
+      allowed: true,
+      routeKind: 'scoped_read',
+      resolvedProjectId: 'proj-a',
+    });
+
+    // scoped_write
+    expect(authorizeRpcRequest('viewer', undefined, { method: 'POST', path: '/api/v1/intents', body: { project_id: 'proj-a' } })).toEqual({
+      allowed: false,
+      status: 403,
+      error: 'role_forbidden_write',
+    });
+    expect(authorizeRpcRequest('operator', undefined, {
+      method: 'POST',
+      path: '/api/v1/intents',
+      query: { project: 'proj-a' },
+      body: { project_id: 'proj-b' },
+    })).toEqual({
+      allowed: false,
+      status: 400,
+      error: 'project_scope_conflict',
+    });
+    expect(authorizeRpcRequest('operator', ['proj-a'], { method: 'POST', path: '/api/v1/intents', body: {} })).toEqual({
+      allowed: false,
+      status: 403,
+      error: 'project_scope_forbidden',
+    });
+    expect(authorizeRpcRequest('operator', ['proj-a'], { method: 'POST', path: '/api/v1/intents', body: { project_id: 'proj-b' } })).toEqual({
+      allowed: false,
+      status: 403,
+      error: 'project_scope_forbidden',
+    });
+    expect(authorizeRpcRequest('operator', ['proj-a'], { method: 'POST', path: '/api/v1/intents', body: { project_id: 'proj-a' } })).toEqual({
+      allowed: true,
+      routeKind: 'scoped_write',
+      resolvedProjectId: 'proj-a',
+    });
+    expect(authorizeRpcRequest('operator', ['proj-a'], {
+      method: 'POST',
+      path: '/api/v1/turns/cancel',
+      query: { project: 'proj-a' },
+      body: { project_id: 'proj-a' },
+    })).toEqual({
+      allowed: true,
+      routeKind: 'scoped_write',
+      resolvedProjectId: 'proj-a',
+    });
+    expect(authorizeRpcRequest('owner', undefined, { method: 'POST', path: '/api/v1/voice/transcribe' })).toEqual({
+      allowed: true,
+      routeKind: 'scoped_write',
+    });
+  });
 });
