@@ -194,8 +194,9 @@ export class WeComCallbackHandler {
     return {
       get settled() { return settled; },
       commit: (outcome) => {
-        settled = true;
-        return this.deduper.commit(eventId, outcome, attemptId, this.monotonicNowMs());
+        const committed = this.deduper.commit(eventId, outcome, attemptId, this.monotonicNowMs());
+        if (committed) settled = true;
+        return committed;
       },
       abort: () => {
         settled = true;
@@ -217,30 +218,23 @@ export class WeComCallbackHandler {
       return reply(req.callback_id, 503, 'retry_later');
     }
     let expired = false;
-    let timer: ReturnType<typeof setTimeout> | undefined;
+    let authTimer: ReturnType<typeof setTimeout> | undefined;
     const deadline = new Promise<null>((resolve) => {
-      timer = setTimeout(() => {
+      authTimer = setTimeout(() => {
         expired = true;
         resolve(null);
       }, remainingForAuthMs);
     });
-    let authPromise: Promise<AuthoritativeHostStateResult>;
     try {
-      authPromise = this.config.readAuthoritativeState
+      const authPromise = this.config.readAuthoritativeState
         ? this.config.readAuthoritativeState()
         : readAuthoritativeHostState(
           this.config.stateFilePath,
           this.config.hostId,
           this.config.hostPublicKey,
         );
-    } catch {
-      settlement.abort();
-      return reply(req.callback_id, 503, 'retry_later');
-    }
-    void authPromise.catch(() => undefined);
-    try {
+      void authPromise.catch(() => undefined);
       const auth = await Promise.race([authPromise, deadline]);
-      if (timer !== undefined) clearTimeout(timer);
       if (expired || auth === null || !auth.ok || deadlineMonoMs - this.monotonicNowMs() <= 0) {
         settlement.abort();
         return reply(req.callback_id, 503, 'retry_later');
@@ -248,6 +242,7 @@ export class WeComCallbackHandler {
       const dev = auth.state.devices[parsed.actorDeviceId];
       if (!dev || dev.revoked || dev.role !== 'owner') {
         if (!settlement.commit(FORBIDDEN_OUTCOME)) {
+          settlement.abort();
           return reply(req.callback_id, 503, 'retry_later');
         }
         return fromOutcome(req.callback_id, FORBIDDEN_OUTCOME);
@@ -257,7 +252,7 @@ export class WeComCallbackHandler {
       settlement.abort();
       return reply(req.callback_id, 503, 'retry_later');
     } finally {
-      if (timer !== undefined) clearTimeout(timer);
+      if (authTimer !== undefined) clearTimeout(authTimer);
       if (!settlement.settled) settlement.abort();
     }
   }
@@ -303,6 +298,12 @@ export class WeComCallbackHandler {
         resolve(null);
       }, remainingBeforeRpc);
     });
+    // Final monotonic recheck after timer preparation: clock may have reached deadline during setup.
+    if (deadlineMonoMs - this.monotonicNowMs() <= 0) {
+      clearTimeout(timer);
+      settlement.abort();
+      return reply(req.callback_id, 503, 'retry_later');
+    }
     try {
       const rpcPromise = this.config.localClient.executeRpc(rpcReq, deviceToken, {
         signal: controller.signal,
@@ -323,7 +324,8 @@ export class WeComCallbackHandler {
         return reply(req.callback_id, 503, 'retry_later');
       }
       if (!settlement.commit(SUCCESS_OUTCOME)) {
-        return reply(req.callback_id, 503, 'retry_later');
+        settlement.abort();
+        return reply(req.callback_id, 500, 'commit_failed');
       }
       return fromOutcome(req.callback_id, SUCCESS_OUTCOME);
     } finally {

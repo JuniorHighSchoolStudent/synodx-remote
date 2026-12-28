@@ -5186,15 +5186,18 @@ describe('WP-S6-3 R3 audit regressions (REV-001..011 + SUP-001..002)', () => {
     expect(deduper.committedCount).toBe(1);
     expect(coreCalls).toBe(1);
 
-    // A deduper whose commit() returns false must yield 503, never a false 200.
+    // Post-RPC commit() === false (mutation already ran) must yield 500 commit_failed, never 200 or retry_later.
     const commitSpy = vi.spyOn(BoundedEventDeduper.prototype, 'commit').mockReturnValueOnce(false);
+    const abortSpy = vi.spyOn(BoundedEventDeduper.prototype, 'abort');
     try {
       expect(await handler.handleRequest(post('cb-commit-false', 'msg-commit-false'))).toMatchObject({
-        status: 503, content_type: 'text/plain; charset=utf-8', body: 'retry_later',
+        status: 500, content_type: 'text/plain; charset=utf-8', body: 'commit_failed',
       });
       expect(commitSpy).toHaveBeenCalledTimes(1);
+      expect(abortSpy).toHaveBeenCalledTimes(1);
     } finally {
       commitSpy.mockRestore();
+      abortSpy.mockRestore();
     }
   });
 
@@ -5664,6 +5667,482 @@ describe('WP-S6-3 R3 audit regressions (REV-001..011 + SUP-001..002)', () => {
       beginSpy.mockRestore();
       commitSpy.mockRestore();
       abortSpy.mockRestore();
+    }
+  });
+
+  it('S6-WP3-R4-REV-001+SUP-001: sync revokeDevice epoch-2 barrier right after locked mutation + real purge completion', async () => {
+    const dir = makeDir();
+    const store = await HostBridgeStore.open(dir, 'host-r4-sync-barrier');
+    const keys1 = await generateX25519KeyPair();
+    const keys2 = await generateX25519KeyPair();
+    store.registerDevice({ deviceId: 'dev-1', deviceToken: 'tok-1', clientPublicKey: keys1.publicKey, role: 'owner' });
+    const readAuthState = authReaderFor(store);
+    const ua1 = makeUaKeys();
+    const ua2 = makeUaKeys();
+    const ep1 = 'http://push.example.test/push/r4-sync-ep1';
+    const ep2 = 'http://push.example.test/push/r4-sync-ep2';
+    const { coordinator, purgeStarted, releasePurge } = makeHeldPurgeCoordinator(dir);
+    let resolvePurgeDone!: () => void;
+    const purgeDone = new Promise<void>((r) => { resolvePurgeDone = r; });
+    const origRemove = coordinator.removeSubscriptionsUpToEpoch.bind(coordinator);
+    coordinator.removeSubscriptionsUpToEpoch = async (deviceId, maxRevokedEpoch) => {
+      try { return await origRemove(deviceId, maxRevokedEpoch); }
+      finally { resolvePurgeDone(); }
+    };
+    expect((await coordinator.upsertSubscription({
+      deviceId: 'dev-1', clientPublicKey: keys1.publicKey, keyEpoch: 1,
+    }, { endpoint: ep1, keys: { p256dh: ua1.p256dh, auth: ua1.auth } }, readAuthState)).ok).toBe(true);
+
+    const fakeRelay = await startFakeRelay();
+    const daemon = new HostOutboundBridge({
+      relayWsUrl: fakeRelay.wsUrl, relayHostSecret: HOST_SECRET,
+      localSynodxUrl: 'http://127.0.0.1:8765',
+      store, webPushCoordinator: coordinator,
+      webPushVapidPublicKey: generateVapidKeyPair().publicKey,
+      webPushAllowLoopbackEndpoint: true,
+    });
+    cleanups.push(() => daemon.stop());
+    await daemon.start();
+    await fakeRelay.waitHost();
+    await bridgeInternals(daemon).getOrCreateSessionForDevice(store.getDevice('dev-1')!);
+    expect(bridgeInternals(daemon).sessions.get('dev-1')?.keyEpoch).toBe(1);
+
+    // Install epoch-2 synchronously inside the locked-mutation return, before daemon re-reads getDevice.
+    const origRevoke = store.revokeDeviceWithEpoch.bind(store);
+    store.revokeDeviceWithEpoch = (deviceId, lockOptions) => {
+      const res = origRevoke(deviceId, lockOptions);
+      if (res.revoked) {
+        const paired2 = store.registerDevice({
+          deviceId: 'dev-1', deviceToken: 'tok-2', clientPublicKey: keys2.publicKey, role: 'owner',
+        });
+        expect(paired2.keyEpoch).toBe(2);
+      }
+      return res;
+    };
+    expect(daemon.revokeDevice('dev-1')).toBe(true);
+    await purgeStarted;
+    expect(coordinator.maxRevokedEpochByDevice.get('dev-1')).toBe(1);
+    expect(store.getDevice('dev-1')).toMatchObject({ keyEpoch: 2, revoked: false });
+    expect((await coordinator.upsertSubscription({
+      deviceId: 'dev-1', clientPublicKey: keys2.publicKey, keyEpoch: 2,
+    }, { endpoint: ep2, keys: { p256dh: ua2.p256dh, auth: ua2.auth } }, readAuthState)).ok).toBe(true);
+    releasePurge();
+    await purgeDone;
+    const raw = JSON.parse(readFileSync(path.join(dir, 'webpush-subscriptions.json'), 'utf-8')) as {
+      subscriptions: Array<{ keyEpoch: number; endpoint: string }>;
+    };
+    expect(raw.subscriptions.map((s) => s.endpoint)).toEqual([ep2]);
+    expect((await coordinator.listActiveSubscriptions(readAuthState)).map((s) => s.endpoint)).toEqual([ep2]);
+    let staleFrame: Record<string, unknown> | undefined;
+    const probe = fakeRelay.nextFromHost().then((frame) => { staleFrame = frame; });
+    await new Promise((r) => setTimeout(r, 60));
+    expect(staleFrame).toBeUndefined();
+    void probe;
+  });
+
+  it('S6-WP3-R4-REV-001+SUP-001: async revoke pre-notification epoch-2 preserves cached session, emits zero revoke and purges epoch-1', async () => {
+    const dir = makeDir();
+    const store = await HostBridgeStore.open(dir, 'host-r4-async-pre');
+    const keys1 = await generateX25519KeyPair();
+    const keys2 = await generateX25519KeyPair();
+    store.registerDevice({ deviceId: 'dev-1', deviceToken: 'tok-1', clientPublicKey: keys1.publicKey, role: 'owner' });
+    const readAuthState = authReaderFor(store);
+    const ua1 = makeUaKeys();
+    const ep1 = 'http://push.example.test/push/r4-async-pre-ep1';
+    const coordinator = new WebPushSubscriptionCoordinator(dir);
+    expect((await coordinator.upsertSubscription({
+      deviceId: 'dev-1', clientPublicKey: keys1.publicKey, keyEpoch: 1,
+    }, { endpoint: ep1, keys: { p256dh: ua1.p256dh, auth: ua1.auth } }, readAuthState)).ok).toBe(true);
+
+    const fakeRelay = await startFakeRelay();
+    const daemon = new HostOutboundBridge({
+      relayWsUrl: fakeRelay.wsUrl, relayHostSecret: HOST_SECRET,
+      localSynodxUrl: 'http://127.0.0.1:8765',
+      store, webPushCoordinator: coordinator,
+      webPushVapidPublicKey: generateVapidKeyPair().publicKey,
+      webPushAllowLoopbackEndpoint: true,
+    });
+    cleanups.push(() => daemon.stop());
+    await daemon.start();
+    await fakeRelay.waitHost();
+    await bridgeInternals(daemon).getOrCreateSessionForDevice(store.getDevice('dev-1')!);
+    expect(bridgeInternals(daemon).sessions.get('dev-1')?.keyEpoch).toBe(1);
+
+    // Epoch-2 pairing + cached session land AFTER revokeDeviceWithEpochAsync unlocks,
+    // BEFORE revokeDeviceAsync's async continuation runs.
+    const origRevokeAsync = store.revokeDeviceWithEpochAsync.bind(store);
+    store.revokeDeviceWithEpochAsync = async (deviceId, lockOptions) => {
+      const res = await origRevokeAsync(deviceId, lockOptions);
+      if (res.revoked) {
+        const paired2 = await store.registerDeviceAsync({
+          deviceId: 'dev-1', deviceToken: 'tok-2', clientPublicKey: keys2.publicKey, role: 'owner',
+        });
+        expect(paired2.keyEpoch).toBe(2);
+        await bridgeInternals(daemon).getOrCreateSessionForDevice(store.getDevice('dev-1')!);
+        expect(bridgeInternals(daemon).sessions.get('dev-1')?.keyEpoch).toBe(2);
+      }
+      return res;
+    };
+    expect(await daemon.revokeDeviceAsync('dev-1')).toBe(true);
+    expect(bridgeInternals(daemon).sessions.get('dev-1')?.keyEpoch).toBe(2);
+    expect(coordinator.maxRevokedEpochByDevice.get('dev-1')).toBe(1);
+    const raw = JSON.parse(readFileSync(path.join(dir, 'webpush-subscriptions.json'), 'utf-8')) as {
+      subscriptions: Array<{ keyEpoch: number; endpoint: string }>;
+    };
+    expect(raw.subscriptions).toEqual([]);
+    expect(await coordinator.listActiveSubscriptions(readAuthState)).toEqual([]);
+    let obsoleteFrame: Record<string, unknown> | undefined;
+    const probe = fakeRelay.nextFromHost().then((frame) => { obsoleteFrame = frame; });
+    await new Promise((r) => setTimeout(r, 80));
+    expect(obsoleteFrame).toBeUndefined();
+    void probe;
+  });
+
+  it('S6-WP3-R4-REV-003: uninjected-coordinator revokeDeviceAsync and revokeDevice purge pre-existing stateDir subscriptions', async () => {
+    const dir = makeDir();
+    const store = await HostBridgeStore.open(dir, 'host-r4-default-coordinator');
+    const keys1 = await generateX25519KeyPair();
+    const keysOther = await generateX25519KeyPair();
+    store.registerDevice({ deviceId: 'dev-1', deviceToken: 'tok-1', clientPublicKey: keys1.publicKey, role: 'owner' });
+    store.registerDevice({ deviceId: 'dev-other', deviceToken: 'tok-other', clientPublicKey: keysOther.publicKey, role: 'owner' });
+    const readAuthState = authReaderFor(store);
+    const preExistingWriter = new WebPushSubscriptionCoordinator(dir);
+    const ua = makeUaKeys();
+    const ep1 = 'http://push.example.test/push/r4-default-ep1';
+    const epOther = 'http://push.example.test/push/r4-default-other';
+    expect((await preExistingWriter.upsertSubscription({
+      deviceId: 'dev-1', clientPublicKey: keys1.publicKey, keyEpoch: 1,
+    }, { endpoint: ep1, keys: { p256dh: ua.p256dh, auth: ua.auth } }, readAuthState)).ok).toBe(true);
+    expect((await preExistingWriter.upsertSubscription({
+      deviceId: 'dev-other', clientPublicKey: keysOther.publicKey, keyEpoch: 1,
+    }, { endpoint: epOther, keys: { p256dh: ua.p256dh, auth: ua.auth } }, readAuthState)).ok).toBe(true);
+
+    const fakeRelay = await startFakeRelay();
+    const daemon = new HostOutboundBridge({
+      relayWsUrl: fakeRelay.wsUrl, relayHostSecret: HOST_SECRET,
+      localSynodxUrl: 'http://127.0.0.1:8765', store,
+    });
+    cleanups.push(() => daemon.stop());
+    await daemon.start();
+    await fakeRelay.waitHost();
+    expect(await daemon.revokeDeviceAsync('dev-1')).toBe(true);
+    expect((await fakeRelay.nextFromHost()).type).toBe('revoke_channel');
+    const raw1 = JSON.parse(readFileSync(path.join(dir, 'webpush-subscriptions.json'), 'utf-8')) as {
+      subscriptions: Array<{ endpoint: string }>;
+    };
+    expect(raw1.subscriptions.map((s) => s.endpoint)).toEqual([epOther]);
+
+    expect(daemon.revokeDevice('dev-other')).toBe(true);
+    await waitForAsync(async () => {
+      const raw = JSON.parse(readFileSync(path.join(dir, 'webpush-subscriptions.json'), 'utf-8')) as {
+        subscriptions: Array<{ endpoint: string }>;
+      };
+      return raw.subscriptions.length === 0;
+    });
+  });
+
+  it('S6-WP3-R4-REV-002: async shared-helper lock contention releases via setTimeout without state_lock_timeout', async () => {
+    const dir = makeDir();
+    const store = await HostBridgeStore.open(dir, 'host-r4-async-lock');
+    store.registerDevice({
+      deviceId: 'dev-1', deviceToken: 'tok-1',
+      clientPublicKey: (await generateX25519KeyPair()).publicKey, role: 'owner',
+    });
+    let releaseLock!: () => void;
+    const lockHeld = new Promise<void>((r) => { releaseLock = r; });
+    const holder = withStateLock(path.join(dir, 'bridge-state.lock'), () => lockHeld);
+    const revokePromise = revokeDeviceAndCleanupWebPush({
+      store, deviceId: 'dev-1', coordinator: new WebPushSubscriptionCoordinator(dir), stateDir: dir,
+    });
+    setTimeout(() => releaseLock(), 5);
+    const [result] = await Promise.all([revokePromise, holder]);
+    expect(result).toMatchObject({
+      revoked: true, revokedKeyEpoch: 1, webpushCleanupOk: true, webpushCleanupPending: false,
+    });
+  });
+
+  it('S6-WP3-R4-REV-004: monotonic clock reaching deadline during RPC timer setup yields 503, zero executeRpc, single abort and immediate retry', async () => {
+    const dir = makeDir();
+    const token = 'wecom-token-r4-rev004';
+    const aesKey = randomBytes(32).toString('base64').replace(/=+$/, '');
+    const corpId = 'corp-r4-rev004';
+    const store = await HostBridgeStore.open(dir, 'host-r4-rev004');
+    const keys = await generateX25519KeyPair();
+    store.registerDevice({ deviceId: 'dev-owner', deviceToken: 'tok-owner', clientPublicKey: keys.publicKey, role: 'owner' });
+    const bindings: readonly WeComUserIdBinding[] = [{ userId: 'u_owner', deviceId: 'dev-owner', role: 'owner' }];
+    const wallClock = Date.now();
+    const deadlineAtMs = 100;
+    // Calls: receivedAt, handlePost, begin, authRemaining, authRaceRecheck,
+    // remainingBeforeRpc, post-timer setup recheck (= deadline), abort().
+    const monoSequence = [0, 0, 0, 0, 0, 0, deadlineAtMs, deadlineAtMs];
+    let monoIdx = 0;
+    let coreCalls = 0;
+    const commitSpy = vi.spyOn(BoundedEventDeduper.prototype, 'commit');
+    const abortSpy = vi.spyOn(BoundedEventDeduper.prototype, 'abort');
+    const setSpy = vi.spyOn(globalThis, 'setTimeout');
+    const clearSpy = vi.spyOn(globalThis, 'clearTimeout');
+    try {
+      const handler = new WeComCallbackHandler({
+        token, encodingAesKey: aesKey, corpId, hostId: 'host-r4-rev004',
+        hostPublicKey: store.hostPublicKey, stateFilePath: store.stateFilePath,
+        readAuthoritativeState: authReaderFor(store), bindings,
+        callbackDeadlineMs: deadlineAtMs,
+        nowMs: () => wallClock,
+        monotonicNowMs: () => monoSequence[Math.min(monoIdx++, monoSequence.length - 1)]!,
+        localClient: {
+          executeRpc: async () => { coreCalls += 1; return okRpcResponse(); },
+        },
+      });
+      const eventKey = encodeWeComActionKey({
+        decision: 'approve', hostId: 'host-r4-rev004', projectId: 'proj-1',
+        expectedRevision: 3, targetId: 'hlp-1',
+      })!;
+      const post = (callbackId: string, msgId: string) => buildWeComReq({
+        token, aesKey, corpId, userId: 'u_owner', eventKey,
+        nowSec: Math.floor(wallClock / 1000), callbackId, msgId,
+      });
+      const setStart = setSpy.mock.results.length;
+      const first = await handler.handleRequest(post('cb-timer-expiry', 'msg-timer-expiry'));
+      expect(first).toMatchObject({ status: 503, content_type: 'text/plain; charset=utf-8', body: 'retry_later' });
+      expect(coreCalls).toBe(0);
+      expect(commitSpy).toHaveBeenCalledTimes(0);
+      expect(abortSpy).toHaveBeenCalledTimes(1);
+      expect(abortSpy.mock.calls[0]?.[0]).toBe('msgid:msg-timer-expiry');
+      const opened = setSpy.mock.results.slice(setStart).map((r) => r.value);
+      const cleared = new Set(clearSpy.mock.calls.map((c) => c[0]));
+      expect(opened).toHaveLength(2); // auth deadline timer + RPC deadline timer
+      expect(opened.every((handle) => cleared.has(handle))).toBe(true);
+      // Immediate same-eventId retry with a fresh clock.
+      (handler as unknown as { monotonicNowMs: () => number }).monotonicNowMs = () => 0;
+      expect(await handler.handleRequest(post('cb-timer-retry', 'msg-timer-expiry'))).toMatchObject({
+        status: 200, body: 'success',
+      });
+      expect(coreCalls).toBe(1);
+      expect(commitSpy).toHaveBeenCalledTimes(1);
+      expect(abortSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      setSpy.mockRestore();
+      clearSpy.mockRestore();
+      commitSpy.mockRestore();
+      abortSpy.mockRestore();
+    }
+  });
+
+  it('S6-WP3-R4-REV-006: sync-throw and rejected-promise readAuthoritativeState always clear authTimer and stay retryable', async () => {
+    const dir = makeDir();
+    const token = 'wecom-token-r4-rev006';
+    const aesKey = randomBytes(32).toString('base64').replace(/=+$/, '');
+    const corpId = 'corp-r4-rev006';
+    const store = await HostBridgeStore.open(dir, 'host-r4-rev006');
+    const keys = await generateX25519KeyPair();
+    store.registerDevice({ deviceId: 'dev-owner', deviceToken: 'tok-owner', clientPublicKey: keys.publicKey, role: 'owner' });
+    const bindings: readonly WeComUserIdBinding[] = [{ userId: 'u_owner', deviceId: 'dev-owner', role: 'owner' }];
+    const authOk = await readAuthoritativeHostState(store.stateFilePath, store.hostId, store.hostPublicKey);
+    if (!authOk.ok) throw new Error('state_unavailable');
+    const wallClock = Date.now();
+    let authCalls = 0;
+    let coreCalls = 0;
+    const commitSpy = vi.spyOn(BoundedEventDeduper.prototype, 'commit');
+    const abortSpy = vi.spyOn(BoundedEventDeduper.prototype, 'abort');
+    const setSpy = vi.spyOn(globalThis, 'setTimeout');
+    const clearSpy = vi.spyOn(globalThis, 'clearTimeout');
+    try {
+      const handler = new WeComCallbackHandler({
+        token, encodingAesKey: aesKey, corpId, hostId: 'host-r4-rev006',
+        hostPublicKey: store.hostPublicKey, stateFilePath: store.stateFilePath,
+        bindings, callbackDeadlineMs: 1000,
+        nowMs: () => wallClock,
+        monotonicNowMs: () => 0,
+        readAuthoritativeState: () => {
+          authCalls += 1;
+          if (authCalls === 1) throw new Error('sync_read_boom');
+          if (authCalls === 2) return Promise.reject(new Error('async_read_boom'));
+          return Promise.resolve(authOk);
+        },
+        localClient: {
+          executeRpc: async () => { coreCalls += 1; return okRpcResponse(); },
+        },
+      });
+      const eventKey = encodeWeComActionKey({
+        decision: 'approve', hostId: 'host-r4-rev006', projectId: 'proj-1',
+        expectedRevision: 3, targetId: 'hlp-1',
+      })!;
+      const post = (callbackId: string, msgId: string) => buildWeComReq({
+        token, aesKey, corpId, userId: 'u_owner', eventKey,
+        nowSec: Math.floor(wallClock / 1000), callbackId, msgId,
+      });
+      for (const [callbackId, msgId] of [['cb-sync-throw', 'msg-sync-throw'], ['cb-reject', 'msg-reject']]) {
+        const setStart = setSpy.mock.results.length;
+        expect(await handler.handleRequest(post(callbackId, msgId))).toMatchObject({
+          status: 503, content_type: 'text/plain; charset=utf-8', body: 'retry_later',
+        });
+        const opened = setSpy.mock.results.slice(setStart).map((r) => r.value);
+        const cleared = new Set(clearSpy.mock.calls.map((c) => c[0]));
+        expect(opened).toHaveLength(1);
+        expect(opened.every((handle) => cleared.has(handle))).toBe(true);
+      }
+      expect(coreCalls).toBe(0);
+      expect(commitSpy).toHaveBeenCalledTimes(0);
+      expect(abortSpy).toHaveBeenCalledTimes(2);
+      expect(abortSpy.mock.calls.map((c) => c[0])).toEqual(['msgid:msg-sync-throw', 'msgid:msg-reject']);
+      // Same-eventId retry after fs errors succeeds.
+      expect(await handler.handleRequest(post('cb-retry', 'msg-reject'))).toMatchObject({
+        status: 200, body: 'success',
+      });
+      expect(coreCalls).toBe(1);
+      expect(commitSpy).toHaveBeenCalledTimes(1);
+      expect(abortSpy).toHaveBeenCalledTimes(2);
+    } finally {
+      setSpy.mockRestore();
+      clearSpy.mockRestore();
+      commitSpy.mockRestore();
+      abortSpy.mockRestore();
+    }
+  });
+
+  it('S6-WP3-R4-SUP-002: post-RPC commit()===false yields 500 commit_failed and releases attempt slot; pre-RPC false aborts', async () => {
+    const dir = makeDir();
+    const token = 'wecom-token-r4-sup002';
+    const aesKey = randomBytes(32).toString('base64').replace(/=+$/, '');
+    const corpId = 'corp-r4-sup002';
+    const store = await HostBridgeStore.open(dir, 'host-r4-sup002');
+    const keys = await generateX25519KeyPair();
+    store.registerDevice({ deviceId: 'dev-owner', deviceToken: 'tok-owner', clientPublicKey: keys.publicKey, role: 'owner' });
+    const bindings: readonly WeComUserIdBinding[] = [{ userId: 'u_owner', deviceId: 'dev-owner', role: 'owner' }];
+    const authOk = await readAuthoritativeHostState(store.stateFilePath, store.hostId, store.hostPublicKey);
+    if (!authOk.ok) throw new Error('state_unavailable');
+    const revokedAuth: AuthoritativeHostStateResult = {
+      ok: true,
+      state: {
+        ...authOk.state,
+        devices: {
+          ...authOk.state.devices,
+          'dev-owner': { ...authOk.state.devices['dev-owner']!, revoked: true },
+        },
+      },
+    };
+    const wallClock = Date.now();
+    let authResult: AuthoritativeHostStateResult = authOk;
+    let coreCalls = 0;
+    const commitSpy = vi.spyOn(BoundedEventDeduper.prototype, 'commit');
+    const abortSpy = vi.spyOn(BoundedEventDeduper.prototype, 'abort');
+    try {
+      const handler = new WeComCallbackHandler({
+        token, encodingAesKey: aesKey, corpId, hostId: 'host-r4-sup002',
+        hostPublicKey: store.hostPublicKey, stateFilePath: store.stateFilePath,
+        bindings, callbackDeadlineMs: 1000,
+        nowMs: () => wallClock,
+        monotonicNowMs: () => 0,
+        readAuthoritativeState: async () => authResult,
+        localClient: {
+          executeRpc: async () => { coreCalls += 1; return okRpcResponse(); },
+        },
+      });
+      const eventKey = encodeWeComActionKey({
+        decision: 'approve', hostId: 'host-r4-sup002', projectId: 'proj-1',
+        expectedRevision: 3, targetId: 'hlp-1',
+      })!;
+      const post = (callbackId: string, msgId: string) => buildWeComReq({
+        token, aesKey, corpId, userId: 'u_owner', eventKey,
+        nowSec: Math.floor(wallClock / 1000), callbackId, msgId,
+      });
+      // Post-RPC: mutation already ran -> 500 commit_failed (neither 200 nor retry_later), slot released.
+      commitSpy.mockReturnValueOnce(false);
+      expect(await handler.handleRequest(post('cb-post-false', 'msg-post-false'))).toMatchObject({
+        status: 500, content_type: 'text/plain; charset=utf-8', body: 'commit_failed',
+      });
+      expect(coreCalls).toBe(1);
+      expect(commitSpy).toHaveBeenCalledTimes(1);
+      expect(abortSpy).toHaveBeenCalledTimes(1);
+      expect(await handler.handleRequest(post('cb-post-retry', 'msg-post-false'))).toMatchObject({
+        status: 200, body: 'success',
+      });
+      expect(coreCalls).toBe(2);
+      expect(commitSpy).toHaveBeenCalledTimes(2);
+      expect(abortSpy).toHaveBeenCalledTimes(1);
+
+      // Pre-RPC forbidden branch: no side effect ran -> commit false aborts and returns 503 retry_later.
+      authResult = revokedAuth;
+      commitSpy.mockReturnValueOnce(false);
+      expect(await handler.handleRequest(post('cb-pre-false', 'msg-pre-false'))).toMatchObject({
+        status: 503, content_type: 'text/plain; charset=utf-8', body: 'retry_later',
+      });
+      expect(coreCalls).toBe(2);
+      expect(commitSpy).toHaveBeenCalledTimes(3);
+      expect(abortSpy).toHaveBeenCalledTimes(2);
+      authResult = authOk;
+      expect(await handler.handleRequest(post('cb-pre-retry', 'msg-pre-false'))).toMatchObject({
+        status: 200, body: 'success',
+      });
+      expect(coreCalls).toBe(3);
+      expect(abortSpy).toHaveBeenCalledTimes(2);
+    } finally {
+      commitSpy.mockRestore();
+      abortSpy.mockRestore();
+    }
+  });
+
+  it('S6-WP3-R4-REV-005: explicit-project legacy omission parity on native and 404 fallback', async () => {
+    const runCase = async (mode: 'native' | 'fallback', args: {
+      inboxProject?: unknown;
+      turnsProject?: unknown;
+      itemProject?: unknown;
+    }): Promise<unknown> => {
+      const core = await startMockCore((req, res) => {
+        if (req.url?.startsWith('/api/v1/mobile/feed')) {
+          if (mode === 'fallback') { res.writeHead(404).end(); return true; }
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({
+            schema: MOBILE_FEED_SCHEMA, host_id: 'host-pc', project_id: 'p',
+            inbox_revision: 7, pending_approvals: [], active_tasks: [], latest_cursor: '',
+          }));
+          return true;
+        }
+        if (req.url?.startsWith('/api/v1/inbox')) {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({
+            inbox_revision: 7,
+            ...(args.inboxProject !== undefined ? { project_id: args.inboxProject } : {}),
+            help_requests: [{
+              help_id: 'abc', status: 'resolved',
+              ...(args.itemProject !== undefined ? { project_id: args.itemProject } : {}),
+            }],
+          }));
+          return true;
+        }
+        if (req.url?.startsWith('/api/v1/turns')) {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({
+            inbox_revision: 7,
+            ...(args.turnsProject !== undefined ? { project_id: args.turnsProject } : {}),
+            turns: [], pending_approvals: [],
+          }));
+          return true;
+        }
+        return false;
+      });
+      try {
+        const client = new LoopbackSynodxClient(core.url, { hostId: 'host-pc' });
+        const res = await client.executeRpc({
+          schema: RPC_SCHEMA, kind: 'req', req_id: 'feed', method: 'GET',
+          path: '/api/v1/mobile/feed', query: { project: 'p' },
+        }, 'tok-owner');
+        expect(res.status).toBe(200);
+        return (res.body as Record<string, unknown>).resolved_help_ids;
+      } finally {
+        await new Promise<void>((r) => core.server.close(() => r()));
+      }
+    };
+    for (const mode of ['native', 'fallback'] as const) {
+      expect(await runCase(mode, {}), `${mode}: omitted legacy project_id`).toEqual(['abc']);
+      for (const bad of [77, null, '', '   ', 'q']) {
+        const label = JSON.stringify(bad);
+        expect(await runCase(mode, { inboxProject: bad }), `${mode}: inbox.project_id=${label}`).toBeUndefined();
+        expect(await runCase(mode, { itemProject: bad }), `${mode}: item.project_id=${label}`).toBeUndefined();
+        if (mode === 'fallback') {
+          expect(await runCase(mode, { turnsProject: bad }), `${mode}: turns.project_id=${label}`).toBeUndefined();
+        }
+      }
     }
   });
 });

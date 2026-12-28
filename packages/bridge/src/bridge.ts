@@ -15,6 +15,7 @@ import {
   type WebPushSubscriptionInput,
 } from '@synodx/protocol';
 import { resolveSafePushTarget, type NotificationDispatcher, type WebPushLookupFn } from '@synodx/notifier';
+import path from 'node:path';
 import { WebSocket } from 'ws';
 import {
   readAuthoritativeHostState,
@@ -24,7 +25,7 @@ import {
 } from './hostStore.js';
 import { LoopbackSynodxClient } from './localClient.js';
 import { LoopbackSseSubscriber } from './sseSubscriber.js';
-import type { ReadAuthStateFn, WebPushSubscriptionCoordinator } from './webpushStore.js';
+import { WebPushSubscriptionCoordinator, type ReadAuthStateFn } from './webpushStore.js';
 import type { WeComCallbackHandler, WeComCallbackReqFrame, WeComCallbackResFrame } from './wecomCallbackHandler.js';
 
 export interface HostOutboundBridgeOptions {
@@ -86,6 +87,7 @@ export class HostOutboundBridge {
   private pingTimer: ReturnType<typeof setInterval> | null = null;
   private backoffMs: number;
   private connectedPromiseResolve: (() => void) | null = null;
+  private defaultWebPushCoordinator?: WebPushSubscriptionCoordinator;
 
   constructor(options: HostOutboundBridgeOptions) {
     this.options = options;
@@ -523,22 +525,40 @@ export class HostOutboundBridge {
     }
   }
 
-  private invalidateRevokedGeneration(deviceId: string, revokedKeyEpoch?: number): void {
+  private hasNewerLiveGeneration(deviceId: string, revokedKeyEpoch: number): boolean {
     const cached = this.sessions.get(deviceId);
-    if (cached && (revokedKeyEpoch === undefined || cached.keyEpoch <= revokedKeyEpoch)) {
-      this.sessions.delete(deviceId);
+    const currentDevice = this.options.store.getDevice(deviceId);
+    return Boolean(
+      (cached && cached.keyEpoch > revokedKeyEpoch) ||
+      (currentDevice && !currentDevice.revoked && currentDevice.keyEpoch > revokedKeyEpoch),
+    );
+  }
+
+  private invalidateRevokedGeneration(deviceId: string, revokedKeyEpoch?: number): void {
+    if (revokedKeyEpoch !== undefined && this.hasNewerLiveGeneration(deviceId, revokedKeyEpoch)) {
+      return;
     }
-    this.sendRevoke(deviceId);
+    const cached = this.sessions.get(deviceId);
+    if (cached) this.sessions.delete(deviceId);
+    this.sendRevoke(deviceId, revokedKeyEpoch);
+  }
+
+  private webPushCoordinatorForCleanup(): WebPushSubscriptionCoordinator {
+    if (this.options.webPushCoordinator) return this.options.webPushCoordinator;
+    if (!this.defaultWebPushCoordinator) {
+      this.defaultWebPushCoordinator = new WebPushSubscriptionCoordinator(
+        path.dirname(this.options.store.stateFilePath),
+      );
+    }
+    return this.defaultWebPushCoordinator;
   }
 
   private async cleanupRevokedWebPush(
     deviceId: string,
     revokedKeyEpoch: number | undefined,
   ): Promise<{ webpushCleanupOk: boolean; webpushCleanupPending: boolean }> {
-    const coordinator = this.options.webPushCoordinator;
-    if (!coordinator || revokedKeyEpoch === undefined) {
-      return { webpushCleanupOk: true, webpushCleanupPending: false };
-    }
+    if (revokedKeyEpoch === undefined) return { webpushCleanupOk: true, webpushCleanupPending: false };
+    const coordinator = this.webPushCoordinatorForCleanup();
     try {
       coordinator.recordRevocation(deviceId, revokedKeyEpoch);
       await coordinator.removeSubscriptionsUpToEpoch(deviceId, revokedKeyEpoch);
@@ -553,9 +573,7 @@ export class HostOutboundBridge {
     if (!revoked) return false;
     this.invalidateRevokedGeneration(deviceId, revokedKeyEpoch);
     if (revokedKeyEpoch !== undefined) {
-      this.options.webPushCoordinator?.recordRevocation(deviceId, revokedKeyEpoch);
-      void this.options.webPushCoordinator?.removeSubscriptionsUpToEpoch(deviceId, revokedKeyEpoch)
-        .catch(() => undefined);
+      void this.cleanupRevokedWebPush(deviceId, revokedKeyEpoch);
     }
     return true;
   }
@@ -568,9 +586,9 @@ export class HostOutboundBridge {
     return true;
   }
 
-  private sendRevoke(channelId: string): void {
-    if (this.ws?.readyState === WebSocket.OPEN) {
-      this.ws.send(JSON.stringify({ type: 'revoke_channel', host_id: this.options.store.hostId, channel_id: channelId }));
-    }
+  private sendRevoke(channelId: string, revokedKeyEpoch?: number): void {
+    if (this.ws?.readyState !== WebSocket.OPEN) return;
+    if (revokedKeyEpoch !== undefined && this.hasNewerLiveGeneration(channelId, revokedKeyEpoch)) return;
+    this.ws.send(JSON.stringify({ type: 'revoke_channel', host_id: this.options.store.hostId, channel_id: channelId }));
   }
 }

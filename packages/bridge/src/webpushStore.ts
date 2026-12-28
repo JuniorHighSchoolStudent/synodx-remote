@@ -416,7 +416,7 @@ export class WebPushSubscriptionCoordinator {
 }
 
 export interface RevokeDeviceAndCleanupWebPushParams {
-  store: Pick<HostBridgeStore, 'revokeDeviceWithEpoch'>;
+  store: Pick<HostBridgeStore, 'revokeDeviceWithEpochAsync'>;
   deviceId: string;
   coordinator?: WebPushSubscriptionCoordinator;
   stateDir: string;
@@ -434,7 +434,7 @@ export async function revokeDeviceAndCleanupWebPush(
   params: RevokeDeviceAndCleanupWebPushParams,
 ): Promise<RevokeDeviceAndCleanupWebPushResult> {
   const { store, deviceId, stateDir } = params;
-  const { revoked, revokedKeyEpoch } = await store.revokeDeviceWithEpoch(deviceId);
+  const { revoked, revokedKeyEpoch } = await store.revokeDeviceWithEpochAsync(deviceId);
   const coordinator = params.coordinator ?? new WebPushSubscriptionCoordinator(stateDir);
   if (!revoked || revokedKeyEpoch === undefined) {
     return { revoked, revokedKeyEpoch, webpushCleanupOk: true, webpushCleanupPending: false };

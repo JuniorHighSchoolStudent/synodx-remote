@@ -261,9 +261,6 @@ export class LoopbackSynodxClient {
     if (!validateProjectScopeForResolved(inboxBody.project_id, effectiveProjectId)) {
       return { status: 200, body: feedBody };
     }
-    if (requestedProject !== undefined && inboxBody.project_id === undefined) {
-      return { status: 200, body: feedBody };
-    }
     const pendingApprovalIds = new Set<string>();
     for (const entry of feedBody.pending_approvals as Array<Record<string, unknown>>) {
       if (isSafeTargetId(entry.id)) pendingApprovalIds.add(entry.id.trim());
