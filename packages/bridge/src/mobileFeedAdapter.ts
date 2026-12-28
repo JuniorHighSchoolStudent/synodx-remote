@@ -18,6 +18,8 @@ export interface MobileFeedAdapterParams {
   latestCursor: string;
   /** Independent feed revision to match against `/api/v1/inbox` for resolved_help_ids. */
   expectedFeedRevision?: number;
+  /** Non-empty project scope required for restricted devices; fails closed if upstream omits provenance. */
+  requiredProjectScope?: string;
 }
 
 const ACTIVE_TASK_STATUSES = new Set(['queued', 'running', 'awaiting_approval']);
@@ -41,6 +43,74 @@ function isPositiveSafeInt(value: unknown): value is number {
 
 function optionalCreatedAt(value: unknown): number | undefined {
   return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
+}
+
+function optionalFieldMatchesScope(raw: unknown, scope: string): boolean {
+  if (raw === undefined) return true;
+  return typeof raw === 'string' && raw.trim() === scope;
+}
+
+/** Verifies explicit scope provenance for `/api/v1/inbox` responses on restricted devices. */
+export function verifyInboxScopeProvenance(body: unknown, requiredProjectScope: string): boolean {
+  if (!isRecord(body)) return false;
+  if (typeof body.project_id !== 'string' || body.project_id.trim() !== requiredProjectScope) {
+    return false;
+  }
+  if (body.help_requests !== undefined) {
+    if (!Array.isArray(body.help_requests)) return false;
+    for (const entry of body.help_requests) {
+      if (!isRecord(entry)) continue;
+      if (!optionalFieldMatchesScope(entry.project_id, requiredProjectScope)) return false;
+      if (!optionalFieldMatchesScope(entry.project, requiredProjectScope)) return false;
+    }
+  }
+  return true;
+}
+
+/** Verifies explicit scope provenance for `/api/v1/turns` responses on restricted devices. */
+export function verifyTurnsScopeProvenance(body: unknown, requiredProjectScope: string): boolean {
+  if (!isRecord(body)) return false;
+  if (!optionalFieldMatchesScope(body.project_id, requiredProjectScope)) return false;
+  for (const field of ['turns', 'pending_approvals'] as const) {
+    const raw = body[field];
+    if (raw === undefined) continue;
+    if (!Array.isArray(raw)) return false;
+    for (const item of raw) {
+      if (!isRecord(item)) return false;
+      if (typeof item.project_id !== 'string' || item.project_id.trim() !== requiredProjectScope) {
+        return false;
+      }
+    }
+  }
+  if (body.key_lookup !== undefined) {
+    if (!isRecord(body.key_lookup)) return false;
+    for (const val of Object.values(body.key_lookup)) {
+      if (!isRecord(val)) continue;
+      if (typeof val.project_id !== 'string' || val.project_id.trim() !== requiredProjectScope) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+/** Verifies explicit scope provenance for `/api/v1/mobile/feed` responses on restricted devices. */
+export function verifyMobileFeedScopeProvenance(body: unknown, requiredProjectScope: string): boolean {
+  if (!isRecord(body)) return false;
+  if (typeof body.project_id !== 'string' || body.project_id.trim() !== requiredProjectScope) {
+    return false;
+  }
+  for (const field of ['pending_approvals', 'active_tasks'] as const) {
+    const raw = body[field];
+    if (raw === undefined) continue;
+    if (!Array.isArray(raw)) return false;
+    for (const item of raw) {
+      if (!isRecord(item)) continue;
+      if (!optionalFieldMatchesScope(item.project_id, requiredProjectScope)) return false;
+      if (!optionalFieldMatchesScope(item.project, requiredProjectScope)) return false;
+    }
+  }
+  return true;
 }
 
 /**
@@ -210,16 +280,28 @@ function buildSnapshot(
   return snapshot;
 }
 
+function isSuccessStatus(status: number): boolean {
+  return status >= 200 && status < 300;
+}
+
 /** Aggregate live agent-coop /api/v1/inbox + /api/v1/turns when native mobile feed is 404. */
 export async function fetchAggregatedMobileFeed(
   params: MobileFeedAdapterParams,
 ): Promise<JsonFetchResult> {
-  const projectQuery = params.projectId.trim() ? { project: params.projectId.trim() } : undefined;
+  const scope = params.requiredProjectScope?.trim() || undefined;
+  const effectiveProject = scope ?? params.projectId.trim();
+  const projectQuery = effectiveProject ? { project: effectiveProject } : undefined;
   const inboxRes = await params.fetchJson('/api/v1/inbox', projectQuery);
-  if (inboxRes.status !== 200) return { status: inboxRes.status, body: inboxRes.body };
+  if (!isSuccessStatus(inboxRes.status)) return { status: inboxRes.status, body: inboxRes.body };
+  if (scope && !verifyInboxScopeProvenance(inboxRes.body, scope)) {
+    return { status: 403, body: { error: 'project_scope_forbidden' } };
+  }
   const turnsRes = await params.fetchJson('/api/v1/turns', { ...projectQuery, limit: '20' });
-  if (turnsRes.status !== 200) return { status: turnsRes.status, body: turnsRes.body };
+  if (!isSuccessStatus(turnsRes.status)) return { status: turnsRes.status, body: turnsRes.body };
+  if (scope && !verifyTurnsScopeProvenance(turnsRes.body, scope)) {
+    return { status: 403, body: { error: 'project_scope_forbidden' } };
+  }
   const inbox = isRecord(inboxRes.body) ? inboxRes.body : {};
   const turns = isRecord(turnsRes.body) ? turnsRes.body : {};
-  return { status: 200, body: buildSnapshot(params, inbox, turns) };
+  return { status: 200, body: buildSnapshot({ ...params, projectId: effectiveProject }, inbox, turns) };
 }

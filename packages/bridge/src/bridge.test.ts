@@ -25,22 +25,28 @@ import {
   mintRelayTicket,
   MOBILE_FEED_SCHEMA,
   parsePairingInput,
+  REMOTE_SESSION_PATH,
+  REMOTE_TICKET_RENEW_PATH,
   RPC_SCHEMA,
   toBase64Url,
+  verifyHostRotationProof,
+  verifyRelayTicket,
   WEBPUSH_SUBSCRIBE_PATH,
   WEBPUSH_UNSUBSCRIBE_PATH,
   WEBPUSH_VAPID_KEY_PATH,
+  type AccessUpdatedEventPayload,
   type DeviceRole,
   type E2eeChannelSession,
   type E2eeWireFrame,
   type ExportedX25519KeyPair,
   type NotifySummary,
   type PairingBundleV1,
+  type RemoteSessionInfoResponse,
+  type RemoteTicketRenewResponse,
   type RpcEnvelope,
   type RpcEventEnvelope,
   type RpcRequestEnvelope,
   type RpcResponseEnvelope,
-  type WeComUserIdBinding,
   type WebPushSubscriptionInput,
 } from '@synodx/protocol';
 import {
@@ -60,10 +66,12 @@ import {
   type FeishuOpenIdBinding,
   type FeishuPbFrame,
   type NotifierChannel,
+  type WeComUserIdBinding,
 } from '@synodx/notifier';
 import { createBlindRelayServer, type BlindRelayInstance } from '../../relay/src/index.js';
 import { WebSocket, WebSocketServer } from 'ws';
 import {
+  AuthoritativeHostStateMonitor,
   DEFAULT_CALLBACK_DEADLINE_MS,
   FeishuLongConnClient,
   HostBridgeStore,
@@ -75,12 +83,16 @@ import {
   WeComCallbackHandler,
   assertLoopbackBaseUrl,
   buildNotifierFromEnv,
+  checkedIncrement,
+  cloneBridgeState,
   createBridgeDaemonFromEnv,
   extractPositiveResolvedHelpIds,
   fetchAggregatedMobileFeed,
+  filterProjectsResponseForScope,
   loadOrCreateVapidKeys,
   parseBridgeCliArgs,
   parsePositiveIntRevision,
+  projectResponseForViewer,
   readAuthoritativeBridgeStateAsync,
   readAuthoritativeHostState,
   readBridgeStateWithSig,
@@ -89,11 +101,14 @@ import {
   resolveWebPushEnv,
   resolveWeComCallbackEnv,
   runBridgeCliCommand,
+  sanitizeRestrictedErrorBody,
   setBridgeStateReadHook,
   statSig,
+  validateStateTransition,
   withStateLock,
   type AuthoritativeHostStateResult,
   type BridgeCliResult,
+  type HostBridgeState,
   type WeComCallbackReqFrame,
   type WeComCallbackResFrame,
 } from './index.js';
@@ -380,7 +395,17 @@ describe('@synodx/bridge end-to-end', () => {
       }
       if (req.url?.startsWith('/api/v1/mobile/feed')) {
         res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ role, redacted: role === 'viewer', pending_count: 1 }));
+        res.end(JSON.stringify({
+          schema: MOBILE_FEED_SCHEMA,
+          host_id: 'host-pc',
+          project_id: 'proj-1',
+          dispatch_state: 'awaiting_owner',
+          inbox_revision: 1,
+          pending_approvals: [{ id: 'h-1', kind: 'help_request', title: 'Secret help', summary: 'Secret summary', status: 'open', expected_revision: 1 }],
+          active_tasks: [],
+          latest_cursor: 'ep-1:1',
+          ...(role === 'owner' ? { role: 'owner', redacted: false } : {}),
+        }));
         return true;
       }
       return false;
@@ -431,7 +456,8 @@ describe('@synodx/bridge end-to-end', () => {
     const viewerResP = nextMessage(viewerWs);
     viewerWs.send(JSON.stringify(await viewerE2ee.seal({ schema: RPC_SCHEMA, kind: 'req', req_id: 'r2', method: 'GET', path: '/api/v1/mobile/feed' })));
     const viewerRes = await viewerE2ee.open<RpcResponseEnvelope>(await viewerResP);
-    expect(viewerRes.body).toMatchObject({ role: 'viewer', redacted: true });
+    expect(viewerRes.status).toBe(200);
+    expect(viewerRes.body).toMatchObject({ viewer: true, redacted: true });
 
     const ownerEvtP = nextMessage(ownerWs);
     const viewerEvtP = nextMessage(viewerWs);
@@ -1663,13 +1689,23 @@ const bridges: HostOutboundBridge[] = [];
     let hangEntered!: () => void;
     const hangEnteredP = new Promise<void>((r) => { hangEntered = r; });
     const core = await startMockCore((req, res) => {
-      if (req.url?.startsWith('/api/v1/hang')) {
+      if (req.url?.includes('project=hang')) {
         hangRes = res;
         hangEntered();
         return true;
       }
       res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ ok: true, auth: req.headers.authorization ?? '' }));
+      res.end(JSON.stringify({
+        schema: MOBILE_FEED_SCHEMA,
+        host_id: 'host-nb',
+        project_id: 'fast',
+        dispatch_state: 'idle',
+        inbox_revision: 1,
+        pending_approvals: [],
+        active_tasks: [],
+        latest_cursor: 'ep-nb:1',
+        auth: req.headers.authorization ?? '',
+      }));
       return true;
     });
     trackServer(core.server);
@@ -1697,11 +1733,11 @@ const bridges: HostOutboundBridge[] = [];
     const clientA = await connectTestClient({ relayWsUrl: wsUrl, hostId: 'host-nb', deviceId: 'dev-nb-a', role: 'owner', keys: keysA, hostPublicKey: store.hostPublicKey });
     const clientB = await connectTestClient({ relayWsUrl: wsUrl, hostId: 'host-nb', deviceId: 'dev-nb-b', role: 'viewer', keys: keysB, hostPublicKey: store.hostPublicKey });
     const hangPromise = sendRpc(clientA.ws, clientA.session, clientA.collector, {
-      schema: RPC_SCHEMA, kind: 'req', req_id: 'rpc-a-hang', method: 'GET', path: '/api/v1/hang',
+      schema: RPC_SCHEMA, kind: 'req', req_id: 'rpc-a-hang', method: 'GET', path: '/api/v1/mobile/feed', query: { project: 'hang' },
     });
     await hangEnteredP;
     const resB = await sendRpc(clientA.ws, clientA.session, clientA.collector, {
-      schema: RPC_SCHEMA, kind: 'req', req_id: 'rpc-b-fast', method: 'GET', path: '/api/v1/fast',
+      schema: RPC_SCHEMA, kind: 'req', req_id: 'rpc-b-fast', method: 'GET', path: '/api/v1/mobile/feed', query: { project: 'fast' },
     });
     expect(resB.status).toBe(200);
     const evtAP = clientA.collector.next();
@@ -1722,11 +1758,21 @@ const bridges: HostOutboundBridge[] = [];
     expect((await evtBP).event_type).toBe('turn_awaiting_approval');
     expect(notified).toEqual(['synodx:NB']);
     const resBOther = await sendRpc(clientB.ws, clientB.session, clientB.collector, {
-      schema: RPC_SCHEMA, kind: 'req', req_id: 'rpc-b-other', method: 'GET', path: '/api/v1/fast',
+      schema: RPC_SCHEMA, kind: 'req', req_id: 'rpc-b-other', method: 'GET', path: '/api/v1/mobile/feed', query: { project: 'fast' },
     });
     expect(resBOther.status).toBe(200);
     hangRes!.writeHead(200, { 'Content-Type': 'application/json' });
-    hangRes!.end(JSON.stringify({ ok: true, released: true }));
+    hangRes!.end(JSON.stringify({
+      schema: MOBILE_FEED_SCHEMA,
+      host_id: 'host-nb',
+      project_id: 'hang',
+      dispatch_state: 'idle',
+      inbox_revision: 1,
+      pending_approvals: [],
+      active_tasks: [],
+      latest_cursor: 'ep-nb:1',
+      released: true,
+    }));
     expect((await hangPromise).status).toBe(200);
   });
 
@@ -1758,7 +1804,7 @@ const bridges: HostOutboundBridge[] = [];
     const responses = reqIds.map((reqId) => client.collector.waitResponse(reqId));
     for (const reqId of reqIds) {
       const frame = await client.session.seal({
-        schema: RPC_SCHEMA, kind: 'req', req_id: reqId, method: 'GET', path: '/api/v1/echo',
+        schema: RPC_SCHEMA, kind: 'req', req_id: reqId, method: 'GET', path: '/api/v1/projects',
       });
       client.ws.send(JSON.stringify(frame));
     }
@@ -1802,13 +1848,14 @@ const bridges: HostOutboundBridge[] = [];
     const rawFrames: unknown[] = [];
     oldClient.ws.on('message', (data) => rawFrames.push(JSON.parse(data.toString('utf-8'))));
     oldClient.ws.send(JSON.stringify(await oldClient.session.seal({
-      schema: RPC_SCHEMA, kind: 'req', req_id: 'snap-old', method: 'GET', path: '/api/v1/echo',
+      schema: RPC_SCHEMA, kind: 'req', req_id: 'snap-old', method: 'GET', path: '/api/v1/projects',
     })));
-    await waitFor(() => seenAuth.length >= 1);
-    await new Promise((r) => setTimeout(r, 60));
+    await waitFor(() => repaired);
+    await new Promise((r) => setTimeout(r, 80));
     expect(repaired).toBe(true);
-    expect(repairOut?.key_epoch).toBe(2);
-    expect(seenAuth).toEqual(['Bearer tok-snap-old']);
+    expect((repairOut as CliPairOutput | null)?.key_epoch).toBe(2);
+    // S7 dispatch-time re-check aborts stale epoch-1 RPC before Core is even called.
+    expect(seenAuth).toEqual([]);
     expect(rawFrames.length).toBe(0);
     expect(store.loadChannelWatermarks('dev-snap', oldKeys.publicKey, 1)).toEqual({ sendSeq: 0, lastRecvSeq: 1 });
     expect(store.loadChannelWatermarks('dev-snap', newKeys.publicKey, 2)).toEqual({ sendSeq: 0, lastRecvSeq: 0 });
@@ -1826,7 +1873,7 @@ const bridges: HostOutboundBridge[] = [];
     const core = await startMockCore((req, res) => {
       const auth = req.headers.authorization ?? '';
       authLog.push(auth);
-      if (req.url?.startsWith('/api/v1/hang')) {
+      if (req.url?.includes('project=hang')) {
         hangRes = res;
         hangAuth = auth;
         entered();
@@ -1846,7 +1893,7 @@ const bridges: HostOutboundBridge[] = [];
     const oldClient = await connectTestClient({ relayWsUrl: wsUrl, hostId: 'host-flight', deviceId: 'dev-flight', role: 'owner', keys: oldKeys, hostPublicKey: store.hostPublicKey });
     const oldResP = oldClient.collector.waitResponse('flight-old');
     oldClient.ws.send(JSON.stringify(await oldClient.session.seal({
-      schema: RPC_SCHEMA, kind: 'req', req_id: 'flight-old', method: 'GET', path: '/api/v1/hang',
+      schema: RPC_SCHEMA, kind: 'req', req_id: 'flight-old', method: 'GET', path: '/api/v1/projects', query: { project: 'hang' },
     })));
     await enteredP;
     const repaired = await pairViaCli(dir, 'dev-flight', newKeys.publicKey, { SYNODX_DEVICE_TOKEN: 'tok-flight-new' });
@@ -1859,7 +1906,7 @@ const bridges: HostOutboundBridge[] = [];
     await new Promise((r) => setTimeout(r, 80));
     expect(replacementFrames.length).toBe(0);
     const resB = await sendRpc(replacement.ws, replacement.session, replacement.collector, {
-      schema: RPC_SCHEMA, kind: 'req', req_id: 'flight-new', method: 'GET', path: '/api/v1/echo',
+      schema: RPC_SCHEMA, kind: 'req', req_id: 'flight-new', method: 'GET', path: '/api/v1/projects',
     });
     expect(resB.status).toBe(200);
     expect(resB.body).toMatchObject({ ok: true, auth: 'Bearer tok-flight-new' });
@@ -1889,7 +1936,7 @@ const bridges: HostOutboundBridge[] = [];
     await bridge1.start();
     const client1 = await connectBundleClient(first.bundle, keys, wsUrl);
     const res1 = await sendRpc(client1.ws, client1.session, client1.collector, {
-      schema: RPC_SCHEMA, kind: 'req', req_id: 'wipe-1', method: 'GET', path: '/api/v1/echo',
+      schema: RPC_SCHEMA, kind: 'req', req_id: 'wipe-1', method: 'GET', path: '/api/v1/projects',
     });
     expect(res1.status).toBe(200);
     await bridge1.stop();
@@ -1904,7 +1951,7 @@ const bridges: HostOutboundBridge[] = [];
     await bridge2.start();
     const client2 = await connectBundleClient(second.bundle, keys, wsUrl);
     const res2 = await sendRpc(client2.ws, client2.session, client2.collector, {
-      schema: RPC_SCHEMA, kind: 'req', req_id: 'wipe-2', method: 'GET', path: '/api/v1/echo',
+      schema: RPC_SCHEMA, kind: 'req', req_id: 'wipe-2', method: 'GET', path: '/api/v1/projects',
     });
     expect(res2.status).toBe(200);
   });
@@ -1927,7 +1974,7 @@ const bridges: HostOutboundBridge[] = [];
     await bridge1.start();
     const keepClient = await connectBundleClient(keep.bundle, keepKeys, wsUrl);
     expect((await sendRpc(keepClient.ws, keepClient.session, keepClient.collector, {
-      schema: RPC_SCHEMA, kind: 'req', req_id: 'keep-1', method: 'GET', path: '/api/v1/echo',
+      schema: RPC_SCHEMA, kind: 'req', req_id: 'keep-1', method: 'GET', path: '/api/v1/projects',
     })).status).toBe(200);
     const paired = await pairViaCli(dir, 'dev-new', newKeys.publicKey, { SYNODX_DEVICE_TOKEN: 'tok-new' });
     expect(paired.out.host_id).toBe('custom-host-s2');
@@ -1936,7 +1983,7 @@ const bridges: HostOutboundBridge[] = [];
     const hostFrames1: Array<Record<string, unknown>> = [];
     client1.ws.on('message', (data) => hostFrames1.push(JSON.parse(data.toString('utf-8')) as Record<string, unknown>));
     const clientFrame1 = await client1.session.seal({
-      schema: RPC_SCHEMA, kind: 'req', req_id: 'new-1', method: 'GET', path: '/api/v1/echo',
+      schema: RPC_SCHEMA, kind: 'req', req_id: 'new-1', method: 'GET', path: '/api/v1/projects',
     });
     const res1P = client1.collector.waitResponse('new-1');
     client1.ws.send(JSON.stringify(clientFrame1));
@@ -1945,7 +1992,7 @@ const bridges: HostOutboundBridge[] = [];
     expect(hostResponseFrame1).toBeDefined();
     const reloaded = await connectBundleClient(paired.bundle, newKeys, wsUrl, { initialSendSeq: 1, initialLastRecvSeq: 1 });
     const res2 = await sendRpc(reloaded.ws, reloaded.session, reloaded.collector, {
-      schema: RPC_SCHEMA, kind: 'req', req_id: 'new-2', method: 'GET', path: '/api/v1/echo',
+      schema: RPC_SCHEMA, kind: 'req', req_id: 'new-2', method: 'GET', path: '/api/v1/projects',
     });
     expect(res2.status).toBe(200);
     await bridge1.stop();
@@ -1956,7 +2003,7 @@ const bridges: HostOutboundBridge[] = [];
     const bridge2 = trackBridge(new HostOutboundBridge({ relayWsUrl: wsUrl, relayHostSecret: HOST_SECRET, localSynodxUrl: core.url, store: store2 }));
     await bridge2.start();
     const res3 = await sendRpc(reloaded.ws, reloaded.session, reloaded.collector, {
-      schema: RPC_SCHEMA, kind: 'req', req_id: 'new-3', method: 'GET', path: '/api/v1/echo',
+      schema: RPC_SCHEMA, kind: 'req', req_id: 'new-3', method: 'GET', path: '/api/v1/projects',
     });
     expect(res3.status).toBe(200);
     await expect(reloaded.session.open(hostResponseFrame1!)).rejects.toMatchObject({ code: 'e2ee_replay_detected' });
@@ -1986,7 +2033,7 @@ const bridges: HostOutboundBridge[] = [];
     const bridge = trackBridge(new HostOutboundBridge({ relayWsUrl: wsUrl, relayHostSecret: HOST_SECRET, localSynodxUrl: core.url, store }));
     await bridge.start();
     const keepClient = await connectBundleClient(keep.bundle, keepKeys, wsUrl);
-    const req = (id: string) => ({ schema: RPC_SCHEMA, kind: 'req' as const, req_id: id, method: 'GET' as const, path: '/api/v1/echo' });
+    const req = (id: string) => ({ schema: RPC_SCHEMA, kind: 'req' as const, req_id: id, method: 'GET' as const, path: '/api/v1/projects' });
     expect((await sendRpc(keepClient.ws, keepClient.session, keepClient.collector, req('keep-live-1'))).status).toBe(200);
     const first = await pairViaCli(dir, 'dev-live', keysV1.publicKey, { SYNODX_DEVICE_TOKEN: 'tok-live-v1' });
     expect(first.out.key_epoch).toBe(1);
@@ -2991,6 +3038,14 @@ describe('WP-S3-1 Part B: @synodx/bridge longconn + multihost deeplink', () => {
     expect(responseCode(restoredToast)).toBe(200);
     expect(core.rpcs).toHaveLength(1);
 
+    // CLI viewer downgrade (monotonic revision bump) -> 0 RPCs; rollback attempt -> fail-closed unavailable.
+    const downgraded = await runBridgeCliCommand(
+      ['update-device', '--device-id', 'dev-owner', '--role', 'viewer', '--state-dir', state.dir],
+      { RELAY_TICKET_SECRET: TICKET_SECRET },
+    );
+    expect(downgraded.exitCode).toBe(0);
+    await sendAndExpectToast('evt-viewer', '设备已吊销或无审批权限');
+
     // CLI revoke via a separate store instance -> 0 RPCs.
     const revoke = await runBridgeCliCommand(
       ['revoke', '--device-id', 'dev-owner', '--state-dir', state.dir],
@@ -2999,14 +3054,9 @@ describe('WP-S3-1 Part B: @synodx/bridge longconn + multihost deeplink', () => {
     expect(revoke.exitCode).toBe(0);
     await sendAndExpectToast('evt-cli-revoked', '设备已吊销或无审批权限');
 
-    // Restore + viewer downgrade -> 0 RPCs.
+    // Rollback to pre-revoke backup fails closed via AuthoritativeHostStateMonitor.
     writeFileSync(state.stateFilePath, state.backup);
-    const viewerState = JSON.parse(state.backup.toString('utf-8')) as {
-      devices: Record<string, Record<string, unknown>>;
-    };
-    viewerState.devices['dev-owner']!.role = 'viewer';
-    writeFileSync(state.stateFilePath, JSON.stringify(viewerState));
-    await sendAndExpectToast('evt-viewer', '设备已吊销或无审批权限');
+    await sendAndExpectToast('evt-rollback', '状态不可用，请重试');
   });
 
   it('5. slow async state read fires deadline on time without blocking a concurrent fast callback', async () => {
@@ -3756,7 +3806,7 @@ describe('WP-S6-3B: bridge WebPush RPCs, vapid-keygen, NotificationDispatcher & 
     expect(infoWebPush.webpush_enabled).toBe(true);
     expect(infoWebPush.wecom_callback_enabled).toBe(false);
     expect(Object.keys(infoWebPush).sort()).toEqual([
-      'active_devices', 'host_id', 'host_pubkey', 'ok', 'total_devices', 'webpush_enabled', 'wecom_callback_enabled',
+      'active_devices', 'host_id', 'host_key_epoch', 'host_pubkey', 'ok', 'revision', 'total_devices', 'webpush_enabled', 'wecom_callback_enabled',
     ]);
   });
 
@@ -4925,8 +4975,8 @@ describe('WP-S6-3 R3 audit regressions (REV-001..011 + SUP-001..002)', () => {
 
     // Synchronous revoke atomically captures epoch 1 even though getDevice will see epoch 2.
     expect(daemon.revokeDevice('dev-1')).toBe(true);
-    expect(await fakeRelay.nextFromHost()).toEqual({
-      type: 'revoke_channel', host_id: store.hostId, channel_id: 'dev-1',
+    expect(await fakeRelay.nextFromHost()).toMatchObject({
+      type: 'revoke_channel', host_id: store.hostId, channel_id: 'dev-1', reason: 'channel_revoked', up_to_key_epoch: 1,
     });
     await purgeStarted;
     expect(coordinator.maxRevokedEpochByDevice.get('dev-1')).toBe(1);
@@ -4988,8 +5038,8 @@ describe('WP-S6-3 R3 audit regressions (REV-001..011 + SUP-001..002)', () => {
 
     const revokePromise = daemon.revokeDeviceAsync('dev-1');
     // revoke_channel is emitted immediately, before the held purge resolves.
-    expect(await fakeRelay.nextFromHost()).toEqual({
-      type: 'revoke_channel', host_id: store.hostId, channel_id: 'dev-1',
+    expect(await fakeRelay.nextFromHost()).toMatchObject({
+      type: 'revoke_channel', host_id: store.hostId, channel_id: 'dev-1', reason: 'channel_revoked', up_to_key_epoch: 1,
     });
     await purgeStarted;
     // Install replacement epoch-2 session + subscription while purge is held.
@@ -6365,8 +6415,8 @@ describe('WP-S6-3 R3 audit regressions (REV-001..011 + SUP-001..002)', () => {
           expect(await revokePromise).toBe(true);
           expect((await pairPromise).keyEpoch).toBe(2);
           expect(order).toEqual(['revoke_channel', 'epoch2_committed']);
-          expect(await fakeRelay.nextFromHost()).toEqual({
-            type: 'revoke_channel', host_id: store.hostId, channel_id: 'dev-1',
+          expect(await fakeRelay.nextFromHost()).toMatchObject({
+            type: 'revoke_channel', host_id: store.hostId, channel_id: 'dev-1', reason: 'channel_revoked', up_to_key_epoch: 1,
           });
         } else {
           expect(daemon.revokeDevice('dev-1')).toBe(true);
@@ -6375,8 +6425,8 @@ describe('WP-S6-3 R3 audit regressions (REV-001..011 + SUP-001..002)', () => {
             deviceId: 'dev-1', deviceToken: 'tok-2', clientPublicKey: keys2.publicKey, role: 'owner',
           });
           expect(paired2.keyEpoch).toBe(2);
-          expect(await fakeRelay.nextFromHost()).toEqual({
-            type: 'revoke_channel', host_id: store.hostId, channel_id: 'dev-1',
+          expect(await fakeRelay.nextFromHost()).toMatchObject({
+            type: 'revoke_channel', host_id: store.hostId, channel_id: 'dev-1', reason: 'channel_revoked', up_to_key_epoch: 1,
           });
         }
         expect(boundaryChecks).toBe(1);
@@ -6798,15 +6848,15 @@ describe('WP-S6-3 R3 audit regressions (REV-001..011 + SUP-001..002)', () => {
     process.on('unhandledRejection', onUnhandled);
     try {
       expect(daemon.revokeDevice('dev-1')).toBe(true);
-      expect(await fakeRelay.nextFromHost()).toEqual({
-        type: 'revoke_channel', host_id: store.hostId, channel_id: 'dev-1',
+      expect(await fakeRelay.nextFromHost()).toMatchObject({
+        type: 'revoke_channel', host_id: store.hostId, channel_id: 'dev-1', reason: 'channel_revoked', up_to_key_epoch: 1,
       });
       await new Promise((r) => setTimeout(r, 30));
       expect(unhandled).toEqual([]);
 
       expect(await daemon.revokeDeviceAsync('dev-2')).toBe(true);
-      expect(await fakeRelay.nextFromHost()).toEqual({
-        type: 'revoke_channel', host_id: store.hostId, channel_id: 'dev-2',
+      expect(await fakeRelay.nextFromHost()).toMatchObject({
+        type: 'revoke_channel', host_id: store.hostId, channel_id: 'dev-2', reason: 'channel_revoked', up_to_key_epoch: 1,
       });
       expect({
         revoked: true,
@@ -6815,6 +6865,1515 @@ describe('WP-S6-3 R3 audit regressions (REV-001..011 + SUP-001..002)', () => {
       expect(unhandled).toEqual([]);
     } finally {
       process.off('unhandledRejection', onUnhandled);
+    }
+  });
+});
+
+
+describe('WP-S7-3: canonical state transitions, key rotation, RBAC/viewer oracles, scope provenance, and scoped push', () => {
+  const cleanups: Array<() => Promise<void> | void> = [];
+
+  afterEach(async () => {
+    for (const fn of cleanups.splice(0).reverse()) {
+      await fn();
+    }
+  });
+
+  function makeDir(prefix = 'synodx-s7-'): string {
+    const dir = mkdtempSync(path.join(os.tmpdir(), prefix));
+    cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+    return dir;
+  }
+
+  function makeUaKeys() {
+    const ecdh = createECDH('prime256v1');
+    ecdh.generateKeys();
+    return {
+      p256dh: toBase64Url(ecdh.getPublicKey()),
+      auth: toBase64Url(randomBytes(16)),
+    };
+  }
+
+  async function startFakeRelayWs() {
+    const wss = new WebSocketServer({ port: 0, host: '127.0.0.1' });
+    await new Promise<void>((r) => wss.once('listening', () => r()));
+    cleanups.push(() => new Promise<void>((r) => wss.close(() => r())));
+    const fromHost: Array<Record<string, unknown>> = [];
+    const waiters: Array<(msg: Record<string, unknown>) => void> = [];
+    let hostWs: WebSocket | null = null;
+    let hostReady!: () => void;
+    const hostReadyP = new Promise<void>((r) => { hostReady = r; });
+    wss.on('connection', (ws) => {
+      hostWs = ws;
+      ws.send(JSON.stringify({
+        type: 'welcome', role: 'host', host_id: 'host-s7',
+        host_online: true, max_frame_bytes: 262144, server_time: Date.now(),
+      }));
+      ws.on('message', (data) => {
+        const msg = JSON.parse(data.toString('utf-8')) as Record<string, unknown>;
+        if (msg.type === 'ping') return;
+        const w = waiters.shift();
+        if (w) w(msg);
+        else fromHost.push(msg);
+      });
+      hostReady();
+    });
+    const port = (wss.address() as AddressInfo).port;
+    return {
+      wsUrl: `ws://127.0.0.1:${port}`,
+      waitHost: () => hostReadyP,
+      sendToHost: (frame: Record<string, unknown>) => { hostWs?.send(JSON.stringify(frame)); },
+      nextFromHost: (): Promise<Record<string, unknown>> => {
+        const queued = fromHost.shift();
+        if (queued) return Promise.resolve(queued);
+        return new Promise((resolve) => waiters.push(resolve));
+      },
+      drainFromHost: () => fromHost.splice(0),
+    };
+  }
+
+  it('enforces all 6 canonical validateStateTransition invariants including equal-revision pending maps and checkedIncrement bounds', async () => {
+    const hostA = await generateX25519KeyPair();
+    const hostB = await generateX25519KeyPair();
+    const devA1 = await generateX25519KeyPair();
+    const devA2 = await generateX25519KeyPair();
+    const base: HostBridgeState = {
+      schema: 'synodx-bridge-state/1',
+      hostId: 'host-inv',
+      hostKeyPair: hostA,
+      hostKeyEpoch: 1,
+      revision: 3,
+      devices: {
+        'dev-1': {
+          deviceId: 'dev-1', deviceToken: 'tok-1', clientPublicKey: devA1.publicKey,
+          role: 'owner', keyEpoch: 1, revoked: false, pairedAt: 1700000000,
+        },
+        'dev-rev': {
+          deviceId: 'dev-rev', deviceToken: 'tok-r', clientPublicKey: devA2.publicKey,
+          role: 'operator', keyEpoch: 2, revoked: true, pairedAt: 1700000000,
+        },
+      },
+      pendingChannelResets: {
+        'dev-rev': { reason: 'channel_revoked', upToKeyEpoch: 2, resetId: 'rst-1', createdAt: 100 },
+      },
+      pendingWebPushPurges: { 'dev-rev': 2 },
+    };
+
+    expect(validateStateTransition(base, cloneBridgeState(base))).toEqual({ ok: true });
+
+    // Invariant 1: hostId immutable
+    expect(validateStateTransition(base, { ...cloneBridgeState(base), hostId: 'host-other' }))
+      .toEqual({ ok: false, reason: 'host_id_changed' });
+
+    // Invariant 2: strict < Number.MAX_SAFE_INTEGER bounds & checkedIncrement overflow
+    expect(() => checkedIncrement(Number.MAX_SAFE_INTEGER - 1)).toThrow('state_counter_overflow');
+    expect(validateStateTransition(base, { ...cloneBridgeState(base), revision: Number.MAX_SAFE_INTEGER }))
+      .toEqual({ ok: false, reason: 'unsafe_integer_bound' });
+    expect(validateStateTransition(base, { ...cloneBridgeState(base), hostKeyEpoch: Number.MAX_SAFE_INTEGER }))
+      .toEqual({ ok: false, reason: 'unsafe_integer_bound' });
+    const badDevEpoch = cloneBridgeState(base);
+    badDevEpoch.devices['dev-1']!.keyEpoch = Number.MAX_SAFE_INTEGER;
+    expect(validateStateTransition(base, badDevEpoch)).toEqual({ ok: false, reason: 'unsafe_integer_bound' });
+
+    // Invariant 3: monotonic hostKeyEpoch & revision
+    expect(validateStateTransition(base, { ...cloneBridgeState(base), revision: 2 }))
+      .toEqual({ ok: false, reason: 'epoch_or_revision_regressed' });
+    expect(validateStateTransition({ ...cloneBridgeState(base), hostKeyEpoch: 2 }, base))
+      .toEqual({ ok: false, reason: 'epoch_or_revision_regressed' });
+
+    // Invariant 4: complete equal-revision immutability (including pendingChannelResets & pendingWebPushPurges!)
+    const eqPendingReset = cloneBridgeState(base);
+    eqPendingReset.pendingChannelResets!['dev-rev']!.resetId = 'rst-tampered';
+    expect(validateStateTransition(base, eqPendingReset))
+      .toEqual({ ok: false, reason: 'equal_revision_state_mutated' });
+    const eqPendingPurge = cloneBridgeState(base);
+    eqPendingPurge.pendingWebPushPurges!['dev-rev'] = 3;
+    expect(validateStateTransition(base, eqPendingPurge))
+      .toEqual({ ok: false, reason: 'equal_revision_state_mutated' });
+    const eqDeviceRole = cloneBridgeState(base);
+    eqDeviceRole.devices['dev-1']!.role = 'viewer';
+    expect(validateStateTransition(base, eqDeviceRole))
+      .toEqual({ ok: false, reason: 'equal_revision_state_mutated' });
+
+    // Invariant 5: host rotation invariant
+    expect(validateStateTransition(base, { ...cloneBridgeState(base), revision: 4, hostKeyPair: hostB }))
+      .toEqual({ ok: false, reason: 'host_key_changed_without_epoch_bump' });
+    expect(validateStateTransition(base, { ...cloneBridgeState(base), revision: 4, hostKeyEpoch: 2 }))
+      .toEqual({ ok: false, reason: 'host_rotation_key_unchanged' });
+    const rotNoDevBump = cloneBridgeState(base);
+    rotNoDevBump.hostKeyEpoch = 2;
+    rotNoDevBump.hostKeyPair = hostB;
+    rotNoDevBump.revision = 4;
+    expect(validateStateTransition(base, rotNoDevBump))
+      .toEqual({ ok: false, reason: 'host_rotation_active_device_epoch_not_bumped' });
+    rotNoDevBump.devices['dev-1']!.keyEpoch = 2;
+    // Active device bumped, already-revoked device stays at epoch 2 -> valid!
+    expect(validateStateTransition(base, rotNoDevBump)).toEqual({ ok: true });
+
+    // Invariant 6: per-device invariants
+    const deleted = cloneBridgeState(base);
+    deleted.revision = 4;
+    delete deleted.devices['dev-rev'];
+    expect(validateStateTransition(base, deleted)).toEqual({ ok: false, reason: 'device_deleted' });
+
+    const keyChangedNoBump = cloneBridgeState(base);
+    keyChangedNoBump.revision = 4;
+    keyChangedNoBump.devices['dev-1']!.clientPublicKey = devA2.publicKey;
+    expect(validateStateTransition(base, keyChangedNoBump))
+      .toEqual({ ok: false, reason: 'device_key_changed_without_epoch_bump' });
+
+    const unrevokedNoBump = cloneBridgeState(base);
+    unrevokedNoBump.revision = 4;
+    unrevokedNoBump.devices['dev-rev']!.revoked = false;
+    expect(validateStateTransition(base, unrevokedNoBump))
+      .toEqual({ ok: false, reason: 'device_unrevoked_without_epoch_bump' });
+  });
+
+  it('AuthoritativeHostStateMonitor advances high-water-mark across host rotation and fails closed on rollback without stale fallback', async () => {
+    const dir = makeDir();
+    const store = await HostBridgeStore.open(dir, 'host-mon');
+    const devKeys = await generateX25519KeyPair();
+    store.registerDevice({
+      deviceId: 'dev-1', deviceToken: 'tok-1', clientPublicKey: devKeys.publicKey, role: 'owner',
+    });
+    const monitor = new AuthoritativeHostStateMonitor({
+      stateFilePath: store.stateFilePath,
+      expectedHostId: 'host-mon',
+      initialState: store.snapshot(),
+    });
+    const beforeBytes = readFileSync(store.stateFilePath, 'utf-8');
+    const r1 = await monitor.read();
+    expect(r1.ok).toBe(true);
+
+    // Legitimate host key rotation advances hostKeyEpoch 1 -> 2 and active device keyEpoch 1 -> 2
+    const rotated = await store.rotateHostKeyAsync();
+    expect(rotated.hostKeyEpoch).toBe(2);
+    expect(rotated.rotatedDevices[0]?.keyEpoch).toBe(2);
+    const r2 = await monitor.read();
+    expect(r2.ok).toBe(true);
+    if (r2.ok) {
+      expect(r2.state.hostKeyEpoch).toBe(2);
+      expect(r2.state.hostKeyPair.publicKey).toBe(rotated.hostKeyPair.publicKey);
+    }
+
+    // Rollback to pre-rotation state fails closed (never falls back to stale cached state)
+    writeFileSync(store.stateFilePath, beforeBytes, 'utf-8');
+    const r3 = await monitor.read();
+    expect(r3).toEqual({ ok: false, reason: 'invalid_transition', detail: 'epoch_or_revision_regressed' });
+  });
+
+  it('flushes persisted pendingChannelResets on restart, clears on revoke_channel_ack, caps legacy unacked retries at 3, and clears on higher-epoch E2EE frame', async () => {
+    const dir = makeDir();
+    const store = await HostBridgeStore.open(dir, 'host-crash');
+    const devKeys = await generateX25519KeyPair();
+    store.registerDevice({
+      deviceId: 'dev-1', deviceToken: 'tok-1', clientPublicKey: devKeys.publicKey, role: 'owner',
+    });
+    const rotated = await store.rotateDeviceKeyEpochAsync('dev-1');
+    expect(rotated.device.keyEpoch).toBe(2);
+    expect(store.pendingChannelResets['dev-1']).toMatchObject({
+      reason: 'key_rotation_required',
+      upToKeyEpoch: 1,
+      resetId: rotated.pendingReset.resetId,
+    });
+
+    // Crash recovery: new bridge boots with persisted pendingChannelResets -> flushes on welcome
+    const fakeRelay = await startFakeRelayWs();
+    const bridge = new HostOutboundBridge({
+      relayWsUrl: fakeRelay.wsUrl,
+      relayHostSecret: HOST_SECRET,
+      localSynodxUrl: 'http://127.0.0.1:8765',
+      store: await HostBridgeStore.openExisting(dir, 'host-crash'),
+    });
+    cleanups.push(() => bridge.stop());
+    await bridge.start();
+    await fakeRelay.waitHost();
+
+    const firstReset = await fakeRelay.nextFromHost();
+    expect(firstReset).toMatchObject({
+      type: 'revoke_channel',
+      host_id: 'host-crash',
+      channel_id: 'dev-1',
+      reason: 'key_rotation_required',
+      up_to_key_epoch: 1,
+      reset_id: rotated.pendingReset.resetId,
+    });
+
+    // Legacy v0.1.0 Relay sends no ack -> retries capped at 3 per WS session
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    try {
+      await bridge.reconcileState(); // attempt 2
+      await bridge.reconcileState(); // attempt 3 (warns)
+      await bridge.reconcileState(); // capped: no 4th send
+      await bridge.reconcileState(); // capped: no 5th send
+      const retry2 = await fakeRelay.nextFromHost();
+      const retry3 = await fakeRelay.nextFromHost();
+      expect(retry2.type).toBe('revoke_channel');
+      expect(retry3.type).toBe('revoke_channel');
+      await new Promise((r) => setTimeout(r, 40));
+      expect(fakeRelay.drainFromHost().filter((m) => m.type === 'revoke_channel')).toHaveLength(0);
+      expect(warnSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      warnSpy.mockRestore();
+    }
+
+    // Clearing via revoke_channel_ack removes persisted reset with revision bump
+    fakeRelay.sendToHost({
+      type: 'revoke_channel_ack',
+      host_id: 'host-crash',
+      channel_id: 'dev-1',
+      reset_id: rotated.pendingReset.resetId,
+    });
+    await waitFor(() => store.pendingChannelResets['dev-1'] === undefined);
+    expect(store.pendingChannelResets['dev-1']).toBeUndefined();
+
+    // Rotate again to epoch 3, then clear pending reset by opening an authenticated epoch-3 E2EE frame!
+    const rotated3 = await store.rotateDeviceKeyEpochAsync('dev-1');
+    expect(rotated3.device.keyEpoch).toBe(3);
+    expect(store.pendingChannelResets['dev-1']?.upToKeyEpoch).toBe(2);
+    const clientE2ee3 = await deriveE2eeSession({
+      hostId: 'host-crash',
+      channelId: 'dev-1',
+      role: 'client',
+      localPrivateKeyPkcs8: devKeys.privateKeyPkcs8,
+      peerPublicKey: store.hostPublicKey,
+      keyEpoch: 3,
+    });
+    const sessionReq = await clientE2ee3.seal({
+      schema: RPC_SCHEMA, kind: 'req', req_id: 'sess-e3', method: 'GET', path: REMOTE_SESSION_PATH,
+    });
+    fakeRelay.sendToHost(sessionReq as unknown as Record<string, unknown>);
+    await waitFor(() => store.pendingChannelResets['dev-1'] === undefined);
+    expect(store.pendingChannelResets['dev-1']).toBeUndefined();
+  });
+
+  it('viewerProjection.ts matches exact Core parity oracles across /mobile/feed, /projects, /turns (omitting actor_id), /inbox, and sanitizeRestrictedErrorBody', () => {
+    // 1. /api/v1/mobile/feed
+    const rawFeed = {
+      schema: MOBILE_FEED_SCHEMA,
+      host_id: 'host-1',
+      project_id: 'proj-a',
+      dispatch_state: 'awaiting_owner',
+      inbox_revision: 5,
+      pending_approvals: [
+        { id: 'help-1', kind: 'help_request', title: 'Secret help', summary: 'Secret question', status: 'open', expected_revision: 5, created_at: 100 },
+        { id: 'turn-1', kind: 'turn_approval', title: 'Secret prompt', summary: 'Secret code', status: 'awaiting_approval', approval_digest: 'sha256:secret', created_at: 200 },
+      ],
+      active_tasks: [
+        { id: 'turn-2', title: 'Deploy prod secrets', stage: 'work', status: 'running' },
+      ],
+      latest_cursor: 'ep-1:5',
+      resolved_help_ids: ['help-0'],
+      extra_sensitive: 'must-strip',
+    };
+    const feedProj = projectResponseForViewer('/api/v1/mobile/feed', rawFeed);
+    expect(feedProj).toEqual({
+      ok: true,
+      body: {
+        schema: MOBILE_FEED_SCHEMA,
+        host_id: 'host-1',
+        project_id: 'proj-a',
+        dispatch_state: 'awaiting_owner',
+        inbox_revision: 5,
+        pending_approvals: [
+          { id: 'help-1', kind: 'help_request', title: '待处理求助（访客只读摘要）', summary: '', status: 'open', expected_revision: 5, created_at: 100 },
+          { id: 'turn-1', kind: 'turn_approval', title: '待审批回合（访客只读摘要）', summary: '', status: 'awaiting_approval', created_at: 200 },
+        ],
+        active_tasks: [
+          { id: 'turn-2', title: '进行中任务（访客只读摘要）', stage: 'work', status: 'running' },
+        ],
+        latest_cursor: 'ep-1:5',
+        resolved_help_ids: ['help-0'],
+        viewer: true,
+        redacted: true,
+      },
+    });
+    expect(projectResponseForViewer('/api/v1/mobile/feed', { malformed: true }).ok).toBe(false);
+
+    // 2. /api/v1/projects (synodx-projects-list/2 initial/narrowed/replaced/empty + legacy flat)
+    const rawCoreProjects = {
+      ok: true,
+      schema: 'synodx-projects-list/2',
+      revision: 9,
+      generated_at: '2026-12-28T00:00:00Z',
+      project_scope: { mode: 'all', project_ids: ['proj-a', 'proj-b'], restricted: false },
+      viewer_redacted: false,
+      data: {
+        projects: [
+          { project_id: 'proj-a', display_name: 'Alpha', mode: 'active', healthy: true, is_primary: true, target_root: '/secret/a', config_path: '/secret/a/cfg.toml' },
+          { project_id: 'proj-b', display_name: 'Beta', mode: 'observe', healthy: true, is_primary: false, target_root: '/secret/b', config_path: '/secret/b/cfg.toml' },
+        ],
+        total: 2,
+        active_project_id: 'proj-a',
+      },
+      empty_state: null,
+    };
+    const scopedOwner = filterProjectsResponseForScope(rawCoreProjects, ['proj-b'], false);
+    expect(scopedOwner).toEqual({
+      ok: true,
+      body: {
+        ok: true,
+        schema: 'synodx-projects-list/2',
+        revision: 9,
+        generated_at: '2026-12-28T00:00:00Z',
+        project_scope: { mode: 'all', project_ids: ['proj-b'], restricted: true },
+        viewer_redacted: false,
+        data: {
+          projects: [
+            { project_id: 'proj-b', display_name: 'Beta', mode: 'observe', healthy: true, is_primary: false, target_root: '/secret/b', config_path: '/secret/b/cfg.toml' },
+          ],
+          total: 1,
+          active_project_id: 'proj-b',
+        },
+        empty_state: null,
+      },
+    });
+    const scopedViewer = filterProjectsResponseForScope(rawCoreProjects, ['proj-b'], true);
+    expect(scopedViewer.ok).toBe(true);
+    if (scopedViewer.ok) {
+      expect(scopedViewer.body.viewer_redacted).toBe(true);
+      expect((scopedViewer.body.data as { projects: unknown[] }).projects).toEqual([
+        { project_id: 'proj-b', display_name: 'Beta', mode: 'observe', healthy: true, is_primary: false, target_root: null, config_path: null },
+      ]);
+    }
+    const emptyIntersect = filterProjectsResponseForScope(rawCoreProjects, ['proj-z'], false);
+    expect(emptyIntersect.ok).toBe(true);
+    if (emptyIntersect.ok) {
+      expect(emptyIntersect.body.empty_state).toEqual({ code: 'no_visible_projects' });
+      expect((emptyIntersect.body.data as { active_project_id: unknown; total: number })).toMatchObject({
+        active_project_id: null, total: 0,
+      });
+    }
+    const legacyFlat = filterProjectsResponseForScope(
+      { projects: [{ project_id: 'proj-a', target_root: '/secret' }, { project_id: 'proj-b', target_root: '/b' }] },
+      ['proj-a'],
+      true,
+    );
+    expect(legacyFlat).toEqual({
+      ok: true,
+      body: {
+        projects: [{
+          project_id: 'proj-a', display_name: 'proj-a', mode: 'observe',
+          healthy: false, is_primary: false, target_root: null, config_path: null,
+        }],
+        viewer_redacted: true,
+      },
+    });
+    expect(filterProjectsResponseForScope({ bad: true }, ['proj-a'], false).ok).toBe(false);
+
+    // 3. /api/v1/turns (exact Core parity AFTER intentional omission of non-null owner actor_id)
+    const rawTurns = {
+      turns: [{
+        turn_id: 't-1', project_id: 'proj-a', status: 'completed', mode: 'ask',
+        created_at: 100, duration_ms: 42, exit_code: 0,
+        prompt: 'TOP SECRET PROMPT', reply_text: 'TOP SECRET REPLY', actor_id: 'owner-secret-id',
+      }],
+      pending_approvals: [{
+        turn_id: 't-2', project_id: 'proj-a', status: 'awaiting_approval', mode: 'work',
+        approval_required: true, prompt: 'SECRET APPROVAL', approval_digest: 'sha256:secret',
+      }],
+      total_turns: 2,
+      has_more: false,
+      actor_id: 'owner-secret-actor',
+      actor_verifiable: true,
+      has_unreadable_turns: false,
+      key_lookup: {
+        k1: { turn_id: 't-1', project_id: 'proj-a', status: 'completed', prompt: 'SECRET' },
+        k2: null,
+        k3: 'unverifiable',
+      },
+      key_lookup_truncated: false,
+      bridge: {
+        running: true, active_turn_id: 't-2', processed_count: 7, executors_configured: true,
+        cwd: '/secret/path', pid: 99999, token: 'Bearer secret',
+      },
+    };
+    const turnsProj = projectResponseForViewer('/api/v1/turns', rawTurns);
+    expect(turnsProj.ok).toBe(true);
+    if (turnsProj.ok) {
+      expect('actor_id' in turnsProj.body).toBe(false);
+      expect(turnsProj.body).toEqual({
+        turns: [{
+          turn_id: 't-1', project_id: 'proj-a', status: 'completed', mode: 'ask',
+          created_at: 100, duration_ms: 42, exit_code: 0, redacted: true,
+        }],
+        pending_approvals: [{
+          turn_id: 't-2', project_id: 'proj-a', status: 'awaiting_approval', mode: 'work',
+          approval_required: true, redacted: true,
+        }],
+        total_turns: 2,
+        has_more: false,
+        actor_verifiable: true,
+        has_unreadable_turns: false,
+        key_lookup: {
+          k1: { turn_id: 't-1', project_id: 'proj-a', status: 'completed', redacted: true },
+          k2: null,
+          k3: 'unverifiable',
+        },
+        key_lookup_truncated: false,
+        bridge: { running: true, active_turn_id: 't-2', processed_count: 7, executors_configured: true },
+        viewer: true,
+        redacted: true,
+      });
+    }
+    expect(projectResponseForViewer('/api/v1/turns', { ...rawTurns, key_lookup: { bad: 'secret-string' } }).ok).toBe(false);
+
+    // 4. /api/v1/inbox strict Bridge subset
+    const inboxProj = projectResponseForViewer('/api/v1/inbox', {
+      project_id: 'proj-a',
+      dispatch_state: 'awaiting_owner',
+      inbox_revision: 3,
+      help_requests: [{ help_id: 'h-1', project_id: 'proj-a', status: 'open', title: 'Secret', question: 'Secret Q', created_at: 10 }],
+      secret_internal: 'strip-me',
+    });
+    expect(inboxProj).toEqual({
+      ok: true,
+      body: {
+        project_id: 'proj-a',
+        dispatch_state: 'awaiting_owner',
+        inbox_revision: 3,
+        help_requests: [{
+          help_id: 'h-1', project_id: 'proj-a', status: 'open',
+          title: '待处理求助（访客只读摘要）', question: '', created_at: 10, redacted: true,
+        }],
+        viewer: true,
+        redacted: true,
+      },
+    });
+
+    // 5. sanitizeRestrictedErrorBody
+    expect(sanitizeRestrictedErrorBody(403, { error: 'project_access_denied', detail: '/secret/root', stack: 'trace' }))
+      .toEqual({ error: 'project_access_denied' });
+    expect(sanitizeRestrictedErrorBody(500, { error: { code: 'internal_fail', message: 'secret' } }))
+      .toEqual({ error: 'internal_fail' });
+    expect(sanitizeRestrictedErrorBody(500, { raw: '<html>secret</html>' }))
+      .toEqual({ error: 'http_500' });
+  });
+
+  it('enforces verified scope provenance in localClient and mobileFeedAdapter (fail-closed on unscoped /inbox & mismatched items)', async () => {
+    let inboxBody: Record<string, unknown> = {
+      dispatch_state: 'awaiting_owner', inbox_revision: 2, help_requests: [{ help_id: 'h1', status: 'open' }],
+    };
+    let turnsBody: Record<string, unknown> = {
+      turns: [{ turn_id: 't1', project_id: 'proj-a', status: 'running', mode: 'ask' }],
+      pending_approvals: [],
+      total_turns: 1,
+      has_more: false,
+    };
+    let feedStatus = 200;
+    let feedBody: Record<string, unknown> = {
+      schema: MOBILE_FEED_SCHEMA, host_id: 'h1', project_id: 'proj-a',
+      dispatch_state: 'idle', inbox_revision: 2, pending_approvals: [], active_tasks: [], latest_cursor: 'ep:2',
+    };
+    const core = await startMockCore((req, res) => {
+      res.writeHead(req.url?.startsWith('/api/v1/mobile/feed') ? feedStatus : 200, { 'Content-Type': 'application/json' });
+      if (req.url?.startsWith('/api/v1/mobile/feed')) res.end(JSON.stringify(feedBody));
+      else if (req.url?.startsWith('/api/v1/inbox')) res.end(JSON.stringify(inboxBody));
+      else if (req.url?.startsWith('/api/v1/turns')) res.end(JSON.stringify(turnsBody));
+      else res.end('{}');
+      return true;
+    });
+    cleanups.push(() => new Promise<void>((r) => core.server.close(() => r())));
+    const client = new LoopbackSynodxClient(core.url, { hostId: 'h1' });
+
+    // Native /mobile/feed matching scope succeeds (even when supplementary /inbox is unscoped -> simply skips resolved_help_ids)
+    const okFeed = await client.executeRpc(
+      { schema: RPC_SCHEMA, kind: 'req', req_id: 'p1', method: 'GET', path: '/api/v1/mobile/feed', query: { project: 'proj-a' } },
+      'tok', { requiredProjectScope: 'proj-a' },
+    );
+    expect(okFeed.status).toBe(200);
+
+    // Native /mobile/feed mismatched project_id -> 403 project_scope_forbidden
+    feedBody = { ...feedBody, project_id: 'proj-b' };
+    expect(await client.executeRpc(
+      { schema: RPC_SCHEMA, kind: 'req', req_id: 'p2', method: 'GET', path: '/api/v1/mobile/feed', query: { project: 'proj-a' } },
+      'tok', { requiredProjectScope: 'proj-a' },
+    )).toMatchObject({ status: 403, body: { error: 'project_scope_forbidden' } });
+
+    // Direct /inbox without project_id (real Core behavior) -> fail-closed 403 for restricted device!
+    expect(await client.executeRpc(
+      { schema: RPC_SCHEMA, kind: 'req', req_id: 'p3', method: 'GET', path: '/api/v1/inbox', query: { project: 'proj-a' } },
+      'tok', { requiredProjectScope: 'proj-a' },
+    )).toMatchObject({ status: 403, body: { error: 'project_scope_forbidden' } });
+
+    // 404-fallback aggregate feed without inbox.project_id -> fail-closed 403!
+    feedStatus = 404;
+    expect(await client.executeRpc(
+      { schema: RPC_SCHEMA, kind: 'req', req_id: 'p4', method: 'GET', path: '/api/v1/mobile/feed', query: { project: 'proj-a' } },
+      'tok', { requiredProjectScope: 'proj-a' },
+    )).toMatchObject({ status: 403, body: { error: 'project_scope_forbidden' } });
+
+    // When inbox emits matching project_id, both direct /inbox and 404-fallback succeed!
+    inboxBody = { ...inboxBody, project_id: 'proj-a' };
+    expect((await client.executeRpc(
+      { schema: RPC_SCHEMA, kind: 'req', req_id: 'p5', method: 'GET', path: '/api/v1/inbox', query: { project: 'proj-a' } },
+      'tok', { requiredProjectScope: 'proj-a' },
+    )).status).toBe(200);
+    expect((await client.executeRpc(
+      { schema: RPC_SCHEMA, kind: 'req', req_id: 'p6', method: 'GET', path: '/api/v1/mobile/feed', query: { project: 'proj-a' } },
+      'tok', { requiredProjectScope: 'proj-a' },
+    )).status).toBe(200);
+
+    // Direct /turns: missing item.project_id -> fail-closed 403; matching item.project_id -> 200
+    expect((await client.executeRpc(
+      { schema: RPC_SCHEMA, kind: 'req', req_id: 'p7', method: 'GET', path: '/api/v1/turns', query: { project: 'proj-a' } },
+      'tok', { requiredProjectScope: 'proj-a' },
+    )).status).toBe(200);
+    turnsBody = { ...turnsBody, turns: [{ turn_id: 't1', status: 'running' }] };
+    expect(await client.executeRpc(
+      { schema: RPC_SCHEMA, kind: 'req', req_id: 'p8', method: 'GET', path: '/api/v1/turns', query: { project: 'proj-a' } },
+      'tok', { requiredProjectScope: 'proj-a' },
+    )).toMatchObject({ status: 403, body: { error: 'project_scope_forbidden' } });
+  });
+
+  it('supports /remote/session, /remote/ticket/renew, Phase A->Dispatch->C mid-flight downgrade/scope/token changes, and access_updated', async () => {
+    const dir = makeDir();
+    const relay = createBlindRelayServer({ hostSecret: HOST_SECRET, ticketSecret: TICKET_SECRET });
+    const bound = await relay.listen(0, '127.0.0.1');
+    cleanups.push(() => relay.close());
+    const core = await startMockCore((req, res) => {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      if (req.url?.startsWith('/api/v1/projects')) {
+        res.end(JSON.stringify({
+          ok: true,
+          schema: 'synodx-projects-list/2',
+          revision: 1,
+          project_scope: { mode: 'all', project_ids: ['proj-a', 'proj-b'], restricted: false },
+          viewer_redacted: false,
+          data: {
+            projects: [
+              { project_id: 'proj-a', display_name: 'A', mode: 'active', healthy: true, is_primary: true, target_root: '/a', config_path: '/a.toml' },
+              { project_id: 'proj-b', display_name: 'B', mode: 'active', healthy: true, is_primary: false, target_root: '/b', config_path: '/b.toml' },
+            ],
+            total: 2,
+            active_project_id: 'proj-a',
+          },
+          empty_state: null,
+        }));
+        return true;
+      }
+      if (req.url?.startsWith('/api/v1/mobile/feed')) {
+        res.end(JSON.stringify({
+          schema: MOBILE_FEED_SCHEMA, host_id: 'host-e2e', project_id: 'proj-a',
+          dispatch_state: 'awaiting_owner', inbox_revision: 1,
+          pending_approvals: [{ id: 'h1', kind: 'help_request', title: 'Secret', summary: 'Sensitive', status: 'open', expected_revision: 1 }],
+          active_tasks: [], latest_cursor: 'ep:1',
+        }));
+        return true;
+      }
+      res.end(JSON.stringify({ ok: true }));
+      return true;
+    });
+    cleanups.push(() => new Promise<void>((r) => core.server.close(() => r())));
+
+    const store = await HostBridgeStore.open(dir, 'host-e2e');
+    const keys = await generateX25519KeyPair();
+    store.registerDevice({
+      deviceId: 'dev-m', deviceToken: 'tok-v1', clientPublicKey: keys.publicKey,
+      role: 'owner', allowedProjects: ['proj-a', 'proj-b'],
+    });
+    let phaseCHook: ((rpc: RpcRequestEnvelope) => Promise<void>) | undefined;
+    const bridge = new HostOutboundBridge({
+      relayWsUrl: bound.wsUrl,
+      relayHostSecret: HOST_SECRET,
+      relayTicketSecret: TICKET_SECRET,
+      localSynodxUrl: core.url,
+      store,
+      beforePhaseCHook: async (rpc) => { await phaseCHook?.(rpc); },
+    });
+    cleanups.push(() => bridge.stop());
+    await bridge.start();
+
+    const client = await connectE2eeClient(bound.wsUrl, store, 'dev-m', 'owner', keys);
+    cleanups.push(() => { if (client.ws.readyState !== WebSocket.CLOSED) client.ws.terminate(); });
+
+    // 1. GET /api/v1/remote/session
+    const sess = await sendRpc(client.ws, client.session, client.collector, {
+      schema: RPC_SCHEMA, kind: 'req', req_id: 's1', method: 'GET', path: REMOTE_SESSION_PATH,
+    });
+    expect(sess.status).toBe(200);
+    expect(sess.body as RemoteSessionInfoResponse).toMatchObject({
+      ok: true, host_id: 'host-e2e', device_id: 'dev-m', role: 'owner',
+      allowed_projects: ['proj-a', 'proj-b'], key_epoch: 1, host_key_epoch: 1, ticket_renewal_enabled: true,
+    });
+
+    // 2. POST /api/v1/remote/ticket/renew (strict 400 on bad TTL + valid 200)
+    expect(await sendRpc(client.ws, client.session, client.collector, {
+      schema: RPC_SCHEMA, kind: 'req', req_id: 'r-bad', method: 'POST',
+      path: REMOTE_TICKET_RENEW_PATH, body: { requested_ttl_sec: 10 },
+    })).toMatchObject({ status: 400, body: { error: 'invalid_requested_ttl_sec' } });
+
+    const renewed = await sendRpc(client.ws, client.session, client.collector, {
+      schema: RPC_SCHEMA, kind: 'req', req_id: 'r-ok', method: 'POST',
+      path: REMOTE_TICKET_RENEW_PATH, body: { requested_ttl_sec: 3600 },
+    });
+    expect(renewed.status).toBe(200);
+    const renewBody = renewed.body as RemoteTicketRenewResponse;
+    expect(renewBody).toMatchObject({
+      ok: true, host_id: 'host-e2e', device_id: 'dev-m', role: 'owner',
+      allowed_projects: ['proj-a', 'proj-b'], key_epoch: 1, issued_ttl_sec: 3600,
+    });
+    const verifiedTicket = await verifyRelayTicket(TICKET_SECRET, renewBody.relay_ticket);
+    expect(verifiedTicket.key_epoch).toBe(1);
+    expect(verifiedTicket.iat).toBeTypeOf('number');
+
+    // 3. Deny-by-default unknown route -> 403 rpc_route_not_allowed
+    expect(await sendRpc(client.ws, client.session, client.collector, {
+      schema: RPC_SCHEMA, kind: 'req', req_id: 'unk', method: 'GET', path: '/api/v1/admin/secret',
+    })).toMatchObject({ status: 403, body: { error: 'rpc_route_not_allowed' } });
+
+    // 4. Mid-flight Phase C: allowedProjects narrowed from [proj-a, proj-b] -> [proj-b] during GET /projects
+    phaseCHook = async () => {
+      phaseCHook = undefined;
+      await store.updateDeviceAccessAsync('dev-m', { allowedProjects: ['proj-b'] });
+    };
+    const projRes = await sendRpc(client.ws, client.session, client.collector, {
+      schema: RPC_SCHEMA, kind: 'req', req_id: 'proj-narrow', method: 'GET', path: '/api/v1/projects',
+    });
+    expect(projRes.status).toBe(200);
+    expect((projRes.body as { data: { projects: Array<{ project_id: string }> } }).data.projects.map((p) => p.project_id))
+      .toEqual(['proj-b']);
+    const accessEvt = await client.collector.next();
+    expect(accessEvt.event_type).toBe('access_updated');
+    expect(accessEvt.payload as unknown as AccessUpdatedEventPayload).toMatchObject({
+      role: 'owner', allowed_projects: ['proj-b'],
+    });
+
+    // 5. Mid-flight Phase C: owner -> viewer downgrade during GET /mobile/feed (after restoring proj-a)
+    await store.updateDeviceAccessAsync('dev-m', { allowedProjects: ['proj-a'] });
+    phaseCHook = async () => {
+      phaseCHook = undefined;
+      await store.updateDeviceAccessAsync('dev-m', { role: 'viewer' });
+    };
+    const feedRes = await sendRpc(client.ws, client.session, client.collector, {
+      schema: RPC_SCHEMA, kind: 'req', req_id: 'feed-dg', method: 'GET',
+      path: '/api/v1/mobile/feed', query: { project: 'proj-a' },
+    });
+    expect(feedRes.status).toBe(200);
+    expect(feedRes.body).toMatchObject({ viewer: true, redacted: true });
+    expect((feedRes.body as { pending_approvals: Array<{ summary: string }> }).pending_approvals[0]?.summary).toBe('');
+
+    // 6. Mid-flight Phase C: deviceToken change -> 409 on Core RPC, regeneration on /remote/session
+    await store.updateDeviceAccessAsync('dev-m', { role: 'owner' });
+    phaseCHook = async () => {
+      phaseCHook = undefined;
+      await store.updateDeviceAccessAsync('dev-m', { deviceToken: 'tok-v2' });
+    };
+    const tokChangedRes = await sendRpc(client.ws, client.session, client.collector, {
+      schema: RPC_SCHEMA, kind: 'req', req_id: 'tok-chg', method: 'GET',
+      path: '/api/v1/mobile/feed', query: { project: 'proj-a' },
+    });
+    expect(tokChangedRes).toMatchObject({ status: 409, body: { error: 'device_credential_rotated_retry' } });
+
+    // /remote/session regenerates on mid-flight role change
+    phaseCHook = async () => {
+      phaseCHook = undefined;
+      await store.updateDeviceAccessAsync('dev-m', { role: 'operator' });
+    };
+    const regenSess = await sendRpc(client.ws, client.session, client.collector, {
+      schema: RPC_SCHEMA, kind: 'req', req_id: 'sess-regen', method: 'GET', path: REMOTE_SESSION_PATH,
+    });
+    expect(regenSess.status).toBe(200);
+    expect(regenSess.body).toMatchObject({ role: 'operator', ok: true });
+  });
+
+  it('scopes SSE/event fan-out and WebPush subscriptions by allowedProjects and purges pendingWebPushPurges', async () => {
+    const dir = makeDir();
+    const relay = createBlindRelayServer({ hostSecret: HOST_SECRET, ticketSecret: TICKET_SECRET });
+    const bound = await relay.listen(0, '127.0.0.1');
+    cleanups.push(() => relay.close());
+    const store = await HostBridgeStore.open(dir, 'host-scope');
+    const keysA = await generateX25519KeyPair();
+    const keysB = await generateX25519KeyPair();
+    const keysAll = await generateX25519KeyPair();
+    store.registerDevice({ deviceId: 'dev-a', deviceToken: 'tok-a', clientPublicKey: keysA.publicKey, role: 'operator', allowedProjects: ['proj-a'] });
+    store.registerDevice({ deviceId: 'dev-b', deviceToken: 'tok-b', clientPublicKey: keysB.publicKey, role: 'viewer', allowedProjects: ['proj-b'] });
+    store.registerDevice({ deviceId: 'dev-all', deviceToken: 'tok-all', clientPublicKey: keysAll.publicKey, role: 'owner' });
+
+    const coordinator = new WebPushSubscriptionCoordinator(dir);
+    const monitor = new AuthoritativeHostStateMonitor({
+      stateFilePath: store.stateFilePath, expectedHostId: 'host-scope', initialState: store.snapshot(),
+    });
+    const readAuth = () => monitor.read();
+    const ua = makeUaKeys();
+    await coordinator.upsertSubscription(
+      { deviceId: 'dev-a', clientPublicKey: keysA.publicKey, keyEpoch: 1 },
+      { endpoint: 'http://127.0.0.1/push/a', keys: ua },
+      readAuth,
+    );
+    await coordinator.upsertSubscription(
+      { deviceId: 'dev-b', clientPublicKey: keysB.publicKey, keyEpoch: 1 },
+      { endpoint: 'http://127.0.0.1/push/b', keys: ua },
+      readAuth,
+    );
+    await coordinator.upsertSubscription(
+      { deviceId: 'dev-all', clientPublicKey: keysAll.publicKey, keyEpoch: 1 },
+      { endpoint: 'http://127.0.0.1/push/all', keys: ua },
+      readAuth,
+    );
+
+    // WebPush scope filtering: missing scope_project_id -> ONLY unrestricted device!
+    const unscopedSubs = await coordinator.listActiveSubscriptions(readAuth, {
+      severity: 'action_required', project_id: 'unknown-project', title: 'T', summary: 'S',
+      action_kind: 'help_request', target_id: 'h1', deep_link_fragment: '#/approvals/h1',
+    });
+    expect(unscopedSubs.map((s) => s.deviceId)).toEqual(['dev-all']);
+
+    // Scoped to proj-a -> dev-a + dev-all (NOT dev-b)
+    const scopedASubs = await coordinator.listActiveSubscriptions(readAuth, {
+      severity: 'action_required', project_id: 'proj-a', scope_project_id: 'proj-a', title: 'T', summary: 'S',
+      action_kind: 'help_request', target_id: 'h1', deep_link_fragment: '#/approvals/h1',
+    });
+    expect(scopedASubs.map((s) => s.deviceId).sort()).toEqual(['dev-a', 'dev-all']);
+
+    // Rotate dev-a -> records pendingWebPushPurges['dev-a'] = 1 -> reconcilePendingPurges removes epoch-1 sub & clears pending map
+    await store.rotateDeviceKeyEpochAsync('dev-a');
+    expect(store.pendingWebPushPurges['dev-a']).toBe(1);
+    const purged = await coordinator.reconcilePendingPurges(store, readAuth);
+    expect(purged).toEqual({ purged: 1, cleared: 1, pending: 0, failed: 0 });
+    expect(store.pendingWebPushPurges['dev-a']).toBeUndefined();
+
+    // Realtime broadcastEvent scoping & viewer redaction
+    const bridge = new HostOutboundBridge({
+      relayWsUrl: bound.wsUrl, relayHostSecret: HOST_SECRET, localSynodxUrl: 'http://127.0.0.1:8765', store,
+    });
+    cleanups.push(() => bridge.stop());
+    await bridge.start();
+    const clientB = await connectE2eeClient(bound.wsUrl, store, 'dev-b', 'viewer', keysB);
+    const clientAll = await connectE2eeClient(bound.wsUrl, store, 'dev-all', 'owner', keysAll);
+    cleanups.push(() => { clientB.ws.terminate(); clientAll.ws.terminate(); });
+
+    // Unscoped event -> dev-all receives, restricted dev-b does NOT
+    const allEvtP = clientAll.collector.next();
+    await bridge.broadcastEvent({ cursor_id: 'c1', event_type: 'delta', state_revision: '1', payload: { secret: 'x' } });
+    expect((await allEvtP).cursor_id).toBe('c1');
+    await new Promise((r) => setTimeout(r, 40));
+    expect(clientB.collector.drain()).toHaveLength(0);
+
+    // Event scoped to proj-b -> viewer dev-b receives with redacted payload
+    const bEvtP = clientB.collector.next();
+    await bridge.broadcastEvent(
+      { cursor_id: 'c2', event_type: 'turn_awaiting_approval', state_revision: '2', payload: { project_id: 'proj-b', prompt: 'SECRET' } },
+      undefined,
+      { scopeProjectId: 'proj-b' },
+    );
+    const bEvt = await bEvtP;
+    expect(bEvt.payload).toEqual({ project_id: 'proj-b', redacted: true });
+  });
+
+  it('CLI commands support pair --allowed-projects, update-device, rotate-host-key (+rotation_proof & preflight abort), and rotate-device-key (+preflight abort)', async () => {
+    const dir = makeDir();
+    const devKeys = await generateX25519KeyPair();
+    const devKeys2 = await generateX25519KeyPair();
+    const env: NodeJS.ProcessEnv = {
+      BRIDGE_STATE_DIR: dir,
+      RELAY_WS_URL: 'wss://relay.example.test/ws',
+      PWA_BASE_URL: 'https://pwa.example.test/app',
+      RELAY_TICKET_SECRET: TICKET_SECRET,
+      SYNODX_DEVICE_TOKEN: 'tok-cli-1',
+    };
+
+    // 1. pair --allowed-projects
+    const pairRes = await runBridgeCliCommand([
+      'pair', '--device-id', 'dev-cli', '--client-pubkey', devKeys.publicKey,
+      '--role', 'operator', '--allowed-projects', 'proj-b,proj-a', '--state-dir', dir, '--host-id', 'host-cli',
+    ], env);
+    expect(pairRes.exitCode).toBe(0);
+    const pairOut = JSON.parse(pairRes.stdout) as Record<string, unknown>;
+    expect(pairOut).toMatchObject({
+      ok: true, host_id: 'host-cli', device_id: 'dev-cli', role: 'operator',
+      allowed_projects: ['proj-a', 'proj-b'], key_epoch: 1, host_key_epoch: 1,
+    });
+
+    // 2. update-device (--role, --allowed-projects, --clear-allowed-projects, conflict rejection)
+    const badConflict = await runBridgeCliCommand([
+      'update-device', '--device-id', 'dev-cli', '--allowed-projects', 'proj-a', '--clear-allowed-projects', '--state-dir', dir,
+    ], env);
+    expect(badConflict.exitCode).toBe(1);
+    const upd1 = await runBridgeCliCommand([
+      'update-device', '--device-id', 'dev-cli', '--role', 'viewer', '--allowed-projects', 'proj-a', '--state-dir', dir,
+    ], env);
+    expect(upd1.exitCode).toBe(0);
+    expect(JSON.parse(upd1.stdout)).toMatchObject({ ok: true, role: 'viewer', allowed_projects: ['proj-a'], changed: true });
+
+    const upd2 = await runBridgeCliCommand([
+      'update-device', '--device-id', 'dev-cli', '--clear-allowed-projects', '--state-dir', dir,
+    ], env);
+    expect(upd2.exitCode).toBe(0);
+    expect(JSON.parse(upd2.stdout)).toMatchObject({ ok: true, allowed_projects: null, changed: true });
+
+    // 3. rotate-host-key preflight failure BEFORE commit leaves bridge-state.json untouched!
+    const stateFile = path.join(dir, 'bridge-state.json');
+    const bytesBeforeFail = readFileSync(stateFile, 'utf-8');
+    const failHostRot = await runBridgeCliCommand(['rotate-host-key', '--state-dir', dir], {
+      ...env, RELAY_TICKET_SECRET: 'short',
+    });
+    expect(failHostRot.exitCode).toBe(1);
+    expect(readFileSync(stateFile, 'utf-8')).toBe(bytesBeforeFail);
+
+    // 4. rotate-host-key keep-devices emits verified rotation_proof + bumps hostKeyEpoch & device keyEpoch!
+    const rotHost = await runBridgeCliCommand(['rotate-host-key', '--state-dir', dir], env);
+    expect(rotHost.exitCode).toBe(0);
+    const rotHostOut = JSON.parse(rotHost.stdout) as {
+      ok: boolean; previous_host_pubkey: string; host_pubkey: string;
+      previous_host_key_epoch: number; host_key_epoch: number;
+      rotated_devices: string[]; bundles: Array<{ device_id: string; key_epoch: number; pairing_fragment: string }>;
+    };
+    expect(rotHostOut.ok).toBe(true);
+    expect(rotHostOut.previous_host_key_epoch).toBe(1);
+    expect(rotHostOut.host_key_epoch).toBe(2);
+    expect(rotHostOut.rotated_devices).toEqual(['dev-cli']);
+    expect(rotHostOut.bundles).toHaveLength(1);
+    const parsedRotBundle = parsePairingInput(rotHostOut.bundles[0]!.pairing_fragment);
+    expect(parsedRotBundle.ok).toBe(true);
+    if (parsedRotBundle.ok) {
+      expect(await verifyHostRotationProof({
+        clientPrivateKeyPkcs8: devKeys.privateKeyPkcs8,
+        previousHostPubkey: rotHostOut.previous_host_pubkey,
+        bundle: parsedRotBundle.bundle,
+      })).toBe(true);
+    }
+
+    // 5. rotate-device-key preflight failure BEFORE commit leaves bridge-state.json untouched!
+    const bytesBeforeDevRot = readFileSync(stateFile, 'utf-8');
+    const failDevRot = await runBridgeCliCommand([
+      'rotate-device-key', '--device-id', 'dev-cli', '--relay-ws-url', 'http://bad-scheme', '--state-dir', dir,
+    ], env);
+    expect(failDevRot.exitCode).toBe(1);
+    expect(readFileSync(stateFile, 'utf-8')).toBe(bytesBeforeDevRot);
+
+    // 6. rotate-device-key epoch_advance & client_key_replace
+    const advRes = await runBridgeCliCommand([
+      'rotate-device-key', '--device-id', 'dev-cli', '--state-dir', dir,
+    ], env);
+    expect(advRes.exitCode).toBe(0);
+    expect(JSON.parse(advRes.stdout)).toMatchObject({
+      ok: true, mode: 'epoch_advance', previous_key_epoch: 2, key_epoch: 3,
+    });
+
+    const repRes = await runBridgeCliCommand([
+      'rotate-device-key', '--device-id', 'dev-cli', '--client-pubkey', devKeys2.publicKey, '--state-dir', dir,
+    ], env);
+    expect(repRes.exitCode).toBe(0);
+    expect(JSON.parse(repRes.stdout)).toMatchObject({
+      ok: true, mode: 'client_key_replace', previous_key_epoch: 3, key_epoch: 4, client_pubkey: devKeys2.publicKey,
+    });
+
+    // 7. rotate-host-key --revoke-all requires no RELAY_TICKET_SECRET and revokes all devices
+    const revokeAllRes = await runBridgeCliCommand([
+      'rotate-host-key', '--revoke-all', '--state-dir', dir,
+    ], { BRIDGE_STATE_DIR: dir });
+    expect(revokeAllRes.exitCode).toBe(0);
+    expect(JSON.parse(revokeAllRes.stdout)).toMatchObject({
+      ok: true, host_key_epoch: 3, revoked_all: true, revoked_devices: ['dev-cli'], bundles: [],
+    });
+  });
+
+  it('WeComCallbackHandler survives host key rotation via AuthoritativeHostStateMonitor and enforces allowedProjects', async () => {
+    const dir = makeDir();
+    const store = await HostBridgeStore.open(dir, 'host-wc-rot');
+    const devKeys = await generateX25519KeyPair();
+    store.registerDevice({
+      deviceId: 'dev-wc', deviceToken: 'tok-wc', clientPublicKey: devKeys.publicKey,
+      role: 'owner', allowedProjects: ['proj-allowed'],
+    });
+    const token = 'wecom-token-s7';
+    const aesKey = Buffer.alloc(32, 7).toString('base64').replace(/=+$/, '');
+    const corpId = 'ww-s7-corp';
+    const rpcs: RpcRequestEnvelope[] = [];
+    const handler = new WeComCallbackHandler({
+      token,
+      encodingAesKey: aesKey,
+      corpId,
+      hostId: 'host-wc-rot',
+      hostPublicKey: store.hostPublicKey,
+      stateFilePath: store.stateFilePath,
+      localClient: {
+        async executeRpc(req) {
+          rpcs.push(req);
+          return { schema: RPC_SCHEMA, kind: 'res', req_id: req.req_id, status: 200, body: { ok: true } };
+        },
+      },
+      bindings: [{ userId: 'u-wc', deviceId: 'dev-wc', role: 'owner' }],
+      nowMs: () => 1_700_000_000_000,
+    });
+
+    // Rotate host key BEFORE any callback arrives -> monitor accepts hostKeyEpoch 2!
+    await store.rotateHostKeyAsync();
+
+    const buildReq = (eventId: string, projectId: string): WeComCallbackReqFrame => {
+      const eventKey = encodeWeComActionKey({
+        hostId: 'host-wc-rot', projectId, targetId: 'h-1', decision: 'approve', expectedRevision: 1,
+      });
+      const xml = `<xml><ToUserName><![CDATA[${corpId}]]></ToUserName><FromUserName><![CDATA[u-wc]]></FromUserName><CreateTime>1700000000</CreateTime><MsgType><![CDATA[event]]></MsgType><Event><![CDATA[template_card_event]]></Event><EventKey><![CDATA[${eventKey}]]></EventKey><TaskId><![CDATA[${eventId}]]></TaskId><AgentID>1000002</AgentID></xml>`;
+      const encrypted = encryptWeComMessage(aesKey, corpId, xml);
+      const msgSignature = createHash('sha1').update([token, '1700000000', 'n1', encrypted].sort().join(''), 'utf8').digest('hex');
+      return {
+        type: 'wecom_callback_req',
+        callback_id: `cb-${eventId}`,
+        remaining_ms: 2000,
+        method: 'POST',
+        query: { msg_signature: msgSignature, timestamp: '1700000000', nonce: 'n1' },
+        raw_body: `<xml><Encrypt><![CDATA[${encrypted}]]></Encrypt></xml>`,
+      };
+    };
+
+    // Allowed project succeeds AFTER host key rotation
+    const okRes = await handler.handleRequest(buildReq('task-ok', 'proj-allowed'));
+    expect(okRes.status).toBe(200);
+    expect(rpcs).toHaveLength(1);
+
+    // Disallowed project returns 403 forbidden with zero Core RPCs
+    const deniedRes = await handler.handleRequest(buildReq('task-deny', 'proj-other'));
+    expect(deniedRes.status).toBe(403);
+    expect(rpcs).toHaveLength(1);
+  });
+});
+
+
+describe('WP-S7-3 R2 regressions (R2-01..R2-08)', () => {
+  const cleanups: Array<() => Promise<void> | void> = [];
+
+  afterEach(async () => {
+    for (const fn of cleanups.splice(0).reverse()) {
+      await fn();
+    }
+  });
+
+  function makeDir(prefix = 'synodx-s7-r2-'): string {
+    const dir = mkdtempSync(path.join(os.tmpdir(), prefix));
+    cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+    return dir;
+  }
+
+  function makeUaKeys() {
+    const ecdh = createECDH('prime256v1');
+    ecdh.generateKeys();
+    return {
+      p256dh: toBase64Url(ecdh.getPublicKey()),
+      auth: toBase64Url(randomBytes(16)),
+    };
+  }
+
+  async function startMultiSessionFakeRelay() {
+    const wss = new WebSocketServer({ port: 0, host: '127.0.0.1' });
+    await new Promise<void>((r) => wss.once('listening', () => r()));
+    cleanups.push(() => new Promise<void>((r) => wss.close(() => r())));
+    const fromHost: Array<Record<string, unknown>> = [];
+    const waiters: Array<(msg: Record<string, unknown>) => void> = [];
+    const hostSockets: WebSocket[] = [];
+    const sessionWaiters: Array<(ws: WebSocket) => void> = [];
+    wss.on('connection', (ws) => {
+      hostSockets.push(ws);
+      const sw = sessionWaiters.shift();
+      if (sw) sw(ws);
+      ws.send(JSON.stringify({
+        type: 'welcome', role: 'host', host_id: 'host-r2',
+        host_online: true, max_frame_bytes: 262144, server_time: Date.now(),
+      }));
+      ws.on('message', (data) => {
+        const msg = JSON.parse(data.toString('utf-8')) as Record<string, unknown>;
+        if (msg.type === 'ping') return;
+        const w = waiters.shift();
+        if (w) w(msg);
+        else fromHost.push(msg);
+      });
+    });
+    const port = (wss.address() as AddressInfo).port;
+    return {
+      wsUrl: `ws://127.0.0.1:${port}`,
+      waitNextHostSocket: (idx: number): Promise<WebSocket> => {
+        if (hostSockets[idx]) return Promise.resolve(hostSockets[idx]!);
+        return new Promise((resolve) => sessionWaiters.push(resolve));
+      },
+      sendToLatestHost: (frame: Record<string, unknown>) => {
+        hostSockets[hostSockets.length - 1]?.send(JSON.stringify(frame));
+      },
+      closeLatestHost: () => {
+        hostSockets[hostSockets.length - 1]?.close();
+      },
+      nextFromHost: (): Promise<Record<string, unknown>> => {
+        const queued = fromHost.shift();
+        if (queued) return Promise.resolve(queued);
+        return new Promise((resolve) => waiters.push(resolve));
+      },
+      drainFromHost: () => fromHost.splice(0),
+    };
+  }
+
+  it('R2-01: pendingChannelResets clears ONLY on matching reset_id ACK or higher-epoch E2EE frame (never on missing reset_id ACK or re-pair)', async () => {
+    const dir = makeDir();
+    const store = await HostBridgeStore.open(dir, 'host-r2');
+    const keys1 = await generateX25519KeyPair();
+    const keys2 = await generateX25519KeyPair();
+    store.registerDevice({ deviceId: 'dev-1', deviceToken: 'tok-1', clientPublicKey: keys1.publicKey, role: 'owner' });
+    const rot = await store.rotateDeviceKeyEpochAsync('dev-1');
+    const resetId = rot.pendingReset.resetId;
+    expect(store.pendingChannelResets['dev-1']?.resetId).toBe(resetId);
+
+    // Re-pairing dev-1 to epoch 3 MUST NOT delete the pending channel reset!
+    const repaired = await store.registerDeviceAsync({
+      deviceId: 'dev-1', deviceToken: 'tok-2', clientPublicKey: keys2.publicKey, role: 'owner',
+    });
+    expect(repaired.keyEpoch).toBe(3);
+    expect(store.pendingChannelResets['dev-1']?.resetId).toBe(resetId);
+
+    const fakeRelay = await startMultiSessionFakeRelay();
+    const bridge = new HostOutboundBridge({
+      relayWsUrl: fakeRelay.wsUrl,
+      relayHostSecret: HOST_SECRET,
+      localSynodxUrl: 'http://127.0.0.1:8765',
+      store: await HostBridgeStore.openExisting(dir, 'host-r2'),
+    });
+    cleanups.push(() => bridge.stop());
+    await bridge.start();
+    await fakeRelay.waitNextHostSocket(0);
+    expect((await fakeRelay.nextFromHost()).type).toBe('revoke_channel');
+    // Let initial async WebPush purge settle before asserting revision stability on ignored ACKs.
+    await waitFor(() => store.pendingWebPushPurges['dev-1'] === undefined);
+
+    // ACK without reset_id -> MUST NOT clear pending reset or bump revision
+    const revBeforeNoIdAck = store.snapshot().revision!;
+    fakeRelay.sendToLatestHost({ type: 'revoke_channel_ack', host_id: 'host-r2', channel_id: 'dev-1' });
+    await new Promise((r) => setTimeout(r, 40));
+    expect(store.pendingChannelResets['dev-1']?.resetId).toBe(resetId);
+    expect(store.snapshot().revision).toBe(revBeforeNoIdAck);
+
+    // ACK with wrong reset_id -> MUST NOT clear
+    fakeRelay.sendToLatestHost({ type: 'revoke_channel_ack', host_id: 'host-r2', channel_id: 'dev-1', reset_id: 'wrong-id' });
+    await new Promise((r) => setTimeout(r, 40));
+    expect(store.pendingChannelResets['dev-1']?.resetId).toBe(resetId);
+    expect(store.snapshot().revision).toBe(revBeforeNoIdAck);
+
+    // ACK with exact matching reset_id -> clears AND bumps revision!
+    fakeRelay.sendToLatestHost({ type: 'revoke_channel_ack', host_id: 'host-r2', channel_id: 'dev-1', reset_id: resetId });
+    await waitFor(() => store.pendingChannelResets['dev-1'] === undefined);
+    expect(store.snapshot().revision).toBe(revBeforeNoIdAck + 1);
+
+    // Rotate again to epoch 4 -> let WebPush purge settle -> open authenticated epoch-4 E2EE frame -> clears AND bumps revision!
+    await store.rotateDeviceKeyEpochAsync('dev-1');
+    await bridge.reconcileState();
+    await waitFor(() => store.pendingWebPushPurges['dev-1'] === undefined);
+    const revBeforeFrame = store.snapshot().revision!;
+    expect(store.pendingChannelResets['dev-1']?.upToKeyEpoch).toBe(3);
+    const clientE2ee = await deriveE2eeSession({
+      hostId: 'host-r2', channelId: 'dev-1', role: 'client',
+      localPrivateKeyPkcs8: keys2.privateKeyPkcs8, peerPublicKey: store.hostPublicKey, keyEpoch: 4,
+    });
+    fakeRelay.sendToLatestHost((await clientE2ee.seal({
+      schema: RPC_SCHEMA, kind: 'req', req_id: 'r2-01-e4', method: 'GET', path: REMOTE_SESSION_PATH,
+    })) as unknown as Record<string, unknown>);
+    await waitFor(() => store.pendingChannelResets['dev-1'] === undefined);
+    expect(store.snapshot().revision).toBe(revBeforeFrame + 1);
+  });
+
+  it('R2-02: non-200 2xx statuses (201/202/204) enforce scope provenance, /projects filter, and viewer projection fail-closed', async () => {
+    let projectsStatus = 201;
+    let projectsBody: unknown = {
+      ok: true,
+      schema: 'synodx-projects-list/2',
+      revision: 1,
+      project_scope: { mode: 'all', project_ids: ['proj-a', 'proj-b'], restricted: false },
+      viewer_redacted: false,
+      data: {
+        projects: [
+          { project_id: 'proj-a', display_name: 'A', mode: 'active', healthy: true, is_primary: true, target_root: '/secret/a', config_path: '/a.toml' },
+          { project_id: 'proj-b', display_name: 'B', mode: 'active', healthy: true, is_primary: false, target_root: '/secret/b', config_path: '/b.toml' },
+        ],
+        total: 2,
+        active_project_id: 'proj-a',
+      },
+      empty_state: null,
+    };
+    let feedStatus = 202;
+    let feedBody: unknown = {
+      schema: MOBILE_FEED_SCHEMA, host_id: 'host-2xx', project_id: 'proj-a',
+      dispatch_state: 'idle', inbox_revision: 1,
+      pending_approvals: [{ id: 'h1', kind: 'help_request', title: 'Secret', summary: 'Leak', status: 'open', expected_revision: 1 }],
+      active_tasks: [], latest_cursor: 'ep:1',
+    };
+    let turnsStatus = 204;
+    let turnsBody: unknown = null;
+    const core = await startMockCore((req, res) => {
+      if (req.url?.startsWith('/api/v1/projects')) {
+        res.writeHead(projectsStatus, { 'Content-Type': 'application/json' });
+        res.end(projectsBody === null ? '' : JSON.stringify(projectsBody));
+        return true;
+      }
+      if (req.url?.startsWith('/api/v1/mobile/feed')) {
+        res.writeHead(feedStatus, { 'Content-Type': 'application/json' });
+        res.end(feedBody === null ? '' : JSON.stringify(feedBody));
+        return true;
+      }
+      if (req.url?.startsWith('/api/v1/turns')) {
+        res.writeHead(turnsStatus, { 'Content-Type': 'application/json' });
+        res.end(turnsBody === null ? '' : JSON.stringify(turnsBody));
+        return true;
+      }
+      return false;
+    });
+    cleanups.push(() => new Promise<void>((r) => core.server.close(() => r())));
+
+    const dir = makeDir();
+    const relay = createBlindRelayServer({ hostSecret: HOST_SECRET, ticketSecret: TICKET_SECRET });
+    const bound = await relay.listen(0, '127.0.0.1');
+    cleanups.push(() => relay.close());
+    const store = await HostBridgeStore.open(dir, 'host-2xx');
+    const viewerKeys = await generateX25519KeyPair();
+    store.registerDevice({
+      deviceId: 'dev-v', deviceToken: 'tok-v', clientPublicKey: viewerKeys.publicKey,
+      role: 'viewer', allowedProjects: ['proj-a'],
+    });
+    const bridge = new HostOutboundBridge({
+      relayWsUrl: bound.wsUrl, relayHostSecret: HOST_SECRET, localSynodxUrl: core.url, store,
+    });
+    cleanups.push(() => bridge.stop());
+    await bridge.start();
+    const client = await connectE2eeClient(bound.wsUrl, store, 'dev-v', 'viewer', viewerKeys);
+    cleanups.push(() => client.ws.terminate());
+
+    // 201 on /projects -> filtered & viewer-redacted!
+    const p201 = await sendRpc(client.ws, client.session, client.collector, {
+      schema: RPC_SCHEMA, kind: 'req', req_id: 'r2-p201', method: 'GET', path: '/api/v1/projects',
+    });
+    expect(p201.status).toBe(201);
+    expect((p201.body as { viewer_redacted: boolean; data: { projects: Array<{ project_id: string; target_root: unknown }> } }))
+      .toMatchObject({ viewer_redacted: true });
+    expect((p201.body as { data: { projects: Array<{ project_id: string; target_root: unknown }> } }).data.projects)
+      .toEqual([{ project_id: 'proj-a', display_name: 'A', mode: 'active', healthy: true, is_primary: true, target_root: null, config_path: null }]);
+
+    // 202 on /mobile/feed -> scoped & viewer-projected!
+    const f202 = await sendRpc(client.ws, client.session, client.collector, {
+      schema: RPC_SCHEMA, kind: 'req', req_id: 'r2-f202', method: 'GET', path: '/api/v1/mobile/feed', query: { project: 'proj-a' },
+    });
+    expect(f202.status).toBe(202);
+    expect(f202.body).toMatchObject({ viewer: true, redacted: true });
+
+    // 202 on /mobile/feed with wrong project_id -> fail-closed 403 project_scope_forbidden!
+    feedBody = { ...(feedBody as Record<string, unknown>), project_id: 'proj-b' };
+    expect(await sendRpc(client.ws, client.session, client.collector, {
+      schema: RPC_SCHEMA, kind: 'req', req_id: 'r2-f202-bad', method: 'GET', path: '/api/v1/mobile/feed', query: { project: 'proj-a' },
+    })).toMatchObject({ status: 403, body: { error: 'project_scope_forbidden' } });
+
+    // 204 null body on /turns (restricted viewer) -> fail-closed 403 project_scope_forbidden (provenance fails on null)!
+    expect(await sendRpc(client.ws, client.session, client.collector, {
+      schema: RPC_SCHEMA, kind: 'req', req_id: 'r2-t204', method: 'GET', path: '/api/v1/turns', query: { project: 'proj-a' },
+    })).toMatchObject({ status: 403, body: { error: 'project_scope_forbidden' } });
+
+    // 204 null body on /projects for unrestricted viewer -> fail-closed 502 viewer_projection_failed!
+    await store.updateDeviceAccessAsync('dev-v', { clearAllowedProjects: true });
+    projectsStatus = 204;
+    projectsBody = null;
+    expect(await sendRpc(client.ws, client.session, client.collector, {
+      schema: RPC_SCHEMA, kind: 'req', req_id: 'r2-p204', method: 'GET', path: '/api/v1/projects',
+    })).toMatchObject({ status: 502, body: { error: 'viewer_projection_failed' } });
+  });
+
+  it('R2-03: createBridgeDaemonFromEnv shares the exact single AuthoritativeHostStateMonitor across bridge, WeCom, and BOTH env and explicit Feishu configs', async () => {
+    const dir = makeDir();
+    const store = await HostBridgeStore.open(dir, 'host-mon-share');
+    const localClient = new LoopbackSynodxClient('http://127.0.0.1:8765');
+    const aesKey = Buffer.alloc(32, 9).toString('base64').replace(/=+$/, '');
+    const env: NodeJS.ProcessEnv = {
+      FEISHU_APP_ID: 'cli_a',
+      FEISHU_APP_SECRET: 'sec_a',
+      FEISHU_OPENID_BINDINGS_JSON: JSON.stringify([{ openId: 'ou_1', deviceId: 'dev-1', role: 'owner' }]),
+      WECOM_CORP_ID: 'ww-corp',
+      WECOM_CALLBACK_TOKEN: 'wc-tok',
+      WECOM_ENCODING_AES_KEY: aesKey,
+      WECOM_USERID_BINDINGS_JSON: JSON.stringify([{ userId: 'u1', deviceId: 'dev-1', role: 'owner' }]),
+    };
+
+    // 1. Default env Feishu path
+    const daemonEnv = await createBridgeDaemonFromEnv({
+      env,
+      stateDir: dir,
+      explicitHostId: 'host-mon-share',
+      localSynodxUrl: 'http://127.0.0.1:8765',
+      relayWsUrl: 'ws://127.0.0.1:9/ws',
+      relayHostSecret: HOST_SECRET,
+    });
+    expect(daemonEnv.bridge.authoritativeStateMonitor).toBe(daemonEnv.stateMonitor);
+    expect(daemonEnv.feishuLongConn?.authoritativeStateMonitor).toBe(daemonEnv.stateMonitor);
+    expect(daemonEnv.wecomCallbackHandler?.authoritativeStateMonitor).toBe(daemonEnv.stateMonitor);
+
+    // 2. Explicit feishuLongConnOptions path MUST override even a foreign stateMonitor with the daemon's single shared monitor!
+    const foreignMonitor = new AuthoritativeHostStateMonitor({
+      stateFilePath: store.stateFilePath,
+      expectedHostId: store.hostId,
+      initialState: store.snapshot(),
+    });
+    const daemonExplicit = await createBridgeDaemonFromEnv({
+      env: {},
+      stateDir: dir,
+      explicitHostId: 'host-mon-share',
+      localSynodxUrl: 'http://127.0.0.1:8765',
+      relayWsUrl: 'ws://127.0.0.1:9/ws',
+      relayHostSecret: HOST_SECRET,
+      feishuLongConnOptions: {
+        appId: 'cli_exp',
+        appSecret: 'sec_exp',
+        hostId: store.hostId,
+        hostPublicKey: store.hostPublicKey,
+        stateFilePath: store.stateFilePath,
+        localClient,
+        bindings: [{ openId: 'ou_2', deviceId: 'dev-1', role: 'owner' }],
+        stateMonitor: foreignMonitor,
+      },
+    });
+    expect(daemonExplicit.bridge.authoritativeStateMonitor).toBe(daemonExplicit.stateMonitor);
+    expect(daemonExplicit.feishuLongConn?.authoritativeStateMonitor).toBe(daemonExplicit.bridge.authoritativeStateMonitor);
+    expect(daemonExplicit.feishuLongConn?.authoritativeStateMonitor).not.toBe(foreignMonitor);
+  });
+
+  it('R2-04: unackedResetAttempts is capped at 3 across a single WS session (even with duplicate welcome frames) and resets only on reconnect', async () => {
+    const dir = makeDir();
+    const store = await HostBridgeStore.open(dir, 'host-r2');
+    const keys = await generateX25519KeyPair();
+    store.registerDevice({ deviceId: 'dev-1', deviceToken: 'tok-1', clientPublicKey: keys.publicKey, role: 'owner' });
+    await store.rotateDeviceKeyEpochAsync('dev-1');
+
+    const fakeRelay = await startMultiSessionFakeRelay();
+    const bridge = new HostOutboundBridge({
+      relayWsUrl: fakeRelay.wsUrl,
+      relayHostSecret: HOST_SECRET,
+      localSynodxUrl: 'http://127.0.0.1:8765',
+      initialBackoffMs: 25,
+      maxBackoffMs: 50,
+      store: await HostBridgeStore.openExisting(dir, 'host-r2'),
+    });
+    cleanups.push(() => bridge.stop());
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    try {
+      await bridge.start();
+      await fakeRelay.waitNextHostSocket(0);
+      expect((await fakeRelay.nextFromHost()).type).toBe('revoke_channel'); // attempt 1 (welcome)
+      await bridge.reconcileState(); // attempt 2
+      expect((await fakeRelay.nextFromHost()).type).toBe('revoke_channel');
+      // Duplicate welcome inside the SAME WS session MUST NOT reset the 3-attempt counter!
+      fakeRelay.sendToLatestHost({
+        type: 'welcome', role: 'host', host_id: 'host-r2',
+        host_online: true, max_frame_bytes: 262144, server_time: Date.now(),
+      });
+      expect((await fakeRelay.nextFromHost()).type).toBe('revoke_channel'); // attempt 3 (cap reached!)
+      // Subsequent welcome or reconcile in same session emits ZERO additional revoke_channel frames
+      fakeRelay.sendToLatestHost({
+        type: 'welcome', role: 'host', host_id: 'host-r2',
+        host_online: true, max_frame_bytes: 262144, server_time: Date.now(),
+      });
+      await bridge.reconcileState();
+      await new Promise((r) => setTimeout(r, 40));
+      expect(fakeRelay.drainFromHost().filter((m) => m.type === 'revoke_channel')).toHaveLength(0);
+
+      // Reconnecting (new WS session) resets the counter and flushes again!
+      fakeRelay.closeLatestHost();
+      await fakeRelay.waitNextHostSocket(1);
+      expect((await fakeRelay.nextFromHost()).type).toBe('revoke_channel');
+    } finally {
+      warnSpy.mockRestore();
+    }
+  });
+
+  it('R2-05: WebPush cleanup receipt accurately distinguishes cleared vs superseded (pending: true) vs failed (ok: false, pending: true)', async () => {
+    const dir = makeDir();
+    const store = await HostBridgeStore.open(dir, 'host-wp-rec');
+    const keys = await generateX25519KeyPair();
+    store.registerDevice({ deviceId: 'dev-1', deviceToken: 'tok-1', clientPublicKey: keys.publicKey, role: 'owner' });
+    const coordinator = new WebPushSubscriptionCoordinator(dir);
+    const monitor = new AuthoritativeHostStateMonitor({
+      stateFilePath: store.stateFilePath, expectedHostId: 'host-wp-rec', initialState: store.snapshot(),
+    });
+    const ua = makeUaKeys();
+    await coordinator.upsertSubscription(
+      { deviceId: 'dev-1', clientPublicKey: keys.publicKey, keyEpoch: 1 },
+      { endpoint: 'http://127.0.0.1/push/r2-05', keys: ua },
+      () => monitor.read(),
+    );
+
+    // Case 1: CLI revoke cleared cleanly -> webpush_cleanup_ok: true, no webpush_cleanup_pending
+    const cliCleared = await runBridgeCliCommand(['revoke', '--device-id', 'dev-1', '--state-dir', dir], {});
+    expect(cliCleared.exitCode).toBe(0);
+    expect(JSON.parse(cliCleared.stdout)).toMatchObject({
+      ok: true, revoked: true, webpush_cleanup_ok: true,
+    });
+    expect(JSON.parse(cliCleared.stdout).webpush_cleanup_pending).toBeUndefined();
+
+    // Case 2: CLI revoke superseded by newer pendingWebPushPurges -> webpush_cleanup_ok: true, webpush_cleanup_pending: true
+    const keys2 = await generateX25519KeyPair();
+    await store.registerDeviceAsync({ deviceId: 'dev-2', deviceToken: 'tok-2', clientPublicKey: keys2.publicKey, role: 'owner' });
+    const spySuperseded = vi
+      .spyOn(HostBridgeStore.prototype, 'clearPendingWebPushPurgeStatusAsync')
+      .mockResolvedValueOnce('superseded');
+    try {
+      const cliSuperseded = await runBridgeCliCommand(['revoke', '--device-id', 'dev-2', '--state-dir', dir], {});
+      expect(cliSuperseded.exitCode).toBe(0);
+      expect(JSON.parse(cliSuperseded.stdout)).toMatchObject({
+        ok: true, revoked: true, webpush_cleanup_ok: true, webpush_cleanup_pending: true,
+      });
+    } finally {
+      spySuperseded.mockRestore();
+    }
+
+    // Case 3: CLI revoke clear persistence throws -> webpush_cleanup_ok: false, webpush_cleanup_pending: true
+    const keys3 = await generateX25519KeyPair();
+    await store.registerDeviceAsync({ deviceId: 'dev-3', deviceToken: 'tok-3', clientPublicKey: keys3.publicKey, role: 'owner' });
+    const spyFailed = vi
+      .spyOn(HostBridgeStore.prototype, 'clearPendingWebPushPurgeStatusAsync')
+      .mockRejectedValueOnce(new Error('disk_lock_failed'));
+    try {
+      const cliFailed = await runBridgeCliCommand(['revoke', '--device-id', 'dev-3', '--state-dir', dir], {});
+      expect(cliFailed.exitCode).toBe(0);
+      expect(JSON.parse(cliFailed.stdout)).toMatchObject({
+        ok: true, revoked: true, webpush_cleanup_ok: false, webpush_cleanup_pending: true,
+      });
+    } finally {
+      spyFailed.mockRestore();
+    }
+
+    // Case 4: store missing both clear methods fails closed -> ok: false, pending: true
+    const keys4 = await generateX25519KeyPair();
+    await store.registerDeviceAsync({ deviceId: 'dev-4', deviceToken: 'tok-4', clientPublicKey: keys4.publicKey, role: 'owner' });
+    const resMissingClear = await revokeDeviceAndCleanupWebPush({
+      store: { revokeDeviceWithEpochAsync: (id: string) => store.revokeDeviceWithEpochAsync(id) },
+      deviceId: 'dev-4',
+      coordinator,
+      stateDir: dir,
+    });
+    expect(resMissingClear).toMatchObject({ revoked: true, webpushCleanupOk: false, webpushCleanupPending: true });
+  });
+
+  it('R2-06: beforeDispatchHook access loss aborts before calling Core (coreCalls === 0)', async () => {
+    let coreCalls = 0;
+    const core = await startMockCore((_req, res) => {
+      coreCalls += 1;
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true }));
+      return true;
+    });
+    cleanups.push(() => new Promise<void>((r) => core.server.close(() => r())));
+    const dir = makeDir();
+    const relay = createBlindRelayServer({ hostSecret: HOST_SECRET, ticketSecret: TICKET_SECRET });
+    const bound = await relay.listen(0, '127.0.0.1');
+    cleanups.push(() => relay.close());
+    const store = await HostBridgeStore.open(dir, 'host-disp');
+    const keys = await generateX25519KeyPair();
+    store.registerDevice({
+      deviceId: 'dev-d', deviceToken: 'tok-d', clientPublicKey: keys.publicKey,
+      role: 'owner', allowedProjects: ['proj-a'],
+    });
+    const bridge = new HostOutboundBridge({
+      relayWsUrl: bound.wsUrl,
+      relayHostSecret: HOST_SECRET,
+      localSynodxUrl: core.url,
+      store,
+      beforeDispatchHook: async () => {
+        await store.updateDeviceAccessAsync('dev-d', { role: 'viewer' });
+      },
+    });
+    cleanups.push(() => bridge.stop());
+    await bridge.start();
+    const client = await connectE2eeClient(bound.wsUrl, store, 'dev-d', 'owner', keys);
+    cleanups.push(() => client.ws.terminate());
+
+    const res = await sendRpc(client.ws, client.session, client.collector, {
+      schema: RPC_SCHEMA, kind: 'req', req_id: 'r2-06', method: 'POST',
+      path: '/api/v1/intents', query: { project: 'proj-a' }, body: { intent_type: 'resolve_help_request' },
+    });
+    expect(res).toMatchObject({ status: 403, body: { error: 'access_revoked_or_changed' } });
+    expect(coreCalls).toBe(0);
+  });
+
+  it('R2-07: /remote/ticket/renew mid-flight Phase C access change regenerates response & ticket matching current role/scope/revision', async () => {
+    const dir = makeDir();
+    const relay = createBlindRelayServer({ hostSecret: HOST_SECRET, ticketSecret: TICKET_SECRET });
+    const bound = await relay.listen(0, '127.0.0.1');
+    cleanups.push(() => relay.close());
+    const store = await HostBridgeStore.open(dir, 'host-renew-c');
+    const keys = await generateX25519KeyPair();
+    store.registerDevice({
+      deviceId: 'dev-r', deviceToken: 'tok-r', clientPublicKey: keys.publicKey,
+      role: 'owner', allowedProjects: ['proj-a', 'proj-b'],
+    });
+    let mutated = false;
+    const bridge = new HostOutboundBridge({
+      relayWsUrl: bound.wsUrl,
+      relayHostSecret: HOST_SECRET,
+      relayTicketSecret: TICKET_SECRET,
+      localSynodxUrl: 'http://127.0.0.1:8765',
+      store,
+      beforePhaseCHook: async (rpc) => {
+        if (!mutated && rpc.path === REMOTE_TICKET_RENEW_PATH) {
+          mutated = true;
+          await store.updateDeviceAccessAsync('dev-r', { role: 'viewer', allowedProjects: ['proj-b'] });
+        }
+      },
+    });
+    cleanups.push(() => bridge.stop());
+    await bridge.start();
+    const client = await connectE2eeClient(bound.wsUrl, store, 'dev-r', 'owner', keys);
+    cleanups.push(() => client.ws.terminate());
+
+    const res = await sendRpc(client.ws, client.session, client.collector, {
+      schema: RPC_SCHEMA, kind: 'req', req_id: 'r2-07', method: 'POST',
+      path: REMOTE_TICKET_RENEW_PATH, body: { requested_ttl_sec: 1800 },
+    });
+    expect(res.status).toBe(200);
+    const body = res.body as RemoteTicketRenewResponse;
+    expect(body).toMatchObject({
+      ok: true,
+      role: 'viewer',
+      allowed_projects: ['proj-b'],
+      access_revision: store.revision,
+      issued_ttl_sec: 1800,
+    });
+    const verified = await verifyRelayTicket(TICKET_SECRET, body.relay_ticket);
+    expect(verified.role).toBe('viewer');
+    expect(verified.key_epoch).toBe(1);
+  });
+
+  it('R2-08: mint-ticket after rotate-host-key exports ticket and bundle matching rotated key_epoch and host_key_epoch', async () => {
+    const dir = makeDir();
+    const keys = await generateX25519KeyPair();
+    const env: NodeJS.ProcessEnv = {
+      BRIDGE_STATE_DIR: dir,
+      RELAY_WS_URL: 'wss://relay.example.test/ws',
+      PWA_BASE_URL: 'https://pwa.example.test/app',
+      RELAY_TICKET_SECRET: TICKET_SECRET,
+      SYNODX_DEVICE_TOKEN: 'tok-mt',
+    };
+    const pair = await runBridgeCliCommand([
+      'pair', '--device-id', 'dev-mt', '--client-pubkey', keys.publicKey, '--state-dir', dir, '--host-id', 'host-mt',
+    ], env);
+    expect(pair.exitCode).toBe(0);
+
+    const rot = await runBridgeCliCommand(['rotate-host-key', '--no-bundles', '--state-dir', dir], env);
+    expect(rot.exitCode).toBe(0);
+    const rotOut = JSON.parse(rot.stdout) as { host_pubkey: string; host_key_epoch: number };
+    expect(rotOut.host_key_epoch).toBe(2);
+
+    const mint = await runBridgeCliCommand([
+      'mint-ticket', '--device-id', 'dev-mt', '--ttl-sec', '7200', '--state-dir', dir,
+    ], env);
+    expect(mint.exitCode).toBe(0);
+    const mintOut = JSON.parse(mint.stdout) as {
+      ok: boolean; key_epoch: number; host_key_epoch: number; host_pubkey: string; pairing_fragment: string;
+    };
+    expect(mintOut).toMatchObject({
+      ok: true,
+      key_epoch: 2,
+      host_key_epoch: 2,
+      host_pubkey: rotOut.host_pubkey,
+    });
+    const parsed = parsePairingInput(mintOut.pairing_fragment);
+    expect(parsed.ok).toBe(true);
+    if (parsed.ok) {
+      expect(parsed.bundle.key_epoch).toBe(2);
+      expect(parsed.bundle.host_key_epoch).toBe(2);
+      expect(parsed.bundle.host_pubkey).toBe(rotOut.host_pubkey);
+      const verified = await verifyRelayTicket(TICKET_SECRET, parsed.bundle.relay_ticket);
+      expect(verified.key_epoch).toBe(2);
+      expect(verified.host_id).toBe('host-mt');
+      expect(verified.device_id).toBe('dev-mt');
     }
   });
 });

@@ -6,12 +6,18 @@ import {
   buildPairingUrl,
   encodePairingFragment,
   mintRelayTicket,
+  normalizeAllowedProjects,
   PAIRING_BUNDLE_SCHEMA,
   parsePairingInput,
+  signHostRotationProof,
   validatePairingBundle,
   type DeviceRole,
 } from '@synodx/protocol';
-import { HostBridgeStore } from './hostStore.js';
+import {
+  AuthoritativeHostStateMonitor,
+  effectiveHostKeyEpoch,
+  HostBridgeStore,
+} from './hostStore.js';
 import {
   loadOrCreateVapidKeys,
   revokeDeviceAndCleanupWebPush,
@@ -19,7 +25,16 @@ import {
 } from './webpushStore.js';
 
 export type BridgeCliSubcommand =
-  | 'run' | 'info' | 'list-devices' | 'pair' | 'mint-ticket' | 'revoke' | 'vapid-keygen';
+  | 'run'
+  | 'info'
+  | 'list-devices'
+  | 'pair'
+  | 'mint-ticket'
+  | 'revoke'
+  | 'vapid-keygen'
+  | 'rotate-host-key'
+  | 'rotate-device-key'
+  | 'update-device';
 
 export interface BridgeEnvDefaults {
   explicitHostId?: string;
@@ -44,6 +59,8 @@ export interface ParsedBridgeCliArgs {
   deviceId?: string;
   clientPubkey?: string;
   role?: string;
+  allowedProjects?: string;
+  clearAllowedProjects?: boolean;
   deviceToken?: string;
   deviceTokenEnv?: string;
   ttlSec?: number;
@@ -53,6 +70,8 @@ export interface ParsedBridgeCliArgs {
   hostId?: string;
   force?: boolean;
   showPrivateKey?: boolean;
+  revokeAll?: boolean;
+  noBundles?: boolean;
   flags: Record<string, string>;
   errors: string[];
 }
@@ -73,12 +92,17 @@ const COMMANDS = new Set<BridgeCliSubcommand>([
   'mint-ticket',
   'revoke',
   'vapid-keygen',
+  'rotate-host-key',
+  'rotate-device-key',
+  'update-device',
 ]);
 
 const FLAG_NAMES = new Set([
   '--device-id',
   '--client-pubkey',
   '--role',
+  '--allowed-projects',
+  '--clear-allowed-projects',
   '--device-token',
   '--device-token-env',
   '--ttl-sec',
@@ -88,9 +112,17 @@ const FLAG_NAMES = new Set([
   '--host-id',
   '--force',
   '--show-private-key',
+  '--revoke-all',
+  '--no-bundles',
 ]);
 
-const BOOLEAN_FLAGS = new Set(['--force', '--show-private-key']);
+const BOOLEAN_FLAGS = new Set([
+  '--force',
+  '--show-private-key',
+  '--revoke-all',
+  '--no-bundles',
+  '--clear-allowed-projects',
+]);
 
 const RUN_ALLOWED_FLAGS = new Set([
   '--state-dir',
@@ -117,6 +149,16 @@ export function resolveBridgeEnvDefaults(env: NodeJS.ProcessEnv): BridgeEnvDefau
   };
 }
 
+function assignBooleanFlag(result: ParsedBridgeCliArgs, flag: string): void {
+  result.flags[flag] = 'true';
+  result.flags[flag.slice(2)] = 'true';
+  if (flag === '--force') result.force = true;
+  else if (flag === '--show-private-key') result.showPrivateKey = true;
+  else if (flag === '--revoke-all') result.revokeAll = true;
+  else if (flag === '--no-bundles') result.noBundles = true;
+  else if (flag === '--clear-allowed-projects') result.clearAllowedProjects = true;
+}
+
 function assignFlagValue(result: ParsedBridgeCliArgs, flag: string, value: string): void {
   switch (flag) {
     case '--device-id':
@@ -127,6 +169,9 @@ function assignFlagValue(result: ParsedBridgeCliArgs, flag: string, value: strin
       break;
     case '--role':
       result.role = value;
+      break;
+    case '--allowed-projects':
+      result.allowedProjects = value;
       break;
     case '--device-token':
       result.deviceToken = value;
@@ -186,10 +231,7 @@ export function parseBridgeCliArgs(argv: string[]): ParsedBridgeCliArgs {
         result.errors.push(`invalid_boolean_flag:${flag}`);
         continue;
       }
-      result.flags[flag] = 'true';
-      result.flags[flag.slice(2)] = 'true';
-      if (flag === '--force') result.force = true;
-      if (flag === '--show-private-key') result.showPrivateKey = true;
+      assignBooleanFlag(result, flag);
       continue;
     }
     let value: string | undefined;
@@ -230,7 +272,10 @@ function redactSecrets(message: string, env: NodeJS.ProcessEnv, args: ParsedBrid
     args.deviceToken,
     args.deviceTokenEnv ? env[args.deviceTokenEnv] : undefined,
     env.SYNODX_DEVICE_TOKEN,
+    env.RELAY_HOST_SECRET,
+    env.RELAY_HOST_SECRET_PREVIOUS,
     env.RELAY_TICKET_SECRET,
+    env.RELAY_TICKET_SECRET_PREVIOUS,
     env.WEBPUSH_VAPID_PRIVATE_KEY,
     env.WECOM_CALLBACK_TOKEN,
     env.WECOM_ENCODING_AES_KEY,
@@ -255,6 +300,22 @@ function parseRole(raw?: string): DeviceRole {
   return role;
 }
 
+function parseOptionalRole(raw?: string): DeviceRole | undefined {
+  if (raw === undefined) return undefined;
+  const trimmed = raw.trim();
+  if (!VALID_ROLES.has(trimmed as DeviceRole)) throw new Error('invalid_role');
+  return trimmed as DeviceRole;
+}
+
+function parseAllowedProjectsFlag(raw?: string): string[] | undefined {
+  if (raw === undefined) return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) throw new Error('invalid_allowed_projects');
+  const parts = trimmed.split(',').map((item) => item.trim());
+  if (parts.some((item) => item.length === 0)) throw new Error('invalid_allowed_projects');
+  return normalizeAllowedProjects(parts);
+}
+
 function parseTtlSec(ttlSec?: number): number {
   const value = ttlSec ?? DEFAULT_TTL_SEC;
   if (!Number.isInteger(value) || value < MIN_TTL_SEC || value > MAX_TTL_SEC) {
@@ -274,6 +335,15 @@ function requireTicketSecret(env: NodeJS.ProcessEnv): string {
 function resolveDeviceToken(args: ParsedBridgeCliArgs, env: NodeJS.ProcessEnv): string {
   const fromEnvName = args.deviceTokenEnv ? env[args.deviceTokenEnv] : undefined;
   for (const candidate of [fromEnvName, args.deviceToken, env.SYNODX_DEVICE_TOKEN]) {
+    if (typeof candidate === 'string' && candidate.trim().length > 0) return candidate.trim();
+  }
+  throw new Error('missing_device_token');
+}
+
+function resolveOptionalDeviceToken(args: ParsedBridgeCliArgs, env: NodeJS.ProcessEnv): string | undefined {
+  if (args.deviceToken === undefined && args.deviceTokenEnv === undefined) return undefined;
+  const fromEnvName = args.deviceTokenEnv ? env[args.deviceTokenEnv] : undefined;
+  for (const candidate of [fromEnvName, args.deviceToken]) {
     if (typeof candidate === 'string' && candidate.trim().length > 0) return candidate.trim();
   }
   throw new Error('missing_device_token');
@@ -309,6 +379,9 @@ interface BuildPairingArtifactsParams {
   hostId: string;
   deviceId: string;
   keyEpoch: number;
+  hostKeyEpoch?: number;
+  previousHostPubkey?: string;
+  rotationProof?: string;
   relayWsUrl: string;
   hostPubkey: string;
   ticketSecret: string;
@@ -325,6 +398,7 @@ async function buildPairingArtifacts(params: BuildPairingArtifactsParams): Promi
     role: params.role,
     ttlSec: params.ttlSec,
     nowSec,
+    keyEpoch: params.keyEpoch,
   });
   const bundle = validatePairingBundle({
     schema: PAIRING_BUNDLE_SCHEMA,
@@ -336,6 +410,9 @@ async function buildPairingArtifacts(params: BuildPairingArtifactsParams): Promi
     relay_ws_url: params.relayWsUrl,
     host_pubkey: params.hostPubkey,
     relay_ticket: relayTicket,
+    ...(params.hostKeyEpoch !== undefined ? { host_key_epoch: params.hostKeyEpoch } : {}),
+    ...(params.previousHostPubkey !== undefined ? { previous_host_pubkey: params.previousHostPubkey } : {}),
+    ...(params.rotationProof !== undefined ? { rotation_proof: params.rotationProof } : {}),
   });
   const pairingFragment = encodePairingFragment(bundle);
   const parsedFragment = parsePairingInput(pairingFragment);
@@ -384,17 +461,39 @@ function resolveDaemonRunConfig(
   };
 }
 
+async function reconcileCliWebPushPurges(
+  store: HostBridgeStore,
+  stateDir: string,
+): Promise<{ webpushCleanupOk: boolean; webpushCleanupPending: boolean }> {
+  try {
+    const coordinator = new WebPushSubscriptionCoordinator(stateDir);
+    const monitor = new AuthoritativeHostStateMonitor({
+      stateFilePath: store.stateFilePath,
+      expectedHostId: store.hostId,
+      initialState: store.snapshot(),
+    });
+    const res = await coordinator.reconcilePendingPurges(store, () => monitor.read());
+    return {
+      webpushCleanupOk: res.failed === 0,
+      webpushCleanupPending: res.pending > 0 || res.failed > 0,
+    };
+  } catch {
+    return { webpushCleanupOk: false, webpushCleanupPending: true };
+  }
+}
+
 async function runInfoCommand(args: ParsedBridgeCliArgs, env: NodeJS.ProcessEnv): Promise<BridgeCliResult> {
   const { stateDir, explicitHostId } = resolveCommandContext(args, env);
   const store = await HostBridgeStore.openExisting(stateDir, explicitHostId);
   const all = store.listAllDevices();
   const active = all.filter((device) => !device.revoked).length;
-  // Share the daemon's side-effect-free env validators so invalid configs never report enabled.
   const { isWebPushConfigValid, isWeComCallbackConfigValid } = await import('./cli.js');
   return okOutput({
     ok: true,
     host_id: store.hostId,
     host_pubkey: store.hostPublicKey,
+    host_key_epoch: store.hostKeyEpoch,
+    revision: store.revision,
     active_devices: active,
     total_devices: all.length,
     webpush_enabled: isWebPushConfigValid(env, stateDir),
@@ -420,12 +519,13 @@ async function runListDevicesCommand(args: ParsedBridgeCliArgs, env: NodeJS.Proc
   const devices = store.listAllDevices().map((device) => ({
     device_id: device.deviceId,
     role: device.role,
+    allowed_projects: device.allowedProjects ?? null,
     key_epoch: device.keyEpoch,
     revoked: device.revoked,
     paired_at: device.pairedAt,
     client_pubkey: device.clientPublicKey,
   }));
-  return okOutput({ ok: true, host_id: store.hostId, devices });
+  return okOutput({ ok: true, host_id: store.hostId, host_key_epoch: store.hostKeyEpoch, devices });
 }
 
 async function runPairCommand(args: ParsedBridgeCliArgs, env: NodeJS.ProcessEnv): Promise<BridgeCliResult> {
@@ -434,6 +534,7 @@ async function runPairCommand(args: ParsedBridgeCliArgs, env: NodeJS.ProcessEnv)
   const clientPubkey = args.clientPubkey?.trim() ?? '';
   if (!clientPubkey) throw new Error('invalid_client_pubkey');
   const role = parseRole(args.role);
+  const allowedProjects = parseAllowedProjectsFlag(args.allowedProjects);
   const ttlSec = parseTtlSec(args.ttlSec);
   const ticketSecret = requireTicketSecret(env);
   const deviceToken = resolveDeviceToken(args, env);
@@ -450,6 +551,7 @@ async function runPairCommand(args: ParsedBridgeCliArgs, env: NodeJS.ProcessEnv)
     hostId: ctx.hostId,
     deviceId,
     keyEpoch: ctx.nextKeyEpoch,
+    hostKeyEpoch: ctx.hostKeyEpoch,
     relayWsUrl,
     hostPubkey: ctx.hostPublicKey,
     ticketSecret,
@@ -464,13 +566,16 @@ async function runPairCommand(args: ParsedBridgeCliArgs, env: NodeJS.ProcessEnv)
     clientPublicKey: clientPubkey,
     role,
     expectedKeyEpoch: ctx.nextKeyEpoch,
+    allowedProjects,
   });
   return okOutput({
     ok: true,
     host_id: ctx.hostId,
     device_id: committed.deviceId,
     role: committed.role,
+    allowed_projects: committed.allowedProjects ?? null,
     key_epoch: committed.keyEpoch,
+    host_key_epoch: ctx.hostKeyEpoch,
     host_pubkey: ctx.hostPublicKey,
     relay_ws_url: relayWsUrl,
     expires_at: artifacts.expires_at,
@@ -494,6 +599,7 @@ async function runMintTicketCommand(args: ParsedBridgeCliArgs, env: NodeJS.Proce
     hostId: store.hostId,
     deviceId,
     keyEpoch: device.keyEpoch,
+    hostKeyEpoch: store.hostKeyEpoch,
     relayWsUrl,
     hostPubkey: store.hostPublicKey,
     ticketSecret,
@@ -506,12 +612,183 @@ async function runMintTicketCommand(args: ParsedBridgeCliArgs, env: NodeJS.Proce
     host_id: store.hostId,
     device_id: device.deviceId,
     role: device.role,
+    allowed_projects: device.allowedProjects ?? null,
     key_epoch: device.keyEpoch,
+    host_key_epoch: store.hostKeyEpoch,
     host_pubkey: store.hostPublicKey,
     relay_ws_url: relayWsUrl,
     expires_at: artifacts.expires_at,
     pairing_fragment: artifacts.pairing_fragment,
     pairing_url: artifacts.pairing_url,
+  });
+}
+
+async function runRotateHostKeyCommand(args: ParsedBridgeCliArgs, env: NodeJS.ProcessEnv): Promise<BridgeCliResult> {
+  const { stateDir, explicitHostId, defaults } = resolveCommandContext(args, env);
+  const revokeAll = args.revokeAll === true;
+  const noBundles = args.noBundles === true;
+  const needBundles = !revokeAll && !noBundles;
+  const ticketSecret = needBundles ? requireTicketSecret(env) : undefined;
+  const relayWsUrl = needBundles ? assertValidRelayWsUrl(args.relayWsUrl ?? defaults.relayWsUrl ?? '') : undefined;
+  const pwaBaseUrl = needBundles ? normalizeOptionalPwaBaseUrl(args.pwaBaseUrl ?? defaults.pwaBaseUrl) : undefined;
+  const ttlSec = needBundles ? parseTtlSec(args.ttlSec) : undefined;
+  const store = await HostBridgeStore.openExisting(stateDir, explicitHostId);
+  const bundles: Array<Record<string, unknown>> = [];
+  const rotated = await store.rotateHostKeyAsync({
+    revokeAllDevices: revokeAll,
+    beforeCommit: async (draft) => {
+      if (!needBundles) return;
+      const nextHostEpoch = effectiveHostKeyEpoch(draft.nextState);
+      for (const dev of draft.rotatedDevices) {
+        const rotationProof = await signHostRotationProof({
+          previousHostPrivateKeyPkcs8: draft.previousHostKeyPair.privateKeyPkcs8,
+          clientPublicKey: dev.clientPublicKey,
+          hostId: draft.nextState.hostId,
+          deviceId: dev.deviceId,
+          previousHostPubkey: draft.previousHostKeyPair.publicKey,
+          nextHostPubkey: draft.nextState.hostKeyPair.publicKey,
+          nextHostKeyEpoch: nextHostEpoch,
+          nextDeviceKeyEpoch: dev.keyEpoch,
+          relayWsUrl: relayWsUrl!,
+        });
+        const artifacts = await buildPairingArtifacts({
+          hostId: draft.nextState.hostId,
+          deviceId: dev.deviceId,
+          keyEpoch: dev.keyEpoch,
+          hostKeyEpoch: nextHostEpoch,
+          previousHostPubkey: draft.previousHostKeyPair.publicKey,
+          rotationProof,
+          relayWsUrl: relayWsUrl!,
+          hostPubkey: draft.nextState.hostKeyPair.publicKey,
+          ticketSecret: ticketSecret!,
+          role: dev.role,
+          ttlSec: ttlSec!,
+          pwaBaseUrl,
+        });
+        bundles.push({
+          device_id: dev.deviceId,
+          role: dev.role,
+          allowed_projects: dev.allowedProjects ?? null,
+          key_epoch: dev.keyEpoch,
+          host_key_epoch: nextHostEpoch,
+          previous_host_pubkey: draft.previousHostKeyPair.publicKey,
+          rotation_proof: rotationProof,
+          relay_ws_url: relayWsUrl!,
+          expires_at: artifacts.expires_at,
+          pairing_fragment: artifacts.pairing_fragment,
+          pairing_url: artifacts.pairing_url,
+        });
+      }
+    },
+  });
+  const webpush = await reconcileCliWebPushPurges(store, stateDir);
+  return okOutput({
+    ok: true,
+    host_id: rotated.hostId,
+    previous_host_pubkey: rotated.previousHostKeyPair.publicKey,
+    host_pubkey: rotated.hostKeyPair.publicKey,
+    previous_host_key_epoch: rotated.previousHostKeyEpoch,
+    host_key_epoch: rotated.hostKeyEpoch,
+    revision: rotated.revision,
+    revoked_all: rotated.revokedAll,
+    rotated_devices: rotated.rotatedDevices.map((d) => d.deviceId),
+    revoked_devices: rotated.revokedDevices.map((d) => d.deviceId),
+    bundles,
+    webpush_cleanup_ok: webpush.webpushCleanupOk,
+    ...(webpush.webpushCleanupPending ? { webpush_cleanup_pending: true } : {}),
+  });
+}
+
+async function runRotateDeviceKeyCommand(args: ParsedBridgeCliArgs, env: NodeJS.ProcessEnv): Promise<BridgeCliResult> {
+  const { stateDir, explicitHostId, defaults } = resolveCommandContext(args, env);
+  const deviceId = validateDeviceId(args.deviceId);
+  const ttlSec = parseTtlSec(args.ttlSec);
+  const ticketSecret = requireTicketSecret(env);
+  const relayWsUrl = assertValidRelayWsUrl(args.relayWsUrl ?? defaults.relayWsUrl ?? '');
+  const pwaBaseUrl = normalizeOptionalPwaBaseUrl(args.pwaBaseUrl ?? defaults.pwaBaseUrl);
+  const deviceToken = resolveOptionalDeviceToken(args, env);
+  const clientPubkey = args.clientPubkey !== undefined ? args.clientPubkey.trim() : undefined;
+  if (args.clientPubkey !== undefined && !clientPubkey) throw new Error('invalid_client_pubkey');
+  const store = await HostBridgeStore.openExisting(stateDir, explicitHostId);
+  const existing = store.getDevice(deviceId);
+  if (!existing) throw new Error('device_not_found');
+  if (existing.revoked) throw new Error('device_revoked');
+  if (clientPubkey) await assertUsableX25519PublicKey(store.hostPrivateKeyPkcs8, clientPubkey);
+  let artifacts!: PairingArtifacts;
+  const rotated = await store.rotateDeviceKeyEpochAsync(deviceId, {
+    clientPublicKey: clientPubkey,
+    deviceToken,
+    beforeCommit: async (draft) => {
+      artifacts = await buildPairingArtifacts({
+        hostId: draft.nextState.hostId,
+        deviceId: draft.nextDevice.deviceId,
+        keyEpoch: draft.nextDevice.keyEpoch,
+        hostKeyEpoch: effectiveHostKeyEpoch(draft.nextState),
+        relayWsUrl,
+        hostPubkey: draft.nextState.hostKeyPair.publicKey,
+        ticketSecret,
+        role: draft.nextDevice.role,
+        ttlSec,
+        pwaBaseUrl,
+      });
+    },
+  });
+  const webpush = await reconcileCliWebPushPurges(store, stateDir);
+  return okOutput({
+    ok: true,
+    host_id: rotated.hostId,
+    device_id: rotated.device.deviceId,
+    mode: rotated.mode,
+    role: rotated.device.role,
+    allowed_projects: rotated.device.allowedProjects ?? null,
+    previous_key_epoch: rotated.previousKeyEpoch,
+    key_epoch: rotated.device.keyEpoch,
+    host_key_epoch: rotated.hostKeyEpoch,
+    host_pubkey: store.hostPublicKey,
+    client_pubkey: rotated.device.clientPublicKey,
+    revision: rotated.revision,
+    relay_ws_url: relayWsUrl,
+    expires_at: artifacts.expires_at,
+    pairing_fragment: artifacts.pairing_fragment,
+    pairing_url: artifacts.pairing_url,
+    webpush_cleanup_ok: webpush.webpushCleanupOk,
+    ...(webpush.webpushCleanupPending ? { webpush_cleanup_pending: true } : {}),
+  });
+}
+
+async function runUpdateDeviceCommand(args: ParsedBridgeCliArgs, env: NodeJS.ProcessEnv): Promise<BridgeCliResult> {
+  const { stateDir, explicitHostId } = resolveCommandContext(args, env);
+  const deviceId = validateDeviceId(args.deviceId);
+  const role = parseOptionalRole(args.role);
+  if (args.allowedProjects !== undefined && args.clearAllowedProjects === true) {
+    throw new Error('invalid_allowed_projects');
+  }
+  const allowedProjects = parseAllowedProjectsFlag(args.allowedProjects);
+  const deviceToken = resolveOptionalDeviceToken(args, env);
+  if (
+    role === undefined &&
+    allowedProjects === undefined &&
+    args.clearAllowedProjects !== true &&
+    deviceToken === undefined
+  ) {
+    throw new Error('no_update_fields');
+  }
+  const store = await HostBridgeStore.openExisting(stateDir, explicitHostId);
+  const updated = await store.updateDeviceAccessAsync(deviceId, {
+    role,
+    allowedProjects,
+    clearAllowedProjects: args.clearAllowedProjects === true,
+    deviceToken,
+  });
+  return okOutput({
+    ok: true,
+    host_id: store.hostId,
+    device_id: updated.device.deviceId,
+    role: updated.device.role,
+    allowed_projects: updated.device.allowedProjects ?? null,
+    key_epoch: updated.device.keyEpoch,
+    revision: updated.revision,
+    changed: updated.changed,
   });
 }
 
@@ -560,6 +837,12 @@ export async function runBridgeCliCommand(
         return await runPairCommand(args, env);
       case 'mint-ticket':
         return await runMintTicketCommand(args, env);
+      case 'rotate-host-key':
+        return await runRotateHostKeyCommand(args, env);
+      case 'rotate-device-key':
+        return await runRotateDeviceKeyCommand(args, env);
+      case 'update-device':
+        return await runUpdateDeviceCommand(args, env);
       case 'revoke':
         return await runRevokeCommand(args, env);
       case 'vapid-keygen':

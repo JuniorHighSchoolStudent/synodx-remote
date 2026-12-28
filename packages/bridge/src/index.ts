@@ -1,4 +1,5 @@
 export * from './hostStore.js';
+export * from './viewerProjection.js';
 export * from './cliCommands.js';
 export * from './localClient.js';
 export * from './mobileFeedAdapter.js';

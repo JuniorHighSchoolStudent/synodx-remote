@@ -20,7 +20,11 @@ import {
 import { HostOutboundBridge } from './bridge.js';
 import { resolveBridgeEnvDefaults, runBridgeCliCommand } from './cliCommands.js';
 import { FeishuLongConnClient, type FeishuLongConnClientOptions } from './feishuLongConn.js';
-import { HostBridgeStore, readAuthoritativeHostState, type HostBridgeState } from './hostStore.js';
+import {
+  AuthoritativeHostStateMonitor,
+  HostBridgeStore,
+  type HostBridgeState,
+} from './hostStore.js';
 import { LoopbackSynodxClient } from './localClient.js';
 import {
   WebPushSubscriptionCoordinator,
@@ -53,6 +57,7 @@ export interface FeishuLongConnEnvDeps {
   maxBackoffMs?: number;
   fetchFn?: typeof fetch;
   nowMs?: () => number;
+  stateMonitor?: AuthoritativeHostStateMonitor;
   readAuthoritativeState?: () => Promise<HostBridgeState | null>;
 }
 
@@ -124,6 +129,7 @@ export function resolveFeishuLongConnEnv(
     maxBackoffMs: optionalPositiveInt(env.FEISHU_MAX_BACKOFF_MS) ?? deps.maxBackoffMs,
     fetchFn: deps.fetchFn,
     nowMs: deps.nowMs,
+    stateMonitor: deps.stateMonitor,
     readAuthoritativeState: deps.readAuthoritativeState,
   };
 }
@@ -225,6 +231,7 @@ export interface WeComCallbackEnvDeps {
   hostPublicKey?: string;
   localClient: Pick<LoopbackSynodxClient, 'executeRpc'>;
   nowMs?: () => number;
+  stateMonitor?: AuthoritativeHostStateMonitor;
   readAuthoritativeState?: ReadAuthStateFn;
 }
 
@@ -284,6 +291,7 @@ export function resolveWeComCallbackEnv(
     callbackDeadlineMs: creds.callbackDeadlineMs,
     maxSkewSec: creds.maxSkewSec,
     nowMs: deps.nowMs,
+    stateMonitor: deps.stateMonitor,
     readAuthoritativeState: deps.readAuthoritativeState,
   };
 }
@@ -336,7 +344,7 @@ export function buildNotifierFromEnv(options: BuildNotifierFromEnvOptions): Noti
     channels.push(new WebPushNotifier({
       vapidKeys: wp.vapidKeys,
       subject: wp.subject,
-      getSubscriptions: () => wp.coordinator.listActiveSubscriptions(wp.readAuthState),
+      getSubscriptions: (summary) => wp.coordinator.listActiveSubscriptions(wp.readAuthState, summary),
       onSubscriptionExpired: async (info) => { await wp.coordinator.removeIfMatching(info); },
       allowLoopbackEndpoint: wp.allowLoopbackEndpoint,
       fetchFn: wp.fetchFn,
@@ -354,6 +362,7 @@ export interface CreateBridgeDaemonFromEnvArgs {
   localSynodxUrl: string;
   relayWsUrl: string;
   relayHostSecret: string;
+  relayTicketSecret?: string;
   pwaBaseUrl?: string;
   enableSseSubscription?: boolean;
   sseAuthToken?: string;
@@ -362,6 +371,7 @@ export interface CreateBridgeDaemonFromEnvArgs {
   sseTelemetryThrottleMs?: number;
   sseMaxEventBytes?: number;
   pingIntervalMs?: number;
+  reconcileIntervalMs?: number;
   initialBackoffMs?: number;
   maxBackoffMs?: number;
   fetchFn?: typeof fetch;
@@ -376,6 +386,7 @@ export interface CreateBridgeDaemonFromEnvArgs {
 export interface BridgeDaemonFromEnv {
   bridge: HostOutboundBridge;
   store: HostBridgeStore;
+  stateMonitor: AuthoritativeHostStateMonitor;
   localClient: LoopbackSynodxClient;
   webPushCoordinator: WebPushSubscriptionCoordinator;
   webPushEnv: ResolvedWebPushEnv | undefined;
@@ -392,12 +403,16 @@ export async function createBridgeDaemonFromEnv(
     explicitHostId: args.explicitHostId,
     fallbackHostId: args.fallbackHostId,
   });
+  const stateMonitor = new AuthoritativeHostStateMonitor({
+    stateFilePath: store.stateFilePath,
+    expectedHostId: store.hostId,
+    initialState: store.snapshot(),
+  });
   const localClient = new LoopbackSynodxClient(args.localSynodxUrl, {
     hostId: store.hostId,
     fetchFn: args.fetchFn,
   });
-  const readAuthState: ReadAuthStateFn = args.readAuthoritativeState ?? (() =>
-    readAuthoritativeHostState(store.stateFilePath, store.hostId, store.hostPublicKey));
+  const readAuthState: ReadAuthStateFn = args.readAuthoritativeState ?? (() => stateMonitor.read());
   const webPushCoordinator = new WebPushSubscriptionCoordinator(args.stateDir);
   const webPushEnv = resolveWebPushEnv(env, args.stateDir);
   const wecomCallbackConfig = resolveWeComCallbackEnv(env, {
@@ -405,7 +420,8 @@ export async function createBridgeDaemonFromEnv(
     store,
     localClient,
     nowMs: args.nowMs,
-    readAuthoritativeState: readAuthState,
+    stateMonitor,
+    readAuthoritativeState: args.readAuthoritativeState,
   });
   const wecomCallbackHandler = wecomCallbackConfig
     ? new WeComCallbackHandler(wecomCallbackConfig)
@@ -423,22 +439,32 @@ export async function createBridgeDaemonFromEnv(
       lookupFn: args.webPushLookupFn,
     } : undefined,
   });
-  const effectiveFeishuOpts = args.feishuLongConnOptions ?? resolveFeishuLongConnEnv(env, {
-    stateDir: args.stateDir,
-    store,
-    localClient,
-    sseProjectId: args.sseProjectId,
-  });
+  const effectiveFeishuOpts = args.feishuLongConnOptions
+    ? {
+        ...args.feishuLongConnOptions,
+        stateMonitor,
+      }
+    : resolveFeishuLongConnEnv(env, {
+        stateDir: args.stateDir,
+        store,
+        localClient,
+        sseProjectId: args.sseProjectId,
+        stateMonitor,
+      });
   const feishuLongConn = effectiveFeishuOpts
     ? new FeishuLongConnClient(effectiveFeishuOpts)
     : undefined;
+  const relayTicketSecret = args.relayTicketSecret ?? (env.RELAY_TICKET_SECRET?.trim() || undefined);
   const bridge = new HostOutboundBridge({
     relayWsUrl: args.relayWsUrl,
     relayHostSecret: args.relayHostSecret,
+    relayTicketSecret,
     localSynodxUrl: args.localSynodxUrl,
     store,
+    stateMonitor,
     notifier,
     pingIntervalMs: args.pingIntervalMs,
+    reconcileIntervalMs: args.reconcileIntervalMs,
     initialBackoffMs: args.initialBackoffMs,
     maxBackoffMs: args.maxBackoffMs,
     fetchFn: args.fetchFn,
@@ -454,10 +480,10 @@ export async function createBridgeDaemonFromEnv(
     webPushAllowLoopbackEndpoint: args.webPushAllowLoopbackEndpoint,
     webPushLookupFn: args.webPushLookupFn,
     wecomCallbackHandler,
-    readAuthoritativeState: readAuthState,
+    readAuthoritativeState: args.readAuthoritativeState,
   });
   return {
-    bridge, store, localClient, webPushCoordinator, webPushEnv,
+    bridge, store, stateMonitor, localClient, webPushCoordinator, webPushEnv,
     wecomCallbackHandler, notifier, feishuLongConn,
   };
 }
@@ -499,6 +525,7 @@ async function main(): Promise<void> {
     localSynodxUrl: cfg.localSynodxUrl,
     relayWsUrl,
     relayHostSecret,
+    relayTicketSecret: process.env.RELAY_TICKET_SECRET?.trim() || undefined,
     pwaBaseUrl: cfg.pwaBaseUrl,
     enableSseSubscription: enableSse,
     sseAuthToken: process.env.SYNODX_SSE_TOKEN || undefined,

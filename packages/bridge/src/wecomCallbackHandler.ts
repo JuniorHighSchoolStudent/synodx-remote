@@ -7,8 +7,8 @@ import {
   type WeComCardCallbackResult,
   type WeComUserIdBinding,
 } from '@synodx/notifier';
-import { RPC_SCHEMA, type RpcRequestEnvelope } from '@synodx/protocol';
-import { readAuthoritativeHostState, type AuthoritativeHostStateResult } from './hostStore.js';
+import { isProjectAllowed, RPC_SCHEMA, type RpcRequestEnvelope } from '@synodx/protocol';
+import { AuthoritativeHostStateMonitor } from './hostStore.js';
 import type { LoopbackSynodxClient } from './localClient.js';
 import type { ReadAuthStateFn } from './webpushStore.js';
 
@@ -54,6 +54,7 @@ export interface WeComCallbackHandlerConfig {
   nowMs?: () => number;
   /** Monotonic elapsed clock for receipt-relative deadline accounting. */
   monotonicNowMs?: () => number;
+  stateMonitor?: AuthoritativeHostStateMonitor;
   readAuthoritativeState?: ReadAuthStateFn;
 }
 
@@ -107,12 +108,13 @@ function isRetryableRpcStatus(status: number): boolean {
   return status === 401 || status === 408 || status === 429 || status >= 500;
 }
 
-/** Relay-facing WeCom callback handler with strict owner RBAC and exactly-once dedupe. */
+/** Relay-facing WeCom callback handler with strict owner RBAC, project scope, and exactly-once dedupe. */
 export class WeComCallbackHandler {
   private readonly config: WeComCallbackHandlerConfig;
   private readonly nowMs: () => number;
   private readonly monotonicNowMs: () => number;
   private readonly callbackDeadlineMs: number;
+  private readonly stateMonitor: AuthoritativeHostStateMonitor;
   private readonly deduper = new BoundedEventDeduper<WeComCachedHttpOutcome>();
 
   constructor(config: WeComCallbackHandlerConfig) {
@@ -120,6 +122,17 @@ export class WeComCallbackHandler {
     this.nowMs = config.nowMs ?? (() => Date.now());
     this.monotonicNowMs = config.monotonicNowMs ?? (() => performance.now());
     this.callbackDeadlineMs = config.callbackDeadlineMs ?? 2200;
+    this.stateMonitor =
+      config.stateMonitor ??
+      new AuthoritativeHostStateMonitor({
+        stateFilePath: config.stateFilePath,
+        expectedHostId: config.hostId,
+        initialHostPublicKey: config.hostPublicKey,
+      });
+  }
+
+  get authoritativeStateMonitor(): AuthoritativeHostStateMonitor {
+    return this.stateMonitor;
   }
 
   async handleRequest(req: WeComCallbackReqFrame): Promise<WeComCallbackResFrame> {
@@ -246,11 +259,7 @@ export class WeComCallbackHandler {
     try {
       const authPromise = this.config.readAuthoritativeState
         ? this.config.readAuthoritativeState()
-        : readAuthoritativeHostState(
-          this.config.stateFilePath,
-          this.config.hostId,
-          this.config.hostPublicKey,
-        );
+        : this.stateMonitor.read();
       void authPromise.catch(() => undefined);
       const authResult = await Promise.race([authPromise, gate.promise]);
       if (gate.expired() || gate.signal.aborted || deadlineMonoMs - this.monotonicNowMs() <= 0
@@ -258,13 +267,12 @@ export class WeComCallbackHandler {
         settlement.abort();
         return reply(req.callback_id, 503, 'retry_later');
       }
-      const auth = authResult;
-      if (!auth.ok) {
+      if (!authResult.ok) {
         settlement.abort();
         return reply(req.callback_id, 503, 'retry_later');
       }
-      const dev = auth.state.devices[parsed.actorDeviceId];
-      if (!dev || dev.revoked || dev.role !== 'owner') {
+      const dev = authResult.state.devices[parsed.actorDeviceId];
+      if (!dev || dev.revoked || dev.role !== 'owner' || !isProjectAllowed(parsed.projectId, dev.allowedProjects)) {
         if (!settlement.commit(FORBIDDEN_OUTCOME)) {
           settlement.abort();
           return reply(req.callback_id, 503, 'retry_later');
@@ -307,7 +315,6 @@ export class WeComCallbackHandler {
         },
       },
     };
-    // Final pre-dispatch deadline check with zero timer operations afterwards.
     if (gate.expired() || gate.signal.aborted || deadlineMonoMs - this.monotonicNowMs() <= 0) {
       settlement.abort();
       return reply(req.callback_id, 503, 'retry_later');
