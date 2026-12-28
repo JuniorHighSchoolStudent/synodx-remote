@@ -1612,7 +1612,7 @@ describe('WeCom callback crypto, RBAC, and notifier egress hardening', () => {
     }
   });
 
-  it('gives shared gettoken an independent deadline so an earlier timeout does not abort a later caller', async () => {
+  it('gives shared gettoken an extending deadline so an earlier timeout does not abort a later caller', async () => {
     vi.useFakeTimers();
     try {
       let tokenFetches = 0;
@@ -1623,7 +1623,16 @@ describe('WeCom callback crypto, RBAC, and notifier egress hardening', () => {
         if (url.includes('/gettoken')) {
           tokenFetches += 1;
           gettokenSignal = init?.signal ?? undefined;
-          await new Promise((resolve) => setTimeout(resolve, 150));
+          await new Promise<void>((resolve, reject) => {
+            const signal = init?.signal ?? undefined;
+            if (signal?.aborted) { reject(new Error('aborted')); return; }
+            const onAbort = () => { clearTimeout(timer); reject(new Error('aborted')); };
+            signal?.addEventListener('abort', onAbort, { once: true });
+            const timer = setTimeout(() => {
+              signal?.removeEventListener('abort', onAbort);
+              resolve();
+            }, 150);
+          });
           return new Response(JSON.stringify({ errcode: 0, access_token: 'tok_1', expires_in: 7200 }), { status: 200 });
         }
         postSignal = init?.signal ?? undefined;
@@ -1638,19 +1647,57 @@ describe('WeCom callback crypto, RBAC, and notifier egress hardening', () => {
         requestTimeoutMs: 120,
         fetchFn: fetchImpl,
       });
+      const started = Date.now();
       const earlier = notifier.send(helpSummary());
       await vi.advanceTimersByTimeAsync(50);
       const later = notifier.send(helpSummary());
       await vi.advanceTimersByTimeAsync(70);
       await expect(earlier).resolves.toEqual({ channel: 'wecom-app', ok: false, error: 'wecom_timeout' });
+      expect(Date.now() - started).toBeLessThan(145);
+      expect(gettokenSignal?.aborted).toBe(false);
       await vi.advanceTimersByTimeAsync(30);
       await expect(later).resolves.toEqual({ channel: 'wecom-app', ok: true });
       expect(tokenFetches).toBe(1);
-      expect(gettokenSignal?.aborted).toBe(true);
       expect(postSignal?.aborted).toBe(false);
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it('releases an orphaned refresh promptly when gettoken ignores AbortSignal and never caches its stale token', async () => {
+    let tokenFetches = 0;
+    const sentTokens: string[] = [];
+    const fetchImpl = (async (input: string | URL | Request) => {
+      const url = String(input);
+      if (url.includes('/gettoken')) {
+        tokenFetches += 1;
+        if (tokenFetches === 1) {
+          await new Promise((resolve) => setTimeout(resolve, 120));
+          return new Response(JSON.stringify({ errcode: 0, access_token: 'stale_token', expires_in: 7200 }), { status: 200 });
+        }
+        return new Response(JSON.stringify({ errcode: 0, access_token: 'fresh_token', expires_in: 7200 }), { status: 200 });
+      }
+      sentTokens.push(new URL(url).searchParams.get('access_token') ?? '');
+      return new Response(JSON.stringify({ errcode: 0 }), { status: 200 });
+    }) as typeof fetch;
+    const notifier = new WeComNotifier({
+      corpId: 'ww1',
+      corpSecret: 'CORP_SECRET',
+      agentId: 1000002,
+      toUser: 'u',
+      pwaBaseUrl: 'https://example.com',
+      requestTimeoutMs: 40,
+      fetchFn: fetchImpl,
+    });
+    const started = Date.now();
+    const first = await notifier.send(helpSummary());
+    expect(first).toEqual({ channel: 'wecom-app', ok: false, error: 'wecom_timeout' });
+    expect(Date.now() - started).toBeLessThan(100);
+    await new Promise((resolve) => setTimeout(resolve, Math.max(0, 140 - (Date.now() - started))));
+    const second = await notifier.send(helpSummary());
+    expect(second).toEqual({ channel: 'wecom-app', ok: true });
+    expect(tokenFetches).toBe(2);
+    expect(sentTokens).toEqual(['fresh_token']);
   });
 
   it('waitWithSignal respects each caller deadline without cancelling the shared work', async () => {
@@ -1671,6 +1718,7 @@ describe('WeCom callback crypto, RBAC, and notifier egress hardening', () => {
     try {
       let tokenFetches = 0;
       let badPostCount = 0;
+      const observedErrcodes: number[] = [];
       const posts: Array<{ token: string; taskId: string }> = [];
       const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
         const url = String(input);
@@ -1683,9 +1731,11 @@ describe('WeCom callback crypto, RBAC, and notifier egress hardening', () => {
         const taskId = String((body.template_card as Record<string, unknown>).task_id);
         posts.push({ token, taskId });
         if (token === 'tok_1') {
-          badPostCount += 1;
-          await new Promise((resolve) => setTimeout(resolve, badPostCount === 1 ? 5 : 25));
-          return new Response(JSON.stringify({ errcode: badPostCount === 1 ? 40014 : 42001, errmsg: 'invalid token' }), { status: 200 });
+          const ordinal = ++badPostCount;
+          await new Promise((resolve) => setTimeout(resolve, ordinal === 1 ? 10 : 60));
+          const errcode = ordinal === 1 ? 40014 : 42001;
+          observedErrcodes.push(errcode);
+          return new Response(JSON.stringify({ errcode, errmsg: 'invalid token' }), { status: 200 });
         }
         return new Response(JSON.stringify({ errcode: 0 }), { status: 200 });
       }) as typeof fetch;
@@ -1703,6 +1753,7 @@ describe('WeCom callback crypto, RBAC, and notifier egress hardening', () => {
       expect(b).toEqual({ channel: 'wecom-app', ok: true });
       expect(tokenFetches).toBe(2);
       expect(posts).toHaveLength(4);
+      expect(observedErrcodes).toEqual([40014, 42001]);
       const tokensByTask = new Map<string, string[]>();
       for (const post of posts) {
         const seen = tokensByTask.get(post.taskId) ?? [];
