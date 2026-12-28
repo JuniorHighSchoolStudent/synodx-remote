@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>io.synodx.bridge</string>
+  <!--
+    /etc/synodx/bridge.env must be owned by the LaunchAgent user account and
+    readable only by that account (chown to the LaunchAgent user; chmod 600
+    /etc/synodx/bridge.env). Node 24 loads it via the env-file flag in
+    ProgramArguments at launch time; all secrets and endpoints come from the
+    env file, so never embed them in this plist.
+  -->
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/local/bin/node</string>
+    <string>--env-file=/etc/synodx/bridge.env</string>
+    <string>/opt/synodx-remote/packages/bridge/dist/cli.js</string>
+    <string>run</string>
+  </array>
+  <key>WorkingDirectory</key>
+  <string>/opt/synodx-remote</string>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>BRIDGE_STATE_DIR</key>
+    <string>/usr/local/var/synodx-bridge</string>
+  </dict>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>StandardOutPath</key>
+  <string>/var/log/synodx/bridge.out.log</string>
+  <key>StandardErrorPath</key>
+  <string>/var/log/synodx/bridge.err.log</string>
+</dict>
+</plist>

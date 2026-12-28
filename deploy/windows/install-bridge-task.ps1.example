@@ -1,0 +1,68 @@
+# Installs the SynodX PC Bridge Daemon as a Windows Scheduled Task.
+# Run from an elevated PowerShell prompt after copying deploy/.env.example to $EnvFile.
+param(
+  [string]$RepoDir = 'C:\Program Files\synodx-remote',
+  [string]$EnvFile = 'C:\ProgramData\synodx-bridge\bridge.env',
+  [string]$StateDir = 'C:\ProgramData\synodx-bridge',
+  [string]$TaskName = 'SynodXBridge',
+  [string]$NodeExe = 'node.exe'
+)
+
+$ErrorActionPreference = 'Stop'
+
+$bridgeCli = Join-Path $RepoDir 'packages\bridge\dist\cli.js'
+if (-not (Test-Path -LiteralPath $bridgeCli)) {
+  throw "Bridge CLI not found: $bridgeCli"
+}
+
+if (-not (Test-Path -LiteralPath $StateDir)) {
+  New-Item -ItemType Directory -Path $StateDir -Force | Out-Null
+}
+
+# Fail closed if the access-controlled env file is missing or still holds placeholders.
+# Validate with Node 24's built-in util.parseEnv via $NodeExe: the exact same parser
+# used by --env-file at task runtime, in memory ONLY. Never persist credentials
+# into machine-wide or user-wide env vars.
+if (-not (Test-Path -LiteralPath $EnvFile)) {
+  throw "Env file not found: $EnvFile"
+}
+$nodeValidateScript = @'
+const fs = require('node:fs');
+const { parseEnv } = require('node:util');
+const envFile = process.argv[1];
+const env = parseEnv(fs.readFileSync(envFile, 'utf8'));
+for (const key of ['RELAY_HOST_SECRET', 'RELAY_WS_URL']) {
+  const val = String(env[key] ?? '').trim();
+  if (!val || /(replace-with-|changeme|your-|<.*>|example)/i.test(val)) {
+    console.error(`Mandatory ${key} is missing or still a placeholder in ${envFile}`);
+    process.exit(1);
+  }
+}
+'@
+& $NodeExe -e $nodeValidateScript $EnvFile
+if ($LASTEXITCODE -ne 0) {
+  throw "Env file validation failed for $EnvFile (use util.parseEnv-compatible KEY=VALUE syntax)"
+}
+
+# Node 24 --env-file loads $EnvFile into the task process at execution time only.
+# BRIDGE_STATE_DIR can also be set inside $EnvFile (ACL restricted to the service account);
+# --state-dir preserves the parameterized override within the task process only.
+$action = New-ScheduledTaskAction -Execute $NodeExe `
+  -Argument "--env-file=`"$EnvFile`" `"$RepoDir\packages\bridge\dist\cli.js`" run --state-dir `"$StateDir`"" `
+  -WorkingDirectory $RepoDir
+$trigger = New-ScheduledTaskTrigger -AtStartup
+$settings = New-ScheduledTaskSettingsSet `
+  -AllowStartIfOnBatteries `
+  -DontStopIfGoingOnBatteries `
+  -StartWhenAvailable `
+  -RestartCount 3 `
+  -RestartInterval (New-TimeSpan -Minutes 1) `
+  -ExecutionTimeLimit (New-TimeSpan -Days 0)
+
+Register-ScheduledTask `
+  -TaskName $TaskName `
+  -Action $action `
+  -Trigger $trigger `
+  -Settings $settings `
+  -Description 'SynodX PC Bridge Daemon' `
+  -Force
