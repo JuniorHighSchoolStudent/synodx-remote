@@ -50,7 +50,7 @@
         "4. 密文内 RPC 与事件协议（`synodx-rpc/1`）",
         "5. 脱敏通知与卡片回调契约"
       ],
-      "doc_sha256": "81b911d9f63827dbf9a30705c39e47349615280ac1bde010fb0763e4d058b218",
+      "doc_sha256": "e9951493baa1c56efcd6b1a5902e3fc68c708f367518b52e64ddcbd6574e6b54",
       "bound_code_paths": [
         "packages/protocol/src/types.ts",
         "packages/protocol/src/e2ee.ts",

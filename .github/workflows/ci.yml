@@ -123,7 +123,12 @@ jobs:
           set -euo pipefail
           HOST_SECRET="$(openssl rand -hex 32)"
           TICKET_SECRET="$(openssl rand -hex 32)"
-          CID="$(docker run -d \
+          CONTAINER_NAME="synodx-relay-smoke-${GITHUB_RUN_ID:-local}-${GITHUB_RUN_ATTEMPT:-1}-$$"
+          BODY_FILE="$(mktemp)"
+          trap 'rm -f "$BODY_FILE"; docker rm -f "$CONTAINER_NAME" >/dev/null 2>&1 || true' EXIT
+
+          docker run -d \
+            --name "$CONTAINER_NAME" \
             --read-only \
             --memory=128m \
             --cpus=0.25 \
@@ -131,39 +136,44 @@ jobs:
             -e RELAY_DRAIN_TIMEOUT_MS=3000 \
             -e "RELAY_HOST_SECRET=${HOST_SECRET}" \
             -e "RELAY_TICKET_SECRET=${TICKET_SECRET}" \
-            synodx-relay-smoke:ci)"
-          trap 'docker rm -f "$CID" >/dev/null 2>&1 || true' EXIT
+            synodx-relay-smoke:ci >/dev/null
 
-          HEALTH_OK=0
-          for _ in $(seq 1 40); do
-            if RESPONSE="$(curl -fsS http://127.0.0.1:18790/health 2>/dev/null)"; then
-              if printf '%s' "$RESPONSE" | grep -q '"ok":true' && printf '%s' "$RESPONSE" | grep -q '"draining":false'; then
-                HEALTH_OK=1
-                break
-              fi
+          READY=0
+          DEADLINE_EPOCH=$(( $(date +%s) + 20 ))
+          while [ "$(date +%s)" -lt "$DEADLINE_EPOCH" ]; do
+            RUNNING="$(docker inspect --format '{{.State.Running}}' "$CONTAINER_NAME" 2>/dev/null || echo false)"
+            if [ "$RUNNING" != 'true' ]; then
+              echo 'container exited before health check passed' >&2
+              docker logs "$CONTAINER_NAME" >&2 || true
+              exit 1
             fi
-            sleep 0.5
+            HTTP_STATUS="$(curl -sS --connect-timeout 2 --max-time 3 -o "$BODY_FILE" -w '%{http_code}' http://127.0.0.1:18790/health || echo 000)"
+            if [ "$HTTP_STATUS" = '200' ] && python3 -c "import json, sys; d = json.load(open(sys.argv[1], encoding='utf-8')); sys.exit(0 if d.get('ok') is True and d.get('draining') is False else 1)" "$BODY_FILE"; then
+              READY=1
+              break
+            fi
+            sleep 0.2
           done
-          if [ "$HEALTH_OK" -ne 1 ]; then
+          if [ "$READY" -ne 1 ]; then
             echo 'health check timed out' >&2
-            docker logs "$CID" >&2 || true
+            docker logs "$CONTAINER_NAME" >&2 || true
             exit 1
           fi
 
           START_MS="$(date +%s%3N)"
-          docker stop -t 10 "$CID" >/dev/null
+          docker stop -t 10 "$CONTAINER_NAME" >/dev/null
           STOP_MS="$(date +%s%3N)"
           ELAPSED_MS=$((STOP_MS - START_MS))
           echo "graceful stop elapsed: ${ELAPSED_MS}ms"
 
-          EXIT_CODE="$(docker wait "$CID")"
+          EXIT_CODE="$(docker wait "$CONTAINER_NAME")"
           if [ "$EXIT_CODE" != '0' ]; then
             echo "unexpected container exit code: ${EXIT_CODE}" >&2
-            docker logs "$CID" >&2 || true
+            docker logs "$CONTAINER_NAME" >&2 || true
             exit 1
           fi
 
-          OOM_KILLED="$(docker inspect --format '{{.State.OOMKilled}}' "$CID")"
+          OOM_KILLED="$(docker inspect --format '{{.State.OOMKilled}}' "$CONTAINER_NAME")"
           if [ "$OOM_KILLED" != 'false' ]; then
             echo "container was OOM killed: ${OOM_KILLED}" >&2
             exit 1

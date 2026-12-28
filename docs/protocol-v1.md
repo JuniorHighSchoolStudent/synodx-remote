@@ -92,7 +92,14 @@ sequenceDiagram
 
 ### 2.6 有界密文环形缓冲与逐出水位线
 - 除每桶 `256` 帧 / `10 分钟` TTL 外，新增全局字节上限 `maxBufferedBytes = 32 MiB` 与桶数上限 `maxBufferedBuckets = 512`，按最旧写入顺序逐出，防止内存放大。
-- 每桶维护 `evictedSeqWatermark`（已被逐出帧的最高 `seq`，初始 `0`）；重连拉取 `afterSeq` 时若 `afterSeq < evictedSeqWatermark`（严格 `<`，保证 `afterSeq === evictedSeqWatermark` 时合法补帧仍可用）、`afterSeq > latestSeq` 或桶已不存在且 `afterSeq > 0`，返回 `resync_required` 提示客户端重拉完整快照；否则按 `replay`（`afterSeq === latestSeq` 为 `up_to_date`）补发。
+- 每桶维护 `evictedSeqWatermark`（已被逐出帧的最高 `seq`，初始 `0`）。
+- **重连补帧触发门控**：仅当客户端重连查询参数 `after_seq > 0` 时，中继才向环形缓冲发起补帧判定（`server.ts`）；`after_seq === 0`（首次连接或全量拉取）不触发补帧与 `resync_required` 判定。
+- **触发 `resync_required` 的四类完备条件**（`ringBuffer.ts`）：
+  1. **桶已被清空或不存在**：桶不存在或保留窗口已空（`oldest === undefined`，如 TTL 全部过期）且 `afterSeq > 0`；`afterSeq === 0` 仍视为 `up_to_date`。
+  2. **未来游标**：`afterSeq > latestSeq`。
+  3. **驱逐水位线越界**：`afterSeq < evictedSeqWatermark`（`evictedSeqWatermark` 为该桶已驱逐帧中的最高序号，初始为 `0`）。
+  4. **保留窗口缺口（retained-window gap）**：`afterSeq < oldest - 1`，其中 `oldest` 为当前保留窗口内最旧帧的序号。
+- 以上条件均不满足时按 `replay` 补发（`afterSeq === latestSeq` 返回 `up_to_date`）。特别地，`afterSeq === evictedSeqWatermark` **仅在保留窗口与游标连续（即不存在 `afterSeq < oldest - 1` 缺口）时**允许正常补帧；若保留窗口最旧帧序号 `oldest > afterSeq + 1`（例如跳过序号或非连续写入），即使 `afterSeq === evictedSeqWatermark` 仍必须返回 `resync_required`。
 
 ### 2.7 优雅停机排空（WS `1001`）
 - `SIGINT` / `SIGTERM` 或 `relay.close({ drainTimeoutMs })` 触发后立即置 `draining = true`（`GET /health` 返回 `503`，新 Upgrade 与 `POST /egress/wecom` 均以 `503` 拒绝）。

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -17,6 +17,10 @@ const CLEAN = { assumeMissingDist: true, repoRoot: REPO_ROOT };
 const ALL_PACKAGES = ['protocol', 'notifier', 'relay', 'bridge', 'pwa'];
 const ALL_TEST_DIRS = ALL_PACKAGES.map((pkg) => WORKSPACE_META[pkg].testTarget);
 const DISCOVERED_SCRIPT_TESTS = discoverScriptTests(REPO_ROOT);
+const EXPECTED_SCRIPT_TESTS = readdirSync(path.join(REPO_ROOT, 'scripts'))
+  .filter((f) => f.endsWith('.test.ts'))
+  .sort()
+  .map((f) => `scripts/${f}`);
 
 describe('incremental affected test planner (scripts/test-affected.mjs)', () => {
   it('fans out protocol changes to all 5 workspaces in topological order', () => {
@@ -63,7 +67,7 @@ describe('incremental affected test planner (scripts/test-affected.mjs)', () => 
       expect(plan.runAll).toBe(true);
       expect(plan.affectedPackages).toEqual(ALL_PACKAGES);
       expect(plan.buildPackages).toEqual(ALL_PACKAGES);
-      expect(plan.testTargets).toEqual([...ALL_TEST_DIRS, ...DISCOVERED_SCRIPT_TESTS]);
+      expect(plan.testTargets).toEqual([...ALL_TEST_DIRS, ...EXPECTED_SCRIPT_TESTS]);
       expect(new Set(plan.testTargets).size).toBe(plan.testTargets.length);
     }
   });
@@ -127,13 +131,45 @@ describe('S5 clean-checkout incremental plans (assumeMissingDist: true)', () => 
     expect(plan.runAll).toBe(false);
     expect(plan.affectedPackages).toEqual([]);
     expect(plan.checkGovernance).toBe(true);
-    expect(DISCOVERED_SCRIPT_TESTS).toEqual([
-      'scripts/check-governance.test.ts',
-      'scripts/deploy-templates.test.ts',
-      'scripts/test-affected.test.ts',
-    ]);
-    expect(plan.testTargets).toEqual(DISCOVERED_SCRIPT_TESTS);
+    expect(DISCOVERED_SCRIPT_TESTS).toEqual(EXPECTED_SCRIPT_TESTS);
+    expect(plan.testTargets).toEqual(EXPECTED_SCRIPT_TESTS);
     expect(plan.buildPackages).toEqual(['protocol']);
+  });
+
+  it('dynamically discovers all scripts/*.test.ts in a controlled fixture and excludes non-test files', () => {
+    const fixtureRoot = mkdtempSync(path.join(tmpdir(), 'synodx-scripts-fixture-'));
+    try {
+      const scriptsDir = path.join(fixtureRoot, 'scripts');
+      mkdirSync(scriptsDir, { recursive: true });
+      for (const name of [
+        'z-extra.test.ts',
+        'a-first.test.ts',
+        'deploy-templates.test.ts',
+        'helper.mjs',
+        'README.md',
+      ]) {
+        writeFileSync(path.join(scriptsDir, name), 'export {};\n');
+      }
+      const fixtureOpts = { assumeMissingDist: true, repoRoot: fixtureRoot };
+      const expected = [
+        'scripts/a-first.test.ts',
+        'scripts/deploy-templates.test.ts',
+        'scripts/z-extra.test.ts',
+      ];
+
+      expect(discoverScriptTests(fixtureRoot)).toEqual(expected);
+
+      const scriptsPlan = computeAffectedPlan(['scripts/live-e2e.mjs'], fixtureOpts);
+      expect(scriptsPlan.testTargets).toEqual(expected);
+      expect(scriptsPlan.testTargets).not.toContain('scripts/helper.mjs');
+      expect(scriptsPlan.testTargets).not.toContain('scripts/README.md');
+
+      const deployPlan = computeAffectedPlan(['deploy/.env.example'], fixtureOpts);
+      expect(deployPlan.testTargets).toEqual(['scripts/deploy-templates.test.ts']);
+      expect(deployPlan.buildPackages).toEqual(['protocol']);
+    } finally {
+      rmSync(fixtureRoot, { recursive: true, force: true });
+    }
   });
 
   it('relay-only changes fan out to bridge and pwa with full upstream build closure', () => {
@@ -169,13 +205,13 @@ describe('S5 clean-checkout incremental plans (assumeMissingDist: true)', () => 
     expect(viaPackage.runAll).toBe(true);
     expect(viaPackage.affectedPackages).toEqual(ALL_PACKAGES);
     expect(viaPackage.buildPackages).toEqual(ALL_PACKAGES);
-    expect(viaPackage.testTargets).toEqual([...ALL_TEST_DIRS, ...DISCOVERED_SCRIPT_TESTS]);
+    expect(viaPackage.testTargets).toEqual([...ALL_TEST_DIRS, ...EXPECTED_SCRIPT_TESTS]);
 
     const viaForceAll = computeAffectedPlan([], { ...CLEAN, forceAll: true });
     expect(viaForceAll.runAll).toBe(true);
     expect(viaForceAll.affectedPackages).toEqual(ALL_PACKAGES);
     expect(viaForceAll.buildPackages).toEqual(ALL_PACKAGES);
-    expect(viaForceAll.testTargets).toEqual([...ALL_TEST_DIRS, ...DISCOVERED_SCRIPT_TESTS]);
+    expect(viaForceAll.testTargets).toEqual([...ALL_TEST_DIRS, ...EXPECTED_SCRIPT_TESTS]);
     expect(new Set(viaForceAll.testTargets).size).toBe(viaForceAll.testTargets.length);
   });
 });
