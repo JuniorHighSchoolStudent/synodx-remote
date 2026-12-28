@@ -1665,39 +1665,48 @@ describe('WeCom callback crypto, RBAC, and notifier egress hardening', () => {
   });
 
   it('releases an orphaned refresh promptly when gettoken ignores AbortSignal and never caches its stale token', async () => {
-    let tokenFetches = 0;
-    const sentTokens: string[] = [];
-    const fetchImpl = (async (input: string | URL | Request) => {
-      const url = String(input);
-      if (url.includes('/gettoken')) {
-        tokenFetches += 1;
-        if (tokenFetches === 1) {
-          await new Promise((resolve) => setTimeout(resolve, 120));
-          return new Response(JSON.stringify({ errcode: 0, access_token: 'stale_token', expires_in: 7200 }), { status: 200 });
+    vi.useFakeTimers();
+    try {
+      let tokenFetches = 0;
+      const postedTokens: string[] = [];
+      let resolveFirstToken!: (res: Response) => void;
+      const firstTokenPromise = new Promise<Response>((r) => { resolveFirstToken = r; });
+      const fetchImpl = (async (input: string | URL | Request) => {
+        const url = String(input);
+        if (url.includes('/gettoken')) {
+          tokenFetches += 1;
+          if (tokenFetches === 1) return firstTokenPromise; // ignores init?.signal and never settles on its own
+          return new Response(JSON.stringify({ errcode: 0, access_token: 'fresh_token', expires_in: 7200 }), { status: 200 });
         }
-        return new Response(JSON.stringify({ errcode: 0, access_token: 'fresh_token', expires_in: 7200 }), { status: 200 });
-      }
-      sentTokens.push(new URL(url).searchParams.get('access_token') ?? '');
-      return new Response(JSON.stringify({ errcode: 0 }), { status: 200 });
-    }) as typeof fetch;
-    const notifier = new WeComNotifier({
-      corpId: 'ww1',
-      corpSecret: 'CORP_SECRET',
-      agentId: 1000002,
-      toUser: 'u',
-      pwaBaseUrl: 'https://example.com',
-      requestTimeoutMs: 40,
-      fetchFn: fetchImpl,
-    });
-    const started = Date.now();
-    const first = await notifier.send(helpSummary());
-    expect(first).toEqual({ channel: 'wecom-app', ok: false, error: 'wecom_timeout' });
-    expect(Date.now() - started).toBeLessThan(100);
-    await new Promise((resolve) => setTimeout(resolve, Math.max(0, 140 - (Date.now() - started))));
-    const second = await notifier.send(helpSummary());
-    expect(second).toEqual({ channel: 'wecom-app', ok: true });
-    expect(tokenFetches).toBe(2);
-    expect(sentTokens).toEqual(['fresh_token']);
+        postedTokens.push(new URL(url).searchParams.get('access_token') ?? '');
+        return new Response(JSON.stringify({ errcode: 0 }), { status: 200 });
+      }) as typeof fetch;
+      const notifier = new WeComNotifier({
+        corpId: 'ww1',
+        corpSecret: 'CORP_SECRET',
+        agentId: 1000002,
+        toUser: 'u',
+        pwaBaseUrl: 'https://example.com',
+        requestTimeoutMs: 40,
+        fetchFn: fetchImpl,
+      });
+      const firstPromise = notifier.send(helpSummary());
+      await vi.advanceTimersByTimeAsync(45);
+      await expect(firstPromise).resolves.toEqual({ channel: 'wecom-app', ok: false, error: 'wecom_timeout' });
+      // Caller 2 succeeds while Call #1 is still unresolved: inFlightRefresh was released independently.
+      await expect(notifier.send(helpSummary())).resolves.toEqual({ channel: 'wecom-app', ok: true });
+      expect(tokenFetches).toBe(2);
+      expect(postedTokens).toEqual(['fresh_token']);
+      // Late resolution of the orphaned Call #1 must never pollute the cached token.
+      resolveFirstToken(new Response(JSON.stringify({ errcode: 0, access_token: 'stale_token', expires_in: 7200 }), { status: 200 }));
+      await Promise.resolve();
+      await Promise.resolve();
+      await expect(notifier.send(helpSummary())).resolves.toEqual({ channel: 'wecom-app', ok: true });
+      expect(tokenFetches).toBe(2);
+      expect(postedTokens).toEqual(['fresh_token', 'fresh_token']);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('waitWithSignal respects each caller deadline without cancelling the shared work', async () => {
