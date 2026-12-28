@@ -1,87 +1,193 @@
-import { sanitizeNotifySummary, type NotifySummary } from '@synodx/protocol';
+import {
+  buildWeComMessageBody,
+  buildWeComTaskId,
+  projectExternalNotifySummary,
+  type NotifySummary,
+  type WeComEgressPayload,
+} from '@synodx/protocol';
 import { buildDeepLink } from './feishu.js';
 import type { NotificationResult, NotifierChannel, WeComNotifierConfig } from './types.js';
+
+const DEFAULT_API_BASE = 'https://qyapi.weixin.qq.com';
+const DEFAULT_TIMEOUT_MS = 8000;
+
+interface WeComTokenResponse {
+  errcode?: number;
+  errmsg?: string;
+  access_token?: string;
+  expires_in?: number;
+}
+
+interface WeComSendResponse {
+  errcode?: number;
+  errmsg?: string;
+}
+
+function apiBase(cfg: WeComNotifierConfig): string {
+  return (cfg.apiBaseUrl ?? DEFAULT_API_BASE).replace(/\/+$/, '');
+}
+
+function requestTimeoutMs(cfg: WeComNotifierConfig): number {
+  return typeof cfg.requestTimeoutMs === 'number' &&
+    Number.isSafeInteger(cfg.requestTimeoutMs) &&
+    cfg.requestTimeoutMs > 0
+    ? cfg.requestTimeoutMs
+    : DEFAULT_TIMEOUT_MS;
+}
+
+function safeError(cfg: WeComNotifierConfig, err: unknown): string {
+  let message = err instanceof Error ? err.message : 'wecom_network_error';
+  for (const secret of [cfg.corpSecret, cfg.relayAuthToken]) {
+    if (secret) message = message.split(secret).join('[redacted]');
+  }
+  return /^[a-z0-9_]+$/.test(message) ? message : 'wecom_network_error';
+}
+
+async function parseSendResponse(res: Response): Promise<WeComSendResponse> {
+  try {
+    return (await res.json()) as WeComSendResponse;
+  } catch {
+    throw new Error('wecom_invalid_json');
+  }
+}
 
 export class WeComNotifier implements NotifierChannel {
   readonly name = 'wecom-app';
   private readonly cfg: WeComNotifierConfig;
   private readonly fetchImpl: typeof fetch;
   private cachedToken: { token: string; expiresAt: number } | null = null;
+  private inFlightTokenPromise: Promise<string> | null = null;
 
   constructor(cfg: WeComNotifierConfig) {
     this.cfg = cfg;
     this.fetchImpl = cfg.fetchFn ?? globalThis.fetch;
   }
 
-  private async sendViaRelayEgress(summary: NotifySummary, url: string): Promise<NotificationResult> {
-    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-    if (this.cfg.relayAuthToken) {
-      headers['X-Synodx-Relay-Auth'] = `Bearer ${this.cfg.relayAuthToken}`;
-    }
-    const res = await this.fetchImpl(this.cfg.relayEgressUrl!, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({
-        corp_id: this.cfg.corpId,
-        corp_secret: this.cfg.corpSecret,
-        agent_id: this.cfg.agentId,
-        to_user: this.cfg.toUser,
-        summary,
-        url,
-      }),
-    });
-    if (!res.ok) return { channel: this.name, ok: false, error: `egress_http_${res.status}` };
-    const data = (await res.json().catch(() => ({}))) as { ok?: boolean; error?: string };
-    return data.ok ? { channel: this.name, ok: true } : { channel: this.name, ok: false, error: data.error ?? 'egress_failed' };
+  private invalidateToken(): void {
+    this.cachedToken = null;
   }
 
-  private async getDirectAccessToken(): Promise<string> {
-    const now = Date.now();
-    if (this.cachedToken && this.cachedToken.expiresAt > now + 30_000) {
-      return this.cachedToken.token;
-    }
+  private async fetchDirectAccessToken(signal: AbortSignal): Promise<string> {
     const qs = new URLSearchParams({ corpid: this.cfg.corpId, corpsecret: this.cfg.corpSecret });
-    const res = await this.fetchImpl(`https://qyapi.weixin.qq.com/cgi-bin/gettoken?${qs.toString()}`);
+    const res = await this.fetchImpl(`${apiBase(this.cfg)}/cgi-bin/gettoken?${qs.toString()}`, {
+      method: 'GET',
+      redirect: 'error',
+      signal,
+    });
     if (!res.ok) throw new Error(`wecom_token_http_${res.status}`);
-    const data = (await res.json()) as { errcode?: number; errmsg?: string; access_token?: string; expires_in?: number };
-    if (data.errcode !== 0 || !data.access_token) {
-      throw new Error(data.errmsg ?? `wecom_token_${data.errcode ?? 'err'}`);
-    }
-    this.cachedToken = { token: data.access_token, expiresAt: now + (data.expires_in ?? 7200) * 1000 };
+    const data = (await res.json()) as WeComTokenResponse;
+    if (data.errcode !== undefined && data.errcode !== 0) throw new Error(`wecom_token_error_${data.errcode}`);
+    if (typeof data.access_token !== 'string' || !data.access_token) throw new Error('wecom_token_missing');
+    const ttlMs = typeof data.expires_in === 'number' && Number.isFinite(data.expires_in) && data.expires_in > 60
+      ? Math.min((data.expires_in - 60) * 1000, 7_200_000)
+      : 0;
+    this.cachedToken = { token: data.access_token, expiresAt: Date.now() + ttlMs };
     return data.access_token;
   }
 
+  private async getDirectAccessToken(signal: AbortSignal): Promise<string> {
+    if (this.cachedToken && this.cachedToken.expiresAt > Date.now() + 30_000) {
+      return this.cachedToken.token;
+    }
+    if (this.inFlightTokenPromise) return this.inFlightTokenPromise;
+    this.inFlightTokenPromise = this.fetchDirectAccessToken(signal).finally(() => {
+      this.inFlightTokenPromise = null;
+    });
+    return this.inFlightTokenPromise;
+  }
+
+  private async postDirectMessage(
+    token: string,
+    body: Record<string, unknown>,
+    signal: AbortSignal,
+  ): Promise<WeComSendResponse> {
+    const url = `${apiBase(this.cfg)}/cgi-bin/message/send?access_token=${encodeURIComponent(token)}`;
+    const res = await this.fetchImpl(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+      redirect: 'error',
+      signal,
+    });
+    if (!res.ok) throw new Error(`wecom_http_${res.status}`);
+    return parseSendResponse(res);
+  }
+
+  private async sendDirect(body: Record<string, unknown>, signal: AbortSignal): Promise<NotificationResult> {
+    const token = await this.getDirectAccessToken(signal);
+    let data = await this.postDirectMessage(token, body, signal);
+    if (data.errcode === 40014 || data.errcode === 42001) {
+      this.invalidateToken();
+      const freshToken = await this.getDirectAccessToken(signal);
+      data = await this.postDirectMessage(freshToken, body, signal);
+    }
+    return data.errcode === 0
+      ? { channel: this.name, ok: true }
+      : { channel: this.name, ok: false, error: `wecom_error_${data.errcode ?? 'unknown'}` };
+  }
+
+  private async sendViaRelayEgress(
+    summary: NotifySummary,
+    url: string,
+    interactive: boolean,
+    taskId: string | undefined,
+    signal: AbortSignal,
+  ): Promise<NotificationResult> {
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (this.cfg.relayAuthToken) headers['X-Synodx-Relay-Auth'] = `Bearer ${this.cfg.relayAuthToken}`;
+    const payload: WeComEgressPayload = {
+      corp_id: this.cfg.corpId,
+      corp_secret: this.cfg.corpSecret,
+      agent_id: this.cfg.agentId,
+      to_user: this.cfg.toUser,
+      summary,
+      url,
+      interactive_buttons: interactive,
+    };
+    if (taskId !== undefined) payload.task_id = taskId;
+    const res = await this.fetchImpl(this.cfg.relayEgressUrl!, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(payload),
+      redirect: 'error',
+      signal,
+    });
+    if (!res.ok) throw new Error(`egress_http_${res.status}`);
+    const data = (await res.json().catch(() => ({}))) as { ok?: boolean };
+    return data.ok ? { channel: this.name, ok: true } : { channel: this.name, ok: false, error: 'egress_failed' };
+  }
+
   async send(rawSummary: NotifySummary): Promise<NotificationResult> {
-    const summary = sanitizeNotifySummary(rawSummary);
+    const summary = projectExternalNotifySummary(rawSummary, 'sanitized_card');
     const url = buildDeepLink(this.cfg.pwaBaseUrl, summary.deep_link_fragment);
+    const interactive = this.cfg.enableInteractiveButtons === true;
+    const taskId = interactive
+      ? buildWeComTaskId({
+          hostId: summary.host_id,
+          projectId: summary.scope_project_id,
+          targetId: summary.target_id,
+          expectedRevision: summary.expected_revision,
+        })
+      : undefined;
+    const body = buildWeComMessageBody({
+      toUser: this.cfg.toUser,
+      agentId: this.cfg.agentId,
+      summary,
+      url,
+      enableInteractiveButtons: interactive,
+      taskId,
+    });
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), requestTimeoutMs(this.cfg));
     try {
       if (this.cfg.relayEgressUrl) {
-        return await this.sendViaRelayEgress(summary, url);
+        return await this.sendViaRelayEgress(summary, url, interactive, taskId, controller.signal);
       }
-      const token = await this.getDirectAccessToken();
-      const res = await this.fetchImpl(
-        `https://qyapi.weixin.qq.com/cgi-bin/message/send?access_token=${encodeURIComponent(token)}`,
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            touser: this.cfg.toUser,
-            msgtype: 'textcard',
-            agentid: this.cfg.agentId,
-            textcard: {
-              title: `[SynodX · ${summary.project_id}] ${summary.title}`,
-              description: summary.summary,
-              url,
-              btntxt: summary.action_kind === 'view_only' ? '查看详情' : '前往审批',
-            },
-          }),
-        },
-      );
-      if (!res.ok) return { channel: this.name, ok: false, error: `wecom_http_${res.status}` };
-      const data = (await res.json()) as { errcode?: number; errmsg?: string };
-      return data.errcode === 0 ? { channel: this.name, ok: true } : { channel: this.name, ok: false, error: data.errmsg ?? `wecom_${data.errcode}` };
+      return await this.sendDirect(body, controller.signal);
     } catch (err) {
-      return { channel: this.name, ok: false, error: err instanceof Error ? err.message : 'wecom_send_failed' };
+      return { channel: this.name, ok: false, error: safeError(this.cfg, err) };
+    } finally {
+      clearTimeout(timer);
     }
   }
 }

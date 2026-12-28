@@ -1,4 +1,11 @@
+import { createDecipheriv, createECDH, createHash, createPrivateKey, createPublicKey, generateKeyPairSync, hkdfSync, randomBytes, verify, type KeyObject } from 'node:crypto';
+import http from 'node:http';
 import { describe, expect, it } from 'vitest';
+import {
+  encodeWeComActionKey,
+  fromBase64Url,
+  toBase64Url,
+} from '@synodx/protocol';
 import {
   BoundedEventDeduper,
   buildFeishuCardActionToast,
@@ -6,23 +13,40 @@ import {
   buildFeishuDataResponseFrame,
   buildFeishuPingFrame,
   buildFeishuPongFrame,
+  buildVapidAuthHeader,
   decodeFeishuFrame,
+  decryptWebPushPayload,
+  deriveWeComEventId,
+  encryptWebPushPayload,
+  encryptWeComMessage,
+  decryptWeComMessage,
   encodeFeishuFrame,
   extractFeishuServiceId,
+  extractWeComXmlFields,
   FeishuAppNotifier,
   FeishuChunkAssembler,
   FeishuWebhookNotifier,
+  generateVapidKeyPair,
   getFeishuHeader,
   NotificationDispatcher,
   parseFeishuBindingsJson,
   parseFeishuCardAction,
   parseFeishuCardCallback,
   parseFeishuWsEndpointResponse,
+  parseWeComBindingsJson,
+  parseWeComCardCallback,
+  resolveSafePushTarget,
+  validateVapidConfig,
+  verifyWeComSignature,
+  verifyWeComUrlChallenge,
   WeComNotifier,
+  WebPushNotifier,
   type FeishuActionOutcome,
   type FeishuOpenIdBinding,
   type FeishuPbFrame,
   type NotifySummary,
+  type WebPushActiveSubscription,
+  type WebPushVapidKeyPair,
 } from './index.js';
 
 describe('@synodx/notifier', () => {
@@ -804,3 +828,529 @@ describe('toast and bindings helpers', () => {
     }
   });
 });
+
+const RFC_UA_PUB = 'BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcxaOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNtoIAiw4';
+const RFC_UA_PRIV = 'q1dXpw3UpT5VOmu_cf_v6ih07Aems3njxI-JWgLcM94';
+const RFC_AS_PUB = 'BP4z9KsN6nGRTbVYI_c7VJSPQTBtkgcy27mlmlMoZIIgDll6e3vCYLocInmYWAmS6TlzAC8wEqKK6PBru3jl7A8';
+const RFC_AS_PRIV = 'yfWPiYE-n46HLnH0KqZOF1fJJU3MYrct3AELtAQ-oRw';
+const RFC_AUTH = 'BTBZMqHH6r4Tts7J_aSIgg';
+const RFC_SALT = 'DGv6ra1nlYgDCS1FRnbzlw';
+const RFC_PLAINTEXT = 'When I grow up, I want to be a watermelon';
+const RFC_EXPECTED_BODY = 'DGv6ra1nlYgDCS1FRnbzlwAAEABBBP4z9KsN6nGRTbVYI_c7VJSPQTBtkgcy27mlmlMoZIIgDll6e3vCYLocInmYWAmS6TlzAC8wEqKK6PBru3jl7A_yl95bQpu6cVPTpK4Mqgkf1CXztLVBSt2Ks3oZwbuwXPXLWyouBWLVWGNWQexSgSxsj_Qulcy4a-fN';
+const RFC_EXPECTED_IKM = 'S4lYMb_L0FxCeq0WhDx813KgSYqU26kOyzWUdsXYyrg';
+const RFC_EXPECTED_CEK = 'oIhVW04MRdy2XN9CiKLxTg';
+const RFC_EXPECTED_NONCE = '4h_95klXJ5E_qnoN';
+
+function privateKeyFromRawScalar(d: string): KeyObject {
+  const scalar = Buffer.from(fromBase64Url(d));
+  const ecdh = createECDH('prime256v1');
+  ecdh.setPrivateKey(scalar);
+  const pub = ecdh.getPublicKey();
+  return createPrivateKey({
+    key: {
+      kty: 'EC',
+      crv: 'P-256',
+      d,
+      x: pub.subarray(1, 33).toString('base64url'),
+      y: pub.subarray(33, 65).toString('base64url'),
+    },
+    format: 'jwk',
+  });
+}
+
+function makeUaKeys(): { p256dh: string; auth: string; privateKey: KeyObject; rawPublic: Uint8Array } {
+  const scalar = randomBytes(32);
+  const ecdh = createECDH('prime256v1');
+  ecdh.setPrivateKey(scalar);
+  const rawPublic = ecdh.getPublicKey();
+  const privateKey = createPrivateKey({
+    key: {
+      kty: 'EC',
+      crv: 'P-256',
+      d: scalar.toString('base64url'),
+      x: rawPublic.subarray(1, 33).toString('base64url'),
+      y: rawPublic.subarray(33, 65).toString('base64url'),
+    },
+    format: 'jwk',
+  });
+  const auth = randomBytes(16);
+  return { p256dh: toBase64Url(rawPublic), auth: toBase64Url(auth), privateKey, rawPublic };
+}
+
+function makeSubscription(endpoint: string, keys: ReturnType<typeof makeUaKeys>): WebPushActiveSubscription {
+  return {
+    subscriptionId: 'sub-1',
+    deviceId: 'dev-1',
+    clientPublicKey: 'client-key',
+    keyEpoch: 3,
+    endpoint,
+    keys: { p256dh: keys.p256dh, auth: keys.auth },
+  };
+}
+
+function parseVapidHeader(header: string): { jwt: string; key: string; signingInput: string; signature: Buffer; payload: Record<string, unknown> } {
+  const match = /^vapid t=([A-Za-z0-9_.-]+), k=([A-Za-z0-9_-]+)$/.exec(header);
+  if (!match) throw new Error('invalid_vapid_header');
+  const parts = match[1]!.split('.');
+  if (parts.length !== 3) throw new Error('invalid_jwt');
+  const payload = JSON.parse(Buffer.from(fromBase64Url(parts[1]!)).toString('utf8')) as Record<string, unknown>;
+  return {
+    jwt: match[1]!,
+    key: match[2]!,
+    signingInput: `${parts[0]}.${parts[1]}`,
+    signature: Buffer.from(fromBase64Url(parts[2]!)),
+    payload,
+  };
+}
+
+function makeAesKey(): string {
+  for (;;) {
+    const candidate = randomBytes(32).toString('base64').replace(/=+$/, '');
+    if (!/[+/]/.test(candidate)) return candidate;
+  }
+}
+
+function weComXml(fields: Record<string, string>): string {
+  return `<xml>${Object.entries(fields).map(([k, v]) => `<${k}><![CDATA[${v}]]></${k}>`).join('')}</xml>`;
+}
+
+describe('WebPush VAPID (RFC 8291 / 8292 / 8030)', () => {
+  it('matches RFC 8291 Appendix A normative IKM, CEK, NONCE, header, and ciphertext', () => {
+    const ecdhSecret = Buffer.from(fromBase64Url('kyrL1jIIOHEzg3sM2ZWRHDRB62YACZhhSlknJ672kSs'));
+    const uaPubRaw = Buffer.from(fromBase64Url(RFC_UA_PUB));
+    const asPubRaw = Buffer.from(fromBase64Url(RFC_AS_PUB));
+    const authSecret = Buffer.from(fromBase64Url(RFC_AUTH));
+    const salt = Buffer.from(fromBase64Url(RFC_SALT));
+    const keyInfo = Buffer.concat([Buffer.from('WebPush: info\0', 'utf8'), uaPubRaw, asPubRaw]);
+    const ikm = Buffer.from(hkdfSync('sha256', ecdhSecret, authSecret, keyInfo, 32));
+    const cek = Buffer.from(hkdfSync('sha256', ikm, salt, Buffer.from('Content-Encoding: aes128gcm\0', 'utf8'), 16));
+    const nonce = Buffer.from(hkdfSync('sha256', ikm, salt, Buffer.from('Content-Encoding: nonce\0', 'utf8'), 12));
+    expect(toBase64Url(ikm)).toBe(RFC_EXPECTED_IKM);
+    expect(toBase64Url(cek)).toBe(RFC_EXPECTED_CEK);
+    expect(toBase64Url(nonce)).toBe(RFC_EXPECTED_NONCE);
+
+    const encrypted = encryptWebPushPayload(Buffer.from(RFC_PLAINTEXT, 'utf8'), { p256dh: RFC_UA_PUB, auth: RFC_AUTH }, {
+      salt,
+      senderPrivateKey: privateKeyFromRawScalar(RFC_AS_PRIV),
+      senderPublicKeyRaw: asPubRaw,
+      recordSize: 4096,
+    });
+    expect(toBase64Url(encrypted)).toBe(RFC_EXPECTED_BODY);
+    expect(encrypted.byteLength).toBe(144);
+    const decrypted = decryptWebPushPayload(encrypted, privateKeyFromRawScalar(RFC_UA_PRIV), uaPubRaw, authSecret);
+    expect(Buffer.from(decrypted).toString('utf8')).toBe(RFC_PLAINTEXT);
+  });
+
+  it('signs RFC 8292 ES256 VAPID JWT with an independent key from ECDH and enforces config', () => {
+    const keys = generateVapidKeyPair();
+    expect(() => validateVapidConfig(keys, 'mailto:ops@example.com')).not.toThrow();
+    expect(fromBase64Url(keys.publicKey)[0]).toBe(0x04);
+    const nowSec = 1700000000;
+    const header = buildVapidAuthHeader({
+      endpoint: 'https://push.example.net/push/abc',
+      subject: 'mailto:ops@example.com',
+      ...keys,
+      jwtTtlSec: 43200,
+      nowSec,
+    });
+    const parsed = parseVapidHeader(header);
+    expect(parsed.key).toBe(keys.publicKey);
+    expect(parsed.payload).toEqual({ aud: 'https://push.example.net', exp: nowSec + 43200, sub: 'mailto:ops@example.com' });
+    const pubKey = createPublicKey({
+      key: Buffer.concat([Buffer.from('3059301306072a8648ce3d020106082a8648ce3d030107034200', 'hex'), Buffer.from(fromBase64Url(keys.publicKey))]),
+      format: 'der',
+      type: 'spki',
+    });
+    expect(verify('sha256', Buffer.from(parsed.signingInput), { key: pubKey, dsaEncoding: 'ieee-p1363' }, parsed.signature)).toBe(true);
+    const capped = parseVapidHeader(buildVapidAuthHeader({ endpoint: 'https://push.example.net/p', subject: 'mailto:a@b.c', ...keys, jwtTtlSec: 999999, nowSec }));
+    expect(capped.payload.exp).toBe(nowSec + 86400);
+  });
+
+  it('rejects invalid VAPID keys, mismatched keypairs, and non mailto/https subjects', () => {
+    const keys = generateVapidKeyPair();
+    const other = generateVapidKeyPair();
+    expect(() => validateVapidConfig({ publicKey: other.publicKey, privateKey: keys.privateKey }, 'mailto:a@b.c')).toThrow('invalid_vapid_key_pair_mismatch');
+    expect(() => validateVapidConfig({ publicKey: 'AQ', privateKey: keys.privateKey }, 'mailto:a@b.c')).toThrow('invalid_vapid_public_key');
+    for (const subject of ['', 'http://example.com', 'mailto:a@b.c\n', 'ops@example.com', 'mailto:bad']) {
+      expect(() => validateVapidConfig(keys, subject), subject).toThrow('invalid_vapid_subject');
+    }
+  });
+
+  it('emits RFC 8030 §5.2 headers, distinct TTL, redirect=error, and lockscreen_minimal payload', async () => {
+    const vapidKeys = generateVapidKeyPair();
+    const uaKeys = makeUaKeys();
+    const captured: Array<{ headers: Record<string, string>; body: Uint8Array; init: RequestInit }> = [];
+    const fetchImpl = (async (_input: string | URL | Request, init?: RequestInit) => {
+      captured.push({ headers: (init?.headers ?? {}) as Record<string, string>, body: new Uint8Array(init?.body as Uint8Array), init: init! });
+      return new Response(null, { status: 201 });
+    }) as typeof fetch;
+    const notifier = new WebPushNotifier({
+      vapidKeys,
+      subject: 'mailto:ops@example.com',
+      getSubscriptions: () => [makeSubscription('https://93.184.216.34/push/1', uaKeys)],
+      fetchFn: fetchImpl,
+      jwtTtlSec: 43200,
+      deliveryTtlSec: 300,
+    });
+    const res = await notifier.send({
+      severity: 'action_required',
+      project_id: 'synodx',
+      title: 'SECRET RAW PROMPT sk-abcdefghijklmnop',
+      summary: 'SECRET RAW SUMMARY C:\\secret\\key.pem',
+      action_kind: 'help_request',
+      target_id: 'help:101',
+      deep_link_fragment: '#/approvals/help:101',
+    });
+    expect(res).toEqual({ channel: 'webpush', ok: true });
+    expect(captured).toHaveLength(1);
+    const sent = captured[0]!;
+    expect(sent.headers['Authorization']).toMatch(/^vapid t=/);
+    expect(sent.headers['Content-Encoding']).toBe('aes128gcm');
+    expect(sent.headers['Content-Type']).toBe('application/octet-stream');
+    expect(sent.headers['Content-Length']).toBe(String(sent.body.byteLength));
+    expect(sent.headers['TTL']).toBe('300');
+    expect(sent.headers['TTL']).not.toBe('43200');
+    expect(sent.headers['Urgency']).toBe('high');
+    expect(sent.init.redirect).toBe('error');
+    expect(sent.init.signal).toBeInstanceOf(AbortSignal);
+    const decrypted = Buffer.from(decryptWebPushPayload(sent.body, uaKeys.privateKey, uaKeys.rawPublic, fromBase64Url(uaKeys.auth))).toString('utf8');
+    expect(JSON.parse(decrypted)).toMatchObject({ schema: 'synodx-webpush-msg/1', severity: 'action_required', action_kind: 'help_request', target_id: 'help:101' });
+    expect(decrypted).not.toContain('SECRET RAW');
+    expect(decrypted).not.toContain('sk-abcdefghijklmnop');
+    expect(toBase64Url(sent.body.subarray(21, 86))).not.toBe(vapidKeys.publicKey);
+  });
+
+  it('blocks insecure schemes, credentials, loopback, metadata, CGNAT, and tunnel IPv6 targets', async () => {
+    const blocked = [
+      'https://localhost/p', 'https://a.localhost/p', 'https://127.0.0.1/p',
+      'https://[::1]/p', 'https://10.1.2.3/p', 'https://169.254.169.254/p',
+      'https://100.64.0.1/p', 'https://[fc00::1]/p', 'https://[::ffff:127.0.0.1]/p',
+      'https://[::ffff:7f00:1]/p', 'https://[2002::1]/p', 'https://[2001:0000::1]/p',
+      'https://[64:ff9b::10.0.0.1]/p', 'https://192.168.1.1/p', 'https://172.16.0.1/p',
+      'https://0.0.0.0/p', 'https://224.0.0.1/p',
+    ];
+    for (const endpoint of blocked) {
+      await expect(resolveSafePushTarget(endpoint), endpoint).rejects.toThrow('webpush_endpoint_blocked_ip');
+    }
+    await expect(resolveSafePushTarget('http://push.example.net/p')).rejects.toThrow('webpush_endpoint_insecure');
+    await expect(resolveSafePushTarget('https://u:p@push.example.net/p')).rejects.toThrow('webpush_endpoint_credentials_forbidden');
+    const mixedLookup = async () => [{ address: '93.184.216.34', family: 4 }, { address: '10.0.0.1', family: 4 }];
+    await expect(resolveSafePushTarget('https://push.example.net/p', { lookupFn: mixedLookup })).rejects.toThrow('webpush_endpoint_blocked_ip');
+    const ok = await resolveSafePushTarget('https://93.184.216.34/push/1');
+    expect(ok).toMatchObject({ pinnedIp: '93.184.216.34', family: 4 });
+  });
+
+  it('rejects redirects and supports explicit allowLoopbackEndpoint with strict loopback gating', async () => {
+    const lookupFn = async () => [{ address: '127.0.0.1', family: 4 }];
+    const loopback = await resolveSafePushTarget('http://push.example.net:8080/p', { allowLoopbackEndpoint: true, lookupFn });
+    expect(loopback).toMatchObject({ pinnedIp: '127.0.0.1', family: 4 });
+    await expect(resolveSafePushTarget('http://93.184.216.34/p', { allowLoopbackEndpoint: true })).rejects.toThrow('webpush_endpoint_not_loopback');
+    await expect(resolveSafePushTarget('http://u:p@127.0.0.1/p', { allowLoopbackEndpoint: true })).rejects.toThrow('webpush_endpoint_credentials_forbidden');
+    const vapidKeys = generateVapidKeyPair();
+    const fetchImpl = (async () => new Response(null, { status: 302, headers: { Location: 'https://evil.example/' } })) as typeof fetch;
+    const notifier = new WebPushNotifier({
+      vapidKeys,
+      subject: 'mailto:ops@example.com',
+      getSubscriptions: () => [makeSubscription('http://push.example.net:8080/p', makeUaKeys())],
+      allowLoopbackEndpoint: true,
+      lookupFn,
+      fetchFn: fetchImpl,
+    });
+    await expect(notifier.send(helpSummary())).resolves.toEqual({ channel: 'webpush', ok: false, error: 'webpush_redirect_forbidden' });
+  });
+
+  it('delivers via real pinned loopback HTTP transport with custom lookup and no redirect following', async () => {
+    const uaKeys = makeUaKeys();
+    const received: Array<{ headers: http.IncomingHttpHeaders; body: Buffer }> = [];
+    const server = http.createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on('data', (c: Buffer) => chunks.push(c));
+      req.on('end', () => {
+        received.push({ headers: req.headers, body: Buffer.concat(chunks) });
+        if (req.url === '/redirect') {
+          res.writeHead(302, { Location: 'http://127.0.0.1/other' });
+          res.end();
+        } else {
+          res.writeHead(201);
+          res.end();
+        }
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    try {
+      const port = (server.address() as { port: number }).port;
+      const vapidKeys = generateVapidKeyPair();
+      const notifier = new WebPushNotifier({
+        vapidKeys,
+        subject: 'mailto:ops@example.com',
+        getSubscriptions: () => [makeSubscription(`http://push.example.net:${port}/ok`, uaKeys)],
+        allowLoopbackEndpoint: true,
+        lookupFn: async () => [{ address: '127.0.0.1', family: 4 }],
+      });
+      const res = await notifier.send(helpSummary());
+      expect(res).toEqual({ channel: 'webpush', ok: true });
+      expect(received).toHaveLength(1);
+      expect(received[0]!.headers['content-encoding']).toBe('aes128gcm');
+      expect(received[0]!.headers['ttl']).toBe('300');
+      expect(Buffer.from(decryptWebPushPayload(received[0]!.body, uaKeys.privateKey, uaKeys.rawPublic, fromBase64Url(uaKeys.auth))).toString('utf8')).toContain('synodx-webpush-msg/1');
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it('isolates a 410 recipient via Promise.allSettled while delivering to a healthy recipient', async () => {
+    const vapidKeys = generateVapidKeyPair();
+    const healthyKeys = makeUaKeys();
+    const expiredKeys = makeUaKeys();
+    const healthy = makeSubscription('https://93.184.216.34/ok', healthyKeys);
+    const expired = makeSubscription('https://93.184.216.34/gone', expiredKeys);
+    const expiredInfos: unknown[] = [];
+    const bodies: Record<string, Uint8Array> = {};
+    const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes('/gone')) return new Response(null, { status: 410 });
+      bodies[url] = new Uint8Array(init?.body as Uint8Array);
+      return new Response(null, { status: 201 });
+    }) as typeof fetch;
+    const notifier = new WebPushNotifier({
+      vapidKeys,
+      subject: 'mailto:ops@example.com',
+      getSubscriptions: () => [expired, healthy],
+      onSubscriptionExpired: (info) => { expiredInfos.push(info); throw new Error('callback failure'); },
+      fetchFn: fetchImpl,
+    });
+    const res = await notifier.send({
+      severity: 'action_required',
+      project_id: 'synodx',
+      title: 'RAW SECRET PROMPT',
+      summary: 'RAW SECRET SUMMARY',
+      action_kind: 'help_request',
+      target_id: 'help:101',
+      deep_link_fragment: '#/approvals/help:101',
+    });
+    expect(res).toEqual({ channel: 'webpush', ok: true });
+    expect(expiredInfos).toEqual([{ endpoint: expired.endpoint, subscriptionId: 'sub-1', deviceId: 'dev-1', clientPublicKey: 'client-key', keyEpoch: 3 }]);
+    const plaintext = Buffer.from(decryptWebPushPayload(bodies['https://93.184.216.34/ok']!, healthyKeys.privateKey, healthyKeys.rawPublic, fromBase64Url(healthyKeys.auth))).toString('utf8');
+    expect(plaintext).toContain('synodx-webpush-msg/1');
+    expect(plaintext).not.toContain('RAW SECRET');
+  });
+});
+
+describe('WeCom callback crypto, RBAC, and notifier egress hardening', () => {
+  it('round-trips WXBizMsgCrypt with published layout including pad=24 and pad=32', () => {
+    const aesKey = makeAesKey();
+    const key = Buffer.from(fromBase64Url(aesKey));
+    const iv = key.subarray(0, 16);
+    const corpId = 'ww1234567890';
+    const random16 = Buffer.from('0123456789abcdef', 'utf8');
+    for (const [len, expectedPad] of [[8, 24], [0, 32]] as const) {
+      const plaintext = 'A'.repeat(len);
+      const encrypted = encryptWeComMessage(aesKey, corpId, plaintext, random16);
+      expect(decryptWeComMessage(aesKey, corpId, encrypted)).toBe(plaintext);
+      const decipher = createDecipheriv('aes-256-cbc', key, iv);
+      decipher.setAutoPadding(false);
+      const decrypted = Buffer.concat([decipher.update(Buffer.from(encrypted, 'base64')), decipher.final()]);
+      const pad = decrypted[decrypted.length - 1]!;
+      expect(pad).toBe(expectedPad);
+      for (let i = decrypted.length - pad; i < decrypted.length; i += 1) expect(decrypted[i]).toBe(pad);
+      expect(decrypted.subarray(0, 16).equals(random16)).toBe(true);
+      expect(decrypted.readUInt32BE(16)).toBe(len);
+      expect(decrypted.subarray(20, 20 + len).toString('utf8')).toBe(plaintext);
+      expect(decrypted.subarray(20 + len, decrypted.length - pad).toString('utf8')).toBe(corpId);
+    }
+  });
+
+  it('rejects receiveId mismatch, invalid padding, invalid key, and SHA-1 signature mismatch', () => {
+    const aesKey = makeAesKey();
+    const encrypted = encryptWeComMessage(aesKey, 'ww_corp_ok', 'hello', Buffer.alloc(16, 7));
+    expect(() => decryptWeComMessage(aesKey, 'ww_corp_bad', encrypted)).toThrow('wecom_receive_id_mismatch');
+    const raw = Buffer.from(encrypted, 'base64');
+    raw[raw.length - 1] = raw[raw.length - 1]! ^ 0xff;
+    expect(() => decryptWeComMessage(aesKey, 'ww_corp_ok', raw.toString('base64'))).toThrow('invalid_wecom_padding');
+    expect(() => decryptWeComMessage('short', 'ww_corp_ok', encrypted)).toThrow('invalid_wecom_encoding_aes_key');
+    const sig = createHashSha1(['tok', '1700000000', 'n', encrypted]);
+    expect(verifyWeComSignature('tok', '1700000000', 'n', encrypted, sig)).toBe(true);
+    expect(verifyWeComSignature('tok', '1700000000', 'n', encrypted, '0'.repeat(40))).toBe(false);
+    expect(verifyWeComSignature('tok', '1700000000', 'n', encrypted, 'nothex')).toBe(false);
+  });
+
+  it('verifies WeCom GET URL challenge and rejects tampered signature or oversized plaintext', () => {
+    const aesKey = makeAesKey();
+    const token = 'wecom-token';
+    const echostr = encryptWeComMessage(aesKey, 'ww_corp', 'challenge-ok');
+    const timestamp = '1700000000';
+    const nonce = 'nonce-1';
+    const signature = createHashSha1([token, timestamp, nonce, echostr]);
+    expect(verifyWeComUrlChallenge({ token, encodingAesKey: aesKey, corpId: 'ww_corp', msgSignature: signature, timestamp, nonce, echostr })).toEqual({ ok: true, echostr: 'challenge-ok' });
+    expect(verifyWeComUrlChallenge({ token, encodingAesKey: aesKey, corpId: 'ww_corp', msgSignature: 'f'.repeat(40), timestamp, nonce, echostr })).toEqual({ ok: false, error: 'invalid_wecom_signature' });
+    const big = encryptWeComMessage(aesKey, 'ww_corp', 'x'.repeat(16385));
+    const bigSig = createHashSha1([token, timestamp, nonce, big]);
+    expect(verifyWeComUrlChallenge({ token, encodingAesKey: aesKey, corpId: 'ww_corp', msgSignature: bigSig, timestamp, nonce, echostr: big })).toEqual({ ok: false, error: 'wecom_echostr_too_large' });
+  });
+
+  it('extracts bounded XML fields and fails closed on DOCTYPE/ENTITY and oversize bodies', () => {
+    expect(extractWeComXmlFields('<xml><MsgType><![CDATA[event]]></MsgType><Event>template_card_event</Event></xml>')).toEqual({ MsgType: 'event', Event: 'template_card_event' });
+    for (const bad of [
+      '<!DOCTYPE foo [<!ENTITY x "y">]><xml/>',
+      '<xml><!ENTITY x "y"><Encrypt>boom</Encrypt></xml>',
+      `<xml><Encrypt>${'x'.repeat(40000)}</Encrypt></xml>`,
+    ]) {
+      expect(() => extractWeComXmlFields(bad)).toThrow();
+    }
+  });
+
+  it('rejects non-event MsgType, non-template_card_event Event, expired CreateTime, and XML bombs', () => {
+    const bindings = [{ userId: 'u_owner', deviceId: 'dev-owner', role: 'owner' as const }];
+    const key = encodeWeComActionKey({ decision: 'approve', hostId: 'host-1', projectId: 'proj:1', expectedRevision: 4, targetId: 'help:101' })!;
+    expect(key).toContain('|');
+    const base = { ToUserName: 'ww_corp', FromUserName: 'u_owner', CreateTime: '1700000000', MsgType: 'event', Event: 'template_card_event', EventKey: key, AgentID: '1000002', TaskId: 'sx_task1' };
+    expect(parseWeComCardCallback(weComXml({ ...base, MsgType: 'text' }), bindings, { nowSec: 1700000000 })).toEqual({ ok: false, error: 'unsupported_wecom_event' });
+    expect(parseWeComCardCallback(weComXml({ ...base, Event: 'subscribe' }), bindings, { nowSec: 1700000000 })).toEqual({ ok: false, error: 'unsupported_wecom_event' });
+    expect(parseWeComCardCallback(weComXml({ ...base, CreateTime: '1699999000' }), bindings, { nowSec: 1700000000 })).toEqual({ ok: false, error: 'wecom_event_expired' });
+    expect(parseWeComCardCallback('<!DOCTYPE x><xml/>', bindings, { nowSec: 1700000000 })).toEqual({ ok: false, error: 'wecom_xml_forbidden_doctype' });
+    expect(parseWeComCardCallback(weComXml(base), bindings, { nowSec: 1700000000, expectedAgentId: 999 })).toEqual({ ok: false, error: 'invalid_wecom_agent_id' });
+  });
+
+  it('enforces owner-only RBAC and returns canonical note for colon-bearing help target', () => {
+    const key = encodeWeComActionKey({ decision: 'reject', hostId: 'host-1', projectId: 'proj:1', expectedRevision: 4, targetId: 'help:101' })!;
+    const fields = { ToUserName: 'ww_corp', FromUserName: 'u_owner', CreateTime: '1700000000', MsgType: 'event', Event: 'template_card_event', EventKey: key, AgentID: '1000002', TaskId: 'sx_task1', MsgId: 'MSG.1:ok' };
+    const bindings = parseWeComBindingsJson(JSON.stringify([
+      { userId: 'u_owner', deviceId: 'dev-owner', role: 'owner' },
+      { userId: 'u_operator', deviceId: 'dev-op', role: 'operator' },
+      { userId: 'u_viewer', deviceId: 'dev-v', role: 'viewer' },
+    ]));
+    const parsed = parseWeComCardCallback(weComXml(fields), bindings, { nowSec: 1700000000, expectedAgentId: 1000002, expectedHostId: 'host-1', expectedProjectId: 'proj:1' });
+    expect(parsed).toEqual({
+      ok: true,
+      eventId: 'msgid:MSG.1:ok',
+      targetId: 'help:101',
+      hostId: 'host-1',
+      projectId: 'proj:1',
+      decision: 'reject',
+      expectedRevision: 4,
+      actorDeviceId: 'dev-owner',
+      actorRole: 'owner',
+      userId: 'u_owner',
+      taskId: 'sx_task1',
+      note: '企业微信卡片打回',
+    });
+    expect(parseWeComCardCallback({ ...fields, FromUserName: 'u_operator' }, bindings, { nowSec: 1700000000 })).toEqual({ ok: false, eventId: 'msgid:MSG.1:ok', error: 'wecom_owner_role_required' });
+    expect(parseWeComCardCallback({ ...fields, FromUserName: 'u_viewer' }, bindings, { nowSec: 1700000000 })).toEqual({ ok: false, eventId: 'msgid:MSG.1:ok', error: 'wecom_owner_role_required' });
+    expect(parseWeComCardCallback({ ...fields, FromUserName: 'u_unknown' }, bindings, { nowSec: 1700000000 })).toEqual({ ok: false, eventId: 'msgid:MSG.1:ok', error: 'wecom_user_unauthorized' });
+    expect(() => parseWeComBindingsJson('[{"userId":"u","deviceId":"d","role":"admin"}]')).toThrow('invalid_wecom_bindings');
+  });
+
+  it('derives msgid/card event IDs and generalizes BoundedEventDeduper<TOutcome>', () => {
+    expect(deriveWeComEventId({ msgId: 'MSG-100', agentId: '1', fromUserName: 'u', taskId: 't', eventKey: 'k', createTime: '1' })).toBe('msgid:MSG-100');
+    const cardId = deriveWeComEventId({ agentId: '1', fromUserName: 'u', taskId: 't', eventKey: 'k', createTime: '1' });
+    expect(cardId).toMatch(/^card:[0-9a-f]{32}$/);
+    expect(deriveWeComEventId({ msgId: 'bad msg!', agentId: '1', fromUserName: 'u', taskId: 't', eventKey: 'k', createTime: '1' })).toBe(cardId);
+    const deduper = new BoundedEventDeduper<{ code: string }>({
+      sanitizeOutcome: (o) => ({ code: o.code.slice(0, 4) }),
+    });
+    const begun = deduper.begin('evt-1', 1000);
+    expect(begun.status).toBe('acquired');
+    if (begun.status === 'acquired') {
+      expect(deduper.commit('evt-1', { code: 'secret-long' }, begun.attemptId, 1001)).toBe(true);
+    }
+    const replay = deduper.begin('evt-1', 1002);
+    expect(replay).toEqual({ status: 'committed', outcome: { code: 'secr' } });
+    const defaultDeduper = new BoundedEventDeduper<{ code: string }>();
+    const begun2 = defaultDeduper.begin('evt-2', 1000);
+    if (begun2.status === 'acquired') defaultDeduper.commit('evt-2', { code: 'unchanged' }, begun2.attemptId, 1001);
+    expect(defaultDeduper.begin('evt-2', 1002)).toEqual({ status: 'committed', outcome: { code: 'unchanged' } });
+  });
+
+  it('relay egress sends interactive_buttons + task_id once with zero double-retry', async () => {
+    const calls: Array<Record<string, unknown>> = [];
+    const fetchImpl = (async (_url: string | URL | Request, init?: RequestInit) => {
+      calls.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
+      return new Response(JSON.stringify({ ok: false, error: 'relay_down' }), { status: 502 });
+    }) as typeof fetch;
+    const notifier = new WeComNotifier({
+      corpId: 'ww1',
+      corpSecret: 'TOP_SECRET',
+      agentId: 1000002,
+      toUser: 'u',
+      pwaBaseUrl: 'https://example.com',
+      relayEgressUrl: 'https://relay.example/egress',
+      enableInteractiveButtons: true,
+      requestTimeoutMs: 8000,
+      fetchFn: fetchImpl,
+    });
+    const res = await notifier.send(helpSummary());
+    expect(res).toEqual({ channel: 'wecom-app', ok: false, error: 'egress_http_502' });
+    expect(calls).toHaveLength(1);
+    expect(calls[0]).toMatchObject({ interactive_buttons: true, corp_secret: 'TOP_SECRET' });
+    expect(typeof calls[0]!.task_id).toBe('string');
+    expect(String(calls[0]!.task_id)).toMatch(/^sx_[0-9a-f]{16}$/);
+  });
+
+  it('direct mode builds template_card, coalesces concurrent gettoken, and caps expires_in', async () => {
+    let tokenFetches = 0;
+    const posts: Array<Record<string, unknown>> = [];
+    const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes('/gettoken')) {
+        tokenFetches += 1;
+        return new Response(JSON.stringify({ errcode: 0, access_token: 'ACCESS_SECRET_TOKEN', expires_in: 999999 }), { status: 200 });
+      }
+      posts.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
+      return new Response(JSON.stringify({ errcode: 0 }), { status: 200 });
+    }) as typeof fetch;
+    const notifier = new WeComNotifier({
+      corpId: 'ww1',
+      corpSecret: 'CORP_SECRET',
+      agentId: 1000002,
+      toUser: 'u',
+      pwaBaseUrl: 'https://example.com',
+      apiBaseUrl: 'https://qyapi.weixin.qq.com',
+      enableInteractiveButtons: true,
+      fetchFn: fetchImpl,
+    });
+    const [a, b] = await Promise.all([notifier.send(helpSummary()), notifier.send(helpSummary())]);
+    expect([a, b]).toEqual([{ channel: 'wecom-app', ok: true }, { channel: 'wecom-app', ok: true }]);
+    expect(tokenFetches).toBe(1);
+    expect(posts).toHaveLength(2);
+    expect(posts[0]!.msgtype).toBe('template_card');
+    expect((posts[0]!.template_card as Record<string, unknown>).task_id).toBeDefined();
+  });
+
+  it('direct mode retries once on 40014/42001 with the exact same task_id and scrubs secrets', async () => {
+    for (const errcode of [40014, 42001]) {
+      let tokenFetches = 0;
+      const tasks: string[] = [];
+      const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
+        const url = String(input);
+        if (url.includes('/gettoken')) {
+          tokenFetches += 1;
+          return new Response(JSON.stringify({ errcode: 0, access_token: `tok_${tokenFetches}_SECRET`, expires_in: 30 }), { status: 200 });
+        }
+        const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+        tasks.push(String((body.template_card as Record<string, unknown>).task_id));
+        if (tokenFetches === 1) return new Response(JSON.stringify({ errcode, errmsg: 'invalid token' }), { status: 200 });
+        return new Response(JSON.stringify({ errcode: 0 }), { status: 200 });
+      }) as typeof fetch;
+      const notifier = new WeComNotifier({
+        corpId: 'ww1',
+        corpSecret: 'CORP_SECRET',
+        agentId: 1000002,
+        toUser: 'u',
+        pwaBaseUrl: 'https://example.com',
+        enableInteractiveButtons: true,
+        fetchFn: fetchImpl,
+      });
+      const res = await notifier.send(helpSummary());
+      expect(res).toEqual({ channel: 'wecom-app', ok: true });
+      expect(JSON.stringify(res)).not.toContain('SECRET');
+      expect(tokenFetches).toBe(2);
+      expect(tasks).toHaveLength(2);
+      expect(tasks[0]).toBe(tasks[1]);
+      expect(tasks[0]).toMatch(/^sx_[0-9a-f]{16}$/);
+    }
+  });
+});
+
+function createHashSha1(parts: string[]): string {
+  return createHash('sha1').update([...parts].sort().join(''), 'utf8').digest('hex');
+}

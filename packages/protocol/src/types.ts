@@ -4,6 +4,14 @@ export const E2EE_INFO = 'synodx-e2ee/1' as const;
 export const RPC_SCHEMA = 'synodx-rpc/1' as const;
 export const MOBILE_FEED_SCHEMA = 'synodx-mobile-feed/1' as const;
 
+export const MAX_WECOM_CALLBACK_RAW_BODY_BYTES = 32768 as const;
+export const MAX_WECOM_CALLBACK_RESPONSE_BODY_BYTES = 16384 as const;
+export const MAX_WECOM_CALLBACK_REMAINING_MS = 4000 as const;
+
+export const WEBPUSH_VAPID_KEY_PATH = '/api/v1/remote/webpush/vapid-key' as const;
+export const WEBPUSH_SUBSCRIBE_PATH = '/api/v1/remote/webpush/subscribe' as const;
+export const WEBPUSH_UNSUBSCRIBE_PATH = '/api/v1/remote/webpush/unsubscribe' as const;
+
 export type DeviceRole = 'viewer' | 'operator' | 'owner';
 export type PeerSide = 'host' | 'client';
 export type NotifySeverity = 'action_required' | 'warning' | 'info';
@@ -29,7 +37,22 @@ export type RelayControlFrame =
   | { type: 'presence'; host_id: string; online: boolean; since: number }
   | { type: 'revoke_channel'; host_id: string; channel_id: string }
   | { type: 'resync_required'; reason: string; latest_seq: number }
-  | { type: 'error'; code: string; message: string };
+  | { type: 'error'; code: string; message: string }
+  | {
+      type: 'wecom_callback_req';
+      callback_id: string;
+      remaining_ms: number;
+      method: 'GET' | 'POST';
+      query: { msg_signature: string; timestamp: string; nonce: string; echostr?: string };
+      raw_body?: string;
+    }
+  | {
+      type: 'wecom_callback_res';
+      callback_id: string;
+      status: number;
+      content_type: string;
+      body: string;
+    };
 
 export type RelayWireMessage = E2eeWireFrame | RelayControlFrame;
 
@@ -103,6 +126,64 @@ export interface MobileFeedSnapshot {
   pending_approvals: MobileApprovalItem[];
   active_tasks: Array<{ id: string; title: string; stage: string; status: string }>;
   latest_cursor: string;
+  /**
+   * Positive per-item list of safe `help_id` strings explicitly observed with
+   * `entry.status === 'resolved'` in `GET /api/v1/inbox` (`entry.help_id`) at
+   * exact matching `inbox.inbox_revision === feed.inbox_revision`; never inferred
+   * from empty/filtered arrays.
+   */
+  resolved_help_ids?: string[];
+}
+
+export interface WebPushSubscriptionKeys {
+  p256dh: string;
+  auth: string;
+}
+
+export interface WebPushSubscriptionInput {
+  endpoint: string;
+  keys: WebPushSubscriptionKeys;
+}
+
+export interface WebPushVapidKeyResponse {
+  enabled: boolean;
+  public_key: string | null;
+}
+
+export interface WebPushSubscribeResponse {
+  ok: true;
+  subscription_id: string;
+}
+
+export interface WebPushUnsubscribeRequest {
+  endpoint: string;
+}
+
+export interface WebPushUnsubscribeResponse {
+  ok: true;
+  removed: boolean;
+}
+
+export interface WebPushLockscreenPayload {
+  schema: 'synodx-webpush-msg/1';
+  severity: NotifySeverity;
+  action_kind: NotifyActionKind;
+  project_id: string;
+  target_id: string;
+  title: string;
+  summary: string;
+  deep_link_fragment: string;
+}
+
+export interface WeComEgressPayload {
+  corp_id: string;
+  corp_secret: string;
+  agent_id: number;
+  to_user: string;
+  summary: NotifySummary;
+  url: string;
+  interactive_buttons?: boolean;
+  task_id?: string;
 }
 
 export function isValidE2eeWireFrame(value: unknown): value is E2eeWireFrame {

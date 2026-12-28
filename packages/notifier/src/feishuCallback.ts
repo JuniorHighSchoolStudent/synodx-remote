@@ -23,8 +23,8 @@ export interface FeishuCardCallbackOptions {
   expectedProjectId?: string;
 }
 
-export type BoundedEventBeginResult =
-  | { status: 'committed'; outcome: FeishuActionOutcome }
+export type BoundedEventBeginResult<TOutcome = FeishuActionOutcome> =
+  | { status: 'committed'; outcome: TOutcome }
   | { status: 'in_flight' }
   | { status: 'saturated' }
   | { status: 'acquired'; attemptId: number };
@@ -151,8 +151,8 @@ export function parseFeishuCardCallback(
   }
 }
 
-interface CommittedEntry {
-  outcome: FeishuActionOutcome;
+interface CommittedEntry<TOutcome> {
+  outcome: TOutcome;
   committedAtMs: number;
 }
 
@@ -161,20 +161,40 @@ interface InFlightEntry {
   startedAtMs: number;
 }
 
-export class BoundedEventDeduper {
-  private readonly committed = new Map<string, CommittedEntry>();
+export interface BoundedEventDeduperOptions<TOutcome> {
+  maxEntries?: number;
+  maxInFlight?: number;
+  ttlMs?: number;
+  inFlightTtlMs?: number;
+  sanitizeOutcome?: (outcome: TOutcome) => TOutcome;
+}
+
+function defaultSanitizeOutcome<TOutcome>(outcome: TOutcome): TOutcome {
+  if (!isRecord(outcome) || !isRecord(outcome.toast)) return outcome;
+  const toast = outcome.toast;
+  const safeToast = {
+    type: TOAST_TYPES.has(toast.type as FeishuCardActionToast['type']) ? toast.type : 'info',
+    content: sanitizeToastContent(typeof toast.content === 'string' ? toast.content : ''),
+  };
+  return { ...outcome, toast: safeToast } as TOutcome;
+}
+
+export class BoundedEventDeduper<TOutcome = FeishuActionOutcome> {
+  private readonly committed = new Map<string, CommittedEntry<TOutcome>>();
   private readonly inFlight = new Map<string, InFlightEntry>();
   private readonly maxEntries: number;
   private readonly maxInFlight: number;
   private readonly ttlMs: number;
   private readonly inFlightTtlMs: number;
+  private readonly sanitizeOutcome: (outcome: TOutcome) => TOutcome;
   private nextAttemptId = 1;
 
-  constructor(options?: { maxEntries?: number; maxInFlight?: number; ttlMs?: number; inFlightTtlMs?: number }) {
+  constructor(options?: BoundedEventDeduperOptions<TOutcome>) {
     this.maxEntries = positiveInt(options?.maxEntries, 1024);
     this.maxInFlight = positiveInt(options?.maxInFlight, 64);
     this.ttlMs = positiveInt(options?.ttlMs, 600_000);
     this.inFlightTtlMs = positiveInt(options?.inFlightTtlMs, 30_000);
+    this.sanitizeOutcome = options?.sanitizeOutcome ?? defaultSanitizeOutcome;
   }
 
   get inFlightCount(): number {
@@ -194,7 +214,7 @@ export class BoundedEventDeduper {
     }
   }
 
-  begin(eventId: string, nowMs: number = Date.now()): BoundedEventBeginResult {
+  begin(eventId: string, nowMs: number = Date.now()): BoundedEventBeginResult<TOutcome> {
     this.prune(nowMs);
     const done = this.committed.get(eventId);
     if (done) return { status: 'committed', outcome: done.outcome };
@@ -211,13 +231,10 @@ export class BoundedEventDeduper {
     return nowMs - active.startedAtMs <= this.inFlightTtlMs;
   }
 
-  commit(eventId: string, outcome: FeishuActionOutcome, attemptId: number, nowMs: number = Date.now()): boolean {
+  commit(eventId: string, outcome: TOutcome, attemptId: number, nowMs: number = Date.now()): boolean {
     if (!this.ownsActiveAttempt(eventId, attemptId, nowMs)) return false;
     this.inFlight.delete(eventId);
-    const safeOutcome: FeishuActionOutcome = {
-      ...outcome,
-      toast: { type: TOAST_TYPES.has(outcome.toast.type) ? outcome.toast.type : 'info', content: sanitizeToastContent(outcome.toast.content) },
-    };
+    const safeOutcome = this.sanitizeOutcome(outcome);
     if (this.committed.size >= this.maxEntries) {
       const oldest = this.committed.keys().next().value;
       if (oldest !== undefined) this.committed.delete(oldest);

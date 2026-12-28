@@ -1,22 +1,33 @@
+import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import {
   assertUsableX25519PublicKey,
   assertValidRelayWsUrl,
   buildPairingUrl,
+  buildWeComMessageBody,
+  buildWeComTaskId,
   channelWatermarkKey,
+  decodeWeComActionKey,
   deriveE2eeSession,
   E2eeSecurityError,
   encodePairingFragment,
+  encodeWeComActionKey,
   generateX25519KeyPair,
   isSafeHostId,
   isSafeProjectScopeId,
   isSafeTargetId,
+  isValidWeComTaskId,
   MAX_DEEP_LINK_FRAGMENT_LENGTH,
   MAX_PAIRING_INPUT_LENGTH,
+  MAX_WECOM_ACTION_KEY_BYTES,
+  MAX_WECOM_CALLBACK_RAW_BODY_BYTES,
+  MAX_WECOM_CALLBACK_RESPONSE_BODY_BYTES,
+  MAX_WECOM_CALLBACK_REMAINING_MS,
   mintRelayTicket,
   PAIRING_BUNDLE_SCHEMA,
   parsePairingInput,
   PATH_OR_SECRET_TEST_RE,
+  projectExternalNotifySummary,
   SAFE_HOST_ID_RE,
   SAFE_PROJECT_ID_RE,
   SAFE_TARGET_ID_RE,
@@ -26,7 +37,17 @@ import {
   utf8Encode,
   validatePairingBundle,
   verifyRelayTicket,
+  WEBPUSH_SUBSCRIBE_PATH,
+  WEBPUSH_UNSUBSCRIBE_PATH,
+  WEBPUSH_VAPID_KEY_PATH,
+  WECOM_TASK_ID_RE,
+  type MobileFeedSnapshot,
+  type NotifySummary,
   type PairingBundleV1,
+  type RelayControlFrame,
+  type WeComActionKeyPayload,
+  type WeComEgressPayload,
+  type WebPushLockscreenPayload,
 } from './index.js';
 
 describe('@synodx/protocol E2EE', () => {
@@ -570,5 +591,410 @@ describe('@synodx/protocol S3 multi-host deep-link sanitization', () => {
     expect(sanitizeNotifySummary({ deep_link_fragment: '#/hosts/a/projects/b/approvals/1' }).deep_link_fragment).toBe(
       '#/hosts/a/projects/b/approvals/1',
     );
+  });
+});
+
+describe('@synodx/protocol S6 shared contract constants', () => {
+  it('exports WeCom callback tunnel byte/range constants and WebPush RPC routes', () => {
+    expect(MAX_WECOM_CALLBACK_RAW_BODY_BYTES).toBe(32768);
+    expect(MAX_WECOM_CALLBACK_RESPONSE_BODY_BYTES).toBe(16384);
+    expect(MAX_WECOM_CALLBACK_REMAINING_MS).toBe(4000);
+    expect(WEBPUSH_VAPID_KEY_PATH).toBe('/api/v1/remote/webpush/vapid-key');
+    expect(WEBPUSH_SUBSCRIBE_PATH).toBe('/api/v1/remote/webpush/subscribe');
+    expect(WEBPUSH_UNSUBSCRIBE_PATH).toBe('/api/v1/remote/webpush/unsubscribe');
+    expect(MAX_WECOM_ACTION_KEY_BYTES).toBe(320);
+  });
+
+  it('type-checks the new RelayControlFrame, MobileFeedSnapshot, and shared egress/payload contracts', () => {
+    const callbackReq: RelayControlFrame = {
+      type: 'wecom_callback_req',
+      callback_id: 'cb-1',
+      remaining_ms: 2000,
+      method: 'GET',
+      query: { msg_signature: 'sig', timestamp: '1', nonce: 'n', echostr: 'echo' },
+    };
+    const callbackRes: RelayControlFrame = {
+      type: 'wecom_callback_res',
+      callback_id: 'cb-1',
+      status: 200,
+      content_type: 'text/plain',
+      body: 'echo',
+    };
+    expect(callbackReq.type).toBe('wecom_callback_req');
+    expect(callbackRes.type).toBe('wecom_callback_res');
+
+    const feed: MobileFeedSnapshot = {
+      schema: 'synodx-mobile-feed/1',
+      host_id: 'pc-home',
+      project_id: 'synodx',
+      dispatch_state: 'idle',
+      inbox_revision: 7,
+      pending_approvals: [],
+      active_tasks: [],
+      latest_cursor: 'c1',
+      resolved_help_ids: ['help:101'],
+    };
+    expect(feed.resolved_help_ids).toEqual(['help:101']);
+
+    const egress: WeComEgressPayload = {
+      corp_id: 'corp',
+      corp_secret: 'secret',
+      agent_id: 1,
+      to_user: 'user',
+      summary: sanitizeNotifySummary({ project_id: 'synodx' }),
+      url: 'https://pwa.example/#/approvals',
+      interactive_buttons: true,
+      task_id: 'sx_0123456789abcdef',
+    };
+    const lockscreen: WebPushLockscreenPayload = {
+      schema: 'synodx-webpush-msg/1',
+      severity: 'action_required',
+      action_kind: 'help_request',
+      project_id: 'project',
+      target_id: 'help:101',
+      title: 'SynodX · project',
+      summary: '有一项协助请求待处理，请打开控制台查看',
+      deep_link_fragment: '#/approvals',
+    };
+    expect(egress.interactive_buttons).toBe(true);
+    expect(lockscreen.schema).toBe('synodx-webpush-msg/1');
+  });
+});
+
+describe('@synodx/protocol S6 external notification projection', () => {
+  const LOCKSCREEN_TEXT: Record<NotifySummary['action_kind'], string> = {
+    help_request: '有一项协助请求待处理，请打开控制台查看',
+    turn_approval: '有一项操作审批待确认，请打开控制台查看',
+    view_only: '有一条状态提醒，请打开控制台查看',
+  };
+
+  it('lockscreen_minimal emits fixed localized text and strips user-authored title/summary/prompt/question', () => {
+    for (const action_kind of ['help_request', 'turn_approval', 'view_only'] as const) {
+      const out = projectExternalNotifySummary(
+        {
+          severity: 'action_required',
+          project_id: 'synodx',
+          title: 'RAW_TITLE_SECRET',
+          summary: 'RAW_SUMMARY_SECRET',
+          prompt: 'RAW_PROMPT_SECRET',
+          question: 'RAW_QUESTION_SECRET',
+          action_kind,
+          target_id: 'help:101',
+          deep_link_fragment: '#/approvals',
+        },
+        'lockscreen_minimal',
+      );
+      expect(out.title).toBe('SynodX · synodx');
+      expect(out.summary).toBe(LOCKSCREEN_TEXT[action_kind]);
+      expect(JSON.stringify(out)).not.toContain('RAW_');
+      expect(out.severity).toBe('action_required');
+      expect(out.action_kind).toBe(action_kind);
+    }
+  });
+
+  it('lockscreen_minimal rejects free-text or unsafe project_id and falls back to project', () => {
+    // sanitizeNotifySummary defaults absent/blank project_id to the safe 'unknown-project'.
+    for (const project_id of [undefined, 123, '   ']) {
+      const out = projectExternalNotifySummary({ project_id, action_kind: 'help_request' }, 'lockscreen_minimal');
+      expect(out.project_id).toBe('unknown-project');
+      expect(out.title).toBe('SynodX · unknown-project');
+    }
+    for (const project_id of [
+      'free text project',
+      'proj /Users/june/secret.txt',
+      'Bearer abc1234567890',
+      'sk-secret123456789012345',
+      'bad|project',
+    ]) {
+      const out = projectExternalNotifySummary({ project_id, action_kind: 'help_request' }, 'lockscreen_minimal');
+      expect(out.project_id).toBe('project');
+      expect(out.title).toBe('SynodX · project');
+    }
+    // Safe scope_project_id takes precedence, even when project_id is free text.
+    const scoped = projectExternalNotifySummary(
+      { project_id: 'free text', scope_project_id: 'org:proj:alpha', action_kind: 'help_request' },
+      'lockscreen_minimal',
+    );
+    expect(scoped.project_id).toBe('org:proj:alpha');
+    expect(scoped.title).toBe('SynodX · org:proj:alpha');
+    expect(scoped.scope_project_id).toBe('org:proj:alpha');
+  });
+
+  it('lockscreen_minimal rejects unsafe target_id and keeps safe target_id', () => {
+    const unsafe = projectExternalNotifySummary(
+      { action_kind: 'help_request', target_id: 'sk-secret123456789012345' },
+      'lockscreen_minimal',
+    );
+    expect(unsafe.target_id).toBe('');
+    const tooLong = projectExternalNotifySummary(
+      { action_kind: 'help_request', target_id: 't'.repeat(129) },
+      'lockscreen_minimal',
+    );
+    expect(tooLong.target_id).toBe('');
+    const safe = projectExternalNotifySummary(
+      { action_kind: 'help_request', target_id: '  help:101  ' },
+      'lockscreen_minimal',
+    );
+    expect(safe.target_id).toBe('help:101');
+  });
+
+  it('lockscreen_minimal allows only canonical route fragments and otherwise falls back by action_kind', () => {
+    for (const deep_link_fragment of ['#/approvals', '#/feed', '#/tasks/1', '#/events/42', '#/approvals/help:101']) {
+      const out = projectExternalNotifySummary(
+        { action_kind: 'help_request', deep_link_fragment, project_id: 'synodx' },
+        'lockscreen_minimal',
+      );
+      expect(out.deep_link_fragment).toBe(deep_link_fragment);
+    }
+    const nonCanonical = '#/hosts/pc-home/projects/org:proj/approvals/help:17';
+    for (const action_kind of ['help_request', 'turn_approval'] as const) {
+      const out = projectExternalNotifySummary({ action_kind, deep_link_fragment: nonCanonical }, 'lockscreen_minimal');
+      expect(out.deep_link_fragment).toBe('#/approvals');
+    }
+    expect(
+      projectExternalNotifySummary({ action_kind: 'view_only', deep_link_fragment: nonCanonical }, 'lockscreen_minimal')
+        .deep_link_fragment,
+    ).toBe('#/feed');
+    // Missing fragment is normalized to '#/feed' by sanitizeNotifySummary, which is canonical.
+    expect(projectExternalNotifySummary({ action_kind: 'help_request' }, 'lockscreen_minimal').deep_link_fragment).toBe(
+      '#/feed',
+    );
+  });
+
+  it('lockscreen_minimal preserves only safe optional host_id, scope_project_id, and expected_revision', () => {
+    const out = projectExternalNotifySummary(
+      {
+        action_kind: 'help_request',
+        project_id: 'synodx',
+        host_id: ' pc-home ',
+        scope_project_id: ' org:proj:alpha ',
+        target_id: 'help:101',
+        expected_revision: 9,
+      },
+      'lockscreen_minimal',
+    );
+    expect(out.host_id).toBe('pc-home');
+    expect(out.scope_project_id).toBe('org:proj:alpha');
+    expect(out.expected_revision).toBe(9);
+
+    const stripped = projectExternalNotifySummary(
+      {
+        action_kind: 'help_request',
+        project_id: 'synodx',
+        host_id: 'sk-secret123456789012345',
+        scope_project_id: 'Bearer abc1234567890',
+        target_id: 'help:101',
+        expected_revision: 9,
+      },
+      'lockscreen_minimal',
+    );
+    expect('host_id' in stripped).toBe(false);
+    expect('scope_project_id' in stripped).toBe(false);
+    // expected_revision is already valid on sanitized, so it is preserved.
+    expect(stripped.expected_revision).toBe(9);
+  });
+
+  it('sanitized_card delegates to sanitizeNotifySummary and strips paths, tokens, and code fences', () => {
+    const raw = {
+      severity: 'action_required',
+      project_id: 'synodx',
+      title: '审批 D:\\project\\secret\\app.py',
+      summary: 'Token Bearer abc1234567890 and ```const x = 1``` leaked',
+      action_kind: 'turn_approval',
+      target_id: 'turn-1',
+      deep_link_fragment: '#/approvals/turn-1',
+    };
+    const projected = projectExternalNotifySummary(raw, 'sanitized_card');
+    expect(projected).toEqual(sanitizeNotifySummary(raw));
+    expect(projected.title).not.toContain('D:\\project');
+    expect(projected.summary).not.toContain('abc1234567890');
+    expect(projected.summary).not.toContain('const x = 1');
+  });
+});
+
+describe('@synodx/protocol S6 WeCom action-key codec', () => {
+  it('round-trips approve and reject with colon-bearing targetId and projectId', () => {
+    for (const decision of ['approve', 'reject'] as const) {
+      const payload: WeComActionKeyPayload = {
+        decision,
+        hostId: 'pc-home',
+        projectId: 'org:proj:alpha',
+        expectedRevision: 7,
+        targetId: 'help:101',
+      };
+      const encoded = encodeWeComActionKey(payload);
+      expect(encoded).not.toBeNull();
+      expect(encoded!.startsWith(`sx1|${decision === 'approve' ? 'a' : 'r'}|`)).toBe(true);
+      expect(encoded!.split('|')).toHaveLength(6);
+      expect(encoded!.split('|')[1]).not.toContain(':');
+      expect(utf8Encode(encoded!).byteLength).toBeLessThanOrEqual(MAX_WECOM_ACTION_KEY_BYTES);
+      expect(decodeWeComActionKey(encoded)).toEqual(payload);
+    }
+  });
+
+  it('rejects invalid decisions, unsafe identifiers, and non-positive/non-integer revisions', () => {
+    const base: WeComActionKeyPayload = {
+      decision: 'approve',
+      hostId: 'pc-home',
+      projectId: 'org:proj:alpha',
+      expectedRevision: 7,
+      targetId: 'help:101',
+    };
+    expect(encodeWeComActionKey({ ...base, decision: 'maybe' as 'approve' })).toBeNull();
+    expect(encodeWeComActionKey({ ...base, hostId: 'bad|host' })).toBeNull();
+    expect(encodeWeComActionKey({ ...base, hostId: 'sk-secret123456789012345' })).toBeNull();
+    expect(encodeWeComActionKey({ ...base, projectId: 'bad|project' })).toBeNull();
+    expect(encodeWeComActionKey({ ...base, targetId: 'bad|target' })).toBeNull();
+    expect(encodeWeComActionKey({ ...base, targetId: 'bad target' })).toBeNull();
+    for (const expectedRevision of [0, -1, 1.5, Number.NaN, Number.MAX_SAFE_INTEGER + 1]) {
+      expect(encodeWeComActionKey({ ...base, expectedRevision })).toBeNull();
+    }
+    expect(encodeWeComActionKey(null as unknown as WeComActionKeyPayload)).toBeNull();
+  });
+
+  it('decodeWeComActionKey fails closed on bad prefix, segment count, unsafe chars, revisions, and >320-byte keys', () => {
+    const valid = encodeWeComActionKey({
+      decision: 'approve',
+      hostId: 'pc-home',
+      projectId: 'org:proj:alpha',
+      expectedRevision: 7,
+      targetId: 'help:101',
+    })!;
+    expect(decodeWeComActionKey(valid)).not.toBeNull();
+
+    for (const bad of [
+      '',
+      null,
+      123,
+      valid.replace('sx1', 'sx2'),
+      valid.replace('|a|', '|x|'),
+      valid.split('|').slice(0, 5).join('|'),
+      `${valid}|extra`,
+      'sx1|a|bad host|proj|1|help:1',
+      'sx1|a|host|../proj|1|help:1',
+      'sx1|a|host|proj|1|bad target',
+      'sx1|a|host|proj|1|sk-secret123456789012345',
+      'sx1|a|host|proj|0|help:1',
+      'sx1|a|host|proj|-1|help:1',
+      'sx1|a|host|proj|1.5|help:1',
+      'sx1|a|host|proj|01|help:1',
+      'sx1|a|host|proj|9007199254740992|help:1',
+      `sx1|a|host|proj|1|${'t'.repeat(320)}`,
+      `${valid}${'x'.repeat(400)}`,
+    ]) {
+      expect(decodeWeComActionKey(bad)).toBeNull();
+    }
+  });
+});
+
+describe('@synodx/protocol S6 WeCom task_id helpers', () => {
+  it('buildWeComTaskId is deterministic with an explicit nonce and always matches WECOM_TASK_ID_RE', () => {
+    const args = {
+      hostId: 'pc-home',
+      projectId: 'org:proj:alpha',
+      targetId: 'help:101',
+      expectedRevision: 7,
+      attemptNonce: 'attempt-1',
+    };
+    const first = buildWeComTaskId(args);
+    expect(first).toBe(buildWeComTaskId(args));
+    expect(first).not.toBe(buildWeComTaskId({ ...args, attemptNonce: 'attempt-2' }));
+    expect(WECOM_TASK_ID_RE.test(first)).toBe(true);
+    expect(isValidWeComTaskId(first)).toBe(true);
+    expect(isValidWeComTaskId(buildWeComTaskId({ ...args, attemptNonce: undefined }))).toBe(true);
+  });
+
+  it('isValidWeComTaskId rejects unsafe chars, empty values, and >128-char strings', () => {
+    for (const good of ['a', 'A_b-9', 'sx_0123456789abcdef', 'a'.repeat(128)]) {
+      expect(isValidWeComTaskId(good)).toBe(true);
+    }
+    for (const bad of ['', 'bad/id', 'bad|id', 'bad id', '中文', 'a'.repeat(129), null, undefined, 42]) {
+      expect(isValidWeComTaskId(bad)).toBe(false);
+    }
+  });
+});
+
+describe('@synodx/protocol S6 WeCom message body builder', () => {
+  const baseArgs = {
+    toUser: 'alice',
+    agentId: 1000002,
+    url: 'https://pwa.example/#/approvals/help:101',
+    summary: {
+      severity: 'action_required',
+      project_id: 'synodx',
+      title: 'Approval title',
+      summary: 'Approval summary',
+      action_kind: 'help_request',
+      target_id: 'help:101',
+      host_id: 'pc-home',
+      scope_project_id: 'org:proj:alpha',
+      expected_revision: 7,
+      deep_link_fragment: '#/approvals/help:101',
+    } satisfies NotifySummary,
+  };
+
+  it('emits interactive template_card with decodable approve/reject keys when eligible', () => {
+    const body = buildWeComMessageBody({ ...baseArgs, enableInteractiveButtons: true });
+    expect(body.touser).toBe('alice');
+    expect(body.agentid).toBe(1000002);
+    expect(body.msgtype).toBe('template_card');
+    const card = body.template_card as Record<string, unknown>;
+    expect(card.card_type).toBe('button_interaction');
+    expect(isValidWeComTaskId(card.task_id)).toBe(true);
+    expect(card.main_title).toEqual({ title: '[SynodX · synodx] Approval title' });
+    expect(card.sub_title_text).toBe('Approval summary');
+    expect(card.card_action).toEqual({ type: 1, url: baseArgs.url });
+    const buttons = card.button_list as Array<{ text: string; style: number; key: string }>;
+    expect(buttons).toHaveLength(2);
+    expect(buttons[0]).toMatchObject({ text: '批准', style: 1 });
+    expect(buttons[1]).toMatchObject({ text: '打回', style: 3 });
+    expect(decodeWeComActionKey(buttons[0]!.key)).toEqual({
+      decision: 'approve',
+      hostId: 'pc-home',
+      projectId: 'org:proj:alpha',
+      expectedRevision: 7,
+      targetId: 'help:101',
+    });
+    expect(decodeWeComActionKey(buttons[1]!.key)).toEqual({
+      decision: 'reject',
+      hostId: 'pc-home',
+      projectId: 'org:proj:alpha',
+      expectedRevision: 7,
+      targetId: 'help:101',
+    });
+
+    const explicit = buildWeComMessageBody({ ...baseArgs, enableInteractiveButtons: true, taskId: 'custom_task-1' });
+    expect((explicit.template_card as Record<string, unknown>).task_id).toBe('custom_task-1');
+  });
+
+  it('falls back to textcard when buttons disabled, action kind ineligible, scope/revision missing, or taskId invalid', () => {
+    const fallbackCases = [
+      baseArgs,
+      { ...baseArgs, enableInteractiveButtons: false },
+      { ...baseArgs, enableInteractiveButtons: true, summary: { ...baseArgs.summary, action_kind: 'turn_approval' as const } },
+      { ...baseArgs, enableInteractiveButtons: true, summary: { ...baseArgs.summary, action_kind: 'view_only' as const } },
+      { ...baseArgs, enableInteractiveButtons: true, summary: { ...baseArgs.summary, host_id: undefined } },
+      { ...baseArgs, enableInteractiveButtons: true, summary: { ...baseArgs.summary, scope_project_id: undefined } },
+      { ...baseArgs, enableInteractiveButtons: true, summary: { ...baseArgs.summary, expected_revision: undefined } },
+      { ...baseArgs, enableInteractiveButtons: true, summary: { ...baseArgs.summary, target_id: '' } },
+      { ...baseArgs, enableInteractiveButtons: true, taskId: 'bad/task' },
+    ];
+    for (const args of fallbackCases) {
+      const body = buildWeComMessageBody(args);
+      expect(body.msgtype).toBe('textcard');
+      expect(body.textcard).toEqual({
+        title: '[SynodX · synodx] Approval title',
+        description: 'Approval summary',
+        url: baseArgs.url,
+        btntxt: args.summary.action_kind === 'view_only' ? '查看详情' : '前往审批',
+      });
+    }
+  });
+
+  it('notifications.ts contains zero node:* imports', () => {
+    const source = readFileSync(new URL('./notifications.ts', import.meta.url), 'utf-8');
+    expect(source).not.toMatch(/from\s+['"]node:/);
+    expect(source).not.toMatch(/import\s*\(\s*['"]node:/);
+    expect(source).not.toMatch(/require\s*\(\s*['"]node:/);
   });
 });
