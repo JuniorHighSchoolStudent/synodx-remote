@@ -12,7 +12,6 @@ interface RingBucket {
   latestSeq: number;
   evictedSeqWatermark: number;
   totalBytes: number;
-  lastUpdatedOrder: number;
 }
 
 export interface PullResult {
@@ -40,7 +39,9 @@ export class CiphertextRingBuffer {
   constructor(options?: CiphertextRingBufferOptions) {
     this.maxPerKey = Math.max(1, options?.maxPerKey ?? 256);
     this.ttlMs = Math.max(1_000, options?.ttlMs ?? 10 * 60 * 1000);
-    this.maxTotalBytes = Math.max(256, options?.maxTotalBytes ?? 32 * 1024 * 1024);
+    const maxTotalBytes = options?.maxTotalBytes ?? 32 * 1024 * 1024;
+    if (!Number.isFinite(maxTotalBytes) || maxTotalBytes < 1) throw new Error('invalid_max_total_bytes');
+    this.maxTotalBytes = Math.floor(maxTotalBytes);
     this.maxBuckets = Math.max(1, options?.maxBuckets ?? 512);
   }
 
@@ -68,15 +69,7 @@ export class CiphertextRingBuffer {
   }
 
   private oldestBucketKey(): string | null {
-    let oldestKey: string | null = null;
-    let lowest = Number.POSITIVE_INFINITY;
-    for (const [k, bucket] of this.buckets) {
-      if (bucket.lastUpdatedOrder < lowest) {
-        lowest = bucket.lastUpdatedOrder;
-        oldestKey = k;
-      }
-    }
-    return oldestKey;
+    return this.buckets.keys().next().value ?? null;
   }
 
   private enforceGlobalBytes(): void {
@@ -114,7 +107,6 @@ export class CiphertextRingBuffer {
         latestSeq: 0,
         evictedSeqWatermark: 0,
         totalBytes: 0,
-        lastUpdatedOrder: 0,
       };
       this.buckets.set(k, bucket);
     }
@@ -123,7 +115,6 @@ export class CiphertextRingBuffer {
     bucket.items.push({ frame: { ...frame }, storedAtMs: nowMs, bytes, orderId });
     bucket.latestSeq = Math.max(bucket.latestSeq, frame.seq);
     bucket.totalBytes += bytes;
-    bucket.lastUpdatedOrder = orderId;
     this.totalBytes += bytes;
     while (bucket.items.length > this.maxPerKey) {
       this.dropEntry(bucket, bucket.items.shift()!);

@@ -27,7 +27,6 @@ interface BucketEntry {
 }
 
 const INVALID_TRUSTED_PROXIES = 'invalid_relay_trusted_proxies';
-const MAPPED_PREFIX_RE = /^(?:::ffff:|0:0:0:0:0:ffff:)(.+)$/i;
 
 export class TokenBucketRateLimiter {
   private readonly capacity: number;
@@ -77,23 +76,21 @@ export class TokenBucketRateLimiter {
   }
 }
 
+function ipv4FromMappedBigInt(value: bigint): string {
+  const low = value & 0xffffffffn;
+  return `${(low >> 24n) & 0xffn}.${(low >> 16n) & 0xffn}.${(low >> 8n) & 0xffn}.${low & 0xffn}`;
+}
+
 export function canonicalizeIpAddress(raw: string): string | null {
   const trimmed = raw.trim();
   if (!trimmed) return null;
-  const mapped = MAPPED_PREFIX_RE.exec(trimmed);
-  if (mapped) {
-    const tail = mapped[1]!;
-    if (isIPv4(tail)) return tail;
-    const parts = tail.split(':');
-    if (parts.length === 2 && /^[0-9a-f]{1,4}$/i.test(parts[0]!) && /^[0-9a-f]{1,4}$/i.test(parts[1]!)) {
-      const value = (Number.parseInt(parts[0]!, 16) << 16) | Number.parseInt(parts[1]!, 16);
-      const ipv4 = `${(value >>> 24) & 0xff}.${(value >>> 16) & 0xff}.${(value >>> 8) & 0xff}.${value & 0xff}`;
-      return isIPv4(ipv4) ? ipv4 : null;
-    }
-    return null;
-  }
   if (isIPv4(trimmed)) return trimmed;
-  if (isIPv6(trimmed)) return trimmed.toLowerCase();
+  if (isIPv6(trimmed)) {
+    const value = ipv6ToBigInt(trimmed);
+    if (value === null) return null;
+    if ((value >> 32n) === 0xffffn) return ipv4FromMappedBigInt(value);
+    return trimmed.toLowerCase();
+  }
   return null;
 }
 
@@ -103,7 +100,8 @@ function parseProxyEntry(raw: string): { ip: string; mapped: boolean; prefix?: n
   const rawIp = segments[0]!.trim();
   const ip = canonicalizeIpAddress(rawIp);
   if (!ip) throw new Error(INVALID_TRUSTED_PROXIES);
-  const mapped = MAPPED_PREFIX_RE.test(rawIp);
+  const parsedV6 = isIPv6(rawIp) ? ipv6ToBigInt(rawIp) : null;
+  const mapped = parsedV6 !== null && (parsedV6 >> 32n) === 0xffffn;
   if (segments.length === 1) return { ip, mapped };
   const rawPrefix = segments[1]!;
   if (!/^\d+$/.test(rawPrefix)) throw new Error(INVALID_TRUSTED_PROXIES);
@@ -117,14 +115,18 @@ export function parseTrustedProxiesEnv(raw?: string): string[] {
     const entry = token.trim();
     if (!entry) throw new Error(INVALID_TRUSTED_PROXIES);
     const parsed = parseProxyEntry(entry);
+    if (parsed.mapped) {
+      if (parsed.prefix === undefined) {
+        result.push(parsed.ip);
+        continue;
+      }
+      if (parsed.prefix < 96 || parsed.prefix > 128) throw new Error(INVALID_TRUSTED_PROXIES);
+      result.push(`${parsed.ip}/${parsed.prefix - 96}`);
+      continue;
+    }
     const bits = isIPv4(parsed.ip) ? 32 : 128;
     if (parsed.prefix === undefined) {
       result.push(parsed.ip);
-      continue;
-    }
-    if (parsed.mapped) {
-      if (parsed.prefix < 96 || parsed.prefix > 128) throw new Error(INVALID_TRUSTED_PROXIES);
-      result.push(`${parsed.ip}/${parsed.prefix - 96}`);
       continue;
     }
     if (parsed.prefix < 0 || parsed.prefix > bits) throw new Error(INVALID_TRUSTED_PROXIES);

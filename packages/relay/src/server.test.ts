@@ -453,6 +453,24 @@ describe('trusted proxies and client address resolution', () => {
       ['10.0.0.0/8'],
     )).toBe('10.9.9.9');
   });
+
+  it('classifies IPv4-mapped IPv6 strictly by numeric 128-bit prefix', () => {
+    expect(canonicalizeIpAddress('0000:0000:0000:0000:0000:ffff:c000:0201')).toBe('192.0.2.1');
+    expect(canonicalizeIpAddress('::ffff:1:2:3')).toBe('::ffff:1:2:3');
+    expect(parseTrustedProxiesEnv('0000:0000:0000:0000:0000:ffff:c000:0200/120')).toEqual(['192.0.2.0/24']);
+    expect(parseTrustedProxiesEnv('0:0:0:0:0:ffff:192.0.2.1/120')).toEqual(['192.0.2.1/24']);
+    expect(parseTrustedProxiesEnv('::ffff:192.0.2.1/120')).toEqual(['192.0.2.1/24']);
+    expect(parseTrustedProxiesEnv('::ffff:1:2:3/64')).toEqual(['::ffff:1:2:3/64']);
+    expect(() => parseTrustedProxiesEnv('::ffff:1:2:3/64')).not.toThrow();
+    expect(() => parseTrustedProxiesEnv('0000:0000:0000:0000:0000:ffff:c000:0200/95'))
+      .toThrow('invalid_relay_trusted_proxies');
+    expect(() => parseTrustedProxiesEnv('0000:0000:0000:0000:0000:ffff:c000:0200/129'))
+      .toThrow('invalid_relay_trusted_proxies');
+    expect(resolveClientAddress(
+      fakeReq('0000:0000:0000:0000:0000:ffff:c000:0201', { 'X-Forwarded-For': '198.51.100.7' }),
+      parseTrustedProxiesEnv('0000:0000:0000:0000:0000:ffff:c000:0200/120'),
+    )).toBe('198.51.100.7');
+  });
 });
 
 describe('resolveRelayCliConfig', () => {
@@ -764,6 +782,87 @@ describe('relay hardening', () => {
     replacement.close();
   });
 
+  it('admits the matching host over an offline-host client namespace without exceeding maxHosts', async () => {
+    relay = createBlindRelayServer({
+      hostSecret: HOST_SECRET,
+      ticketSecret: TICKET_SECRET,
+      maxHosts: 1,
+    });
+    const bound = await relay.listen(0, '127.0.0.1');
+    const hostHeaders = { 'X-Synodx-Relay-Auth': `Bearer ${HOST_SECRET}` };
+    const t1 = await mintRelayTicket(TICKET_SECRET, { hostId: 'h1', deviceId: 'd1', role: 'owner' });
+
+    const offlineClient = await openWs(
+      `${bound.wsUrl}?role=client&host_id=h1&device_id=d1&ticket=${encodeURIComponent(t1)}`,
+    );
+    expect((await nextJson(offlineClient)).type).toBe('welcome');
+
+    const hostWs = await openWs(`${bound.wsUrl}?role=host&host_id=h1`, hostHeaders);
+    expect((await nextJson(hostWs)).type).toBe('welcome');
+    expect(await nextJson(offlineClient)).toMatchObject({ type: 'presence', host_id: 'h1', online: true });
+
+    const otherHost = await startRawUpgrade(bound.port, '/ws?role=host&host_id=h2', hostHeaders);
+    openSockets.push(otherHost.socket);
+    expect(await otherHost.response).toContain('503 Service Unavailable');
+    expect(relay.stats()).toEqual({ onlineHosts: 1, onlineClients: 1, routedFrames: 0 });
+    hostWs.close();
+    offlineClient.close();
+  });
+
+  it('keys frame rate limits by principal rather than socket', async () => {
+    let clock = Date.now();
+    relay = createBlindRelayServer({
+      hostSecret: HOST_SECRET,
+      ticketSecret: TICKET_SECRET,
+      nowMs: () => clock,
+      rateLimits: { frameRefillPerSec: 1, frameCapacity: 1 },
+    });
+    const bound = await relay.listen(0, '127.0.0.1');
+    const t1 = await mintRelayTicket(TICKET_SECRET, { hostId: 'h1', deviceId: 'd1', role: 'owner' });
+    const t2 = await mintRelayTicket(TICKET_SECRET, { hostId: 'h1', deviceId: 'd2', role: 'owner' });
+    const clientUrl = (deviceId: string, ticket: string) =>
+      `${bound.wsUrl}?role=client&host_id=h1&device_id=${deviceId}&ticket=${encodeURIComponent(ticket)}`;
+
+    const hostWs = await openWs(`${bound.wsUrl}?role=host&host_id=h1`, {
+      'X-Synodx-Relay-Auth': `Bearer ${HOST_SECRET}`,
+    });
+    await nextJson(hostWs);
+    const d1Ws1 = await openWs(clientUrl('d1', t1));
+    await nextJson(d1Ws1);
+
+    const firstHost = nextJson(hostWs);
+    d1Ws1.send(JSON.stringify(testFrame(1)));
+    expect((await firstHost).seq).toBe(1);
+
+    const denied1 = nextJson(d1Ws1);
+    d1Ws1.send(JSON.stringify(testFrame(2)));
+    expect(await denied1).toMatchObject({ type: 'error', code: 'rate_limit_exceeded' });
+
+    const d1Closed = new Promise<number>((resolve) => d1Ws1.once('close', (code) => resolve(code)));
+    const d1Ws2 = await openWs(clientUrl('d1', t1));
+    await nextJson(d1Ws2);
+    expect(await d1Closed).toBe(4001);
+
+    const denied2 = nextJson(d1Ws2);
+    d1Ws2.send(JSON.stringify(testFrame(3)));
+    expect(await denied2).toMatchObject({ type: 'error', code: 'rate_limit_exceeded' });
+
+    const d2Ws = await openWs(clientUrl('d2', t2));
+    await nextJson(d2Ws);
+    const d2Host = nextJson(hostWs);
+    d2Ws.send(JSON.stringify(testFrame(4, { channel_id: 'd2' })));
+    expect((await d2Host).seq).toBe(4);
+
+    clock += 2000;
+    const recoveredHost = nextJson(hostWs);
+    d1Ws2.send(JSON.stringify(testFrame(5)));
+    expect((await recoveredHost).seq).toBe(5);
+    expect(relay.metrics().counters.rate_limited_frames).toBe(2);
+    hostWs.close();
+    d1Ws2.close();
+    d2Ws.close();
+  });
+
   it('GET /metrics requires host auth and exposes zero-PII aggregate counters', async () => {
     const hostId = 'pii-host-identifier-xyz';
     const deviceId = 'pii-device-identifier-abc';
@@ -882,6 +981,55 @@ describe('CiphertextRingBuffer', () => {
     expect(rb.stats().totalBytes).toBeGreaterThan(0);
     rb.purgeChannel('h1', 'd1');
     expect(rb.stats()).toEqual({ totalBytes: 0, bucketCount: 0 });
+  });
+
+  it('evicts buckets in strict FIFO insertion order rather than LRU', () => {
+    const rb = new CiphertextRingBuffer({ maxPerKey: 100, maxBuckets: 2, ttlMs: 600_000 });
+    rb.push(testFrame(1, { channel_id: 'A' }), 1000);
+    rb.push(testFrame(1, { channel_id: 'B' }), 1000);
+    rb.push(testFrame(2, { channel_id: 'A' }), 1000);
+    rb.push(testFrame(1, { channel_id: 'C' }), 1000);
+    expect(rb.pullAfter('h1', 'A', 'host', 1, 1000).mode).toBe('resync_required');
+    expect(rb.pullAfter('h1', 'B', 'host', 0, 1000)).toMatchObject({
+      mode: 'replay', frames: [testFrame(1, { channel_id: 'B' })], latestSeq: 1,
+    });
+    expect(rb.pullAfter('h1', 'C', 'host', 0, 1000)).toMatchObject({
+      mode: 'replay', frames: [testFrame(1, { channel_id: 'C' })], latestSeq: 1,
+    });
+  });
+
+  it('honors exact positive maxTotalBytes and evicts a single oversized frame', () => {
+    for (const bad of [0, -1, Number.NaN, Number.POSITIVE_INFINITY]) {
+      expect(() => new CiphertextRingBuffer({ maxTotalBytes: bad })).toThrow('invalid_max_total_bytes');
+    }
+    const rb = new CiphertextRingBuffer({ maxTotalBytes: 64, ttlMs: 600_000 });
+    const oversized = testFrame(1, { nonce: '中文🔐'.repeat(10) });
+    expect(frameBytes(oversized)).toBeGreaterThan(64);
+    rb.push(oversized, 1000);
+    expect(rb.stats().totalBytes).toBeLessThanOrEqual(64);
+    expect(rb.stats().totalBytes).toBe(0);
+    expect(rb.pullAfter('h1', 'd1', 'host', 0, 1000).mode).toBe('resync_required');
+  });
+
+  it('accounts exact UTF-8 byte lengths for multibyte frames', () => {
+    const text = '中文🔐';
+    expect(Buffer.byteLength(text, 'utf-8')).toBeGreaterThan(text.length);
+    const f1 = testFrame(1, { nonce: text });
+    const f2 = testFrame(2, { nonce: text });
+    const f3 = testFrame(3, { nonce: text });
+    const b1 = frameBytes(f1);
+    const b2 = frameBytes(f2);
+    const b3 = frameBytes(f3);
+    const rb = new CiphertextRingBuffer({ maxTotalBytes: b1 + b2, maxPerKey: 100, ttlMs: 600_000 });
+    rb.push(f1, 1000);
+    expect(rb.stats().totalBytes).toBe(b1);
+    rb.push(f2, 1000);
+    expect(rb.stats().totalBytes).toBe(b1 + b2);
+    rb.push(f3, 1000);
+    expect(rb.stats().totalBytes).toBe(b2 + b3);
+    expect(rb.pullAfter('h1', 'd1', 'host', 1, 1000)).toMatchObject({ mode: 'replay', frames: [f2, f3] });
+    rb.purgeChannel('h1', 'd1');
+    expect(rb.stats().totalBytes).toBe(0);
   });
 });
 
@@ -1054,6 +1202,183 @@ describe('deterministic graceful shutdown', () => {
     expect(second).toBe(third);
     await Promise.all([first, second, third]);
     expect(relay.server.listening).toBe(false);
+    expect(relay.wss.clients.size).toBe(0);
+  });
+
+  it('never awaits an un-abortable injected fetchFn past the drain deadline', async () => {
+    let seenSignal: AbortSignal | undefined;
+    let fetchStarted!: () => void;
+    const startedPromise = new Promise<void>((resolve) => { fetchStarted = resolve; });
+    const fetchFn = ((_input: string | URL | Request, init?: RequestInit) => {
+      seenSignal = init?.signal;
+      fetchStarted();
+      return new Promise<Response>(() => {});
+    }) as typeof fetch;
+
+    relay = createBlindRelayServer({
+      hostSecret: HOST_SECRET,
+      ticketSecret: TICKET_SECRET,
+      enableWeComEgress: true,
+      fetchFn,
+      drainTimeoutMs: 3000,
+    });
+    const bound = await relay.listen(0, '127.0.0.1');
+    void fetch(`${bound.httpUrl}/egress/wecom`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Synodx-Relay-Auth': `Bearer ${HOST_SECRET}` },
+      body: JSON.stringify({
+        corp_id: 'ww1', corp_secret: 'sec1', agent_id: 1, to_user: 'u1',
+        url: 'https://example.com/x',
+        summary: { severity: 'info', project_id: 'p', title: 't', summary: 's' },
+      }),
+    }).catch(() => {});
+    await startedPromise;
+
+    const started = Date.now();
+    await relay.close({ drainTimeoutMs: 100 });
+    expect(Date.now() - started).toBeLessThan(500);
+    expect(seenSignal?.aborted).toBe(true);
+    expect(relay.server.listening).toBe(false);
+  });
+
+  it('rejects late admissions when shutdown starts during async upgrade verification', async () => {
+    let verifyStarted!: () => void;
+    const verifyStartedPromise = new Promise<void>((resolve) => { verifyStarted = resolve; });
+    relay = createBlindRelayServer({
+      hostSecret: HOST_SECRET,
+      ticketSecret: TICKET_SECRET,
+      verifyTicketFn: async () => {
+        verifyStarted();
+        void relay!.close({ drainTimeoutMs: 80 });
+        return { v: 1, host_id: 'h1', device_id: 'd1', role: 'owner', exp: 9_999_999_999 };
+      },
+    });
+    const bound = await relay.listen(0, '127.0.0.1');
+    const pending = await startRawUpgrade(bound.port, '/ws?role=client&host_id=h1&device_id=d1&ticket=pending');
+    openSockets.push(pending.socket);
+    await verifyStartedPromise;
+    const started = Date.now();
+    await relay.close();
+    expect(Date.now() - started).toBeLessThan(500);
+    expect(await pending.response).toContain('503 Service Unavailable');
+    expect(relay.stats()).toEqual({ onlineHosts: 0, onlineClients: 0, routedFrames: 0 });
+    expect(relay.wss.clients.size).toBe(0);
+  });
+
+  it('admits zero late connections when shutdown flips inside handleUpgrade callback', async () => {
+    relay = createBlindRelayServer({ hostSecret: HOST_SECRET, ticketSecret: TICKET_SECRET });
+    const bound = await relay.listen(0, '127.0.0.1');
+    const originalHandleUpgrade = relay.wss.handleUpgrade.bind(relay.wss);
+    relay.wss.handleUpgrade = ((req, socket, head, cb) => {
+      void relay!.close({ drainTimeoutMs: 80 });
+      originalHandleUpgrade(req, socket, head, cb);
+    }) as typeof relay.wss.handleUpgrade;
+
+    const pending = await startRawUpgrade(bound.port, '/ws?role=host&host_id=h1', {
+      'X-Synodx-Relay-Auth': `Bearer ${HOST_SECRET}`,
+    });
+    openSockets.push(pending.socket);
+    const started = Date.now();
+    await relay.close();
+    expect(Date.now() - started).toBeLessThan(500);
+    expect(relay.stats()).toEqual({ onlineHosts: 0, onlineClients: 0, routedFrames: 0 });
+    expect(relay.wss.clients.size).toBe(0);
+  });
+
+  it('aborts an incomplete egress request body at the drain deadline', async () => {
+    relay = createBlindRelayServer({
+      hostSecret: HOST_SECRET,
+      ticketSecret: TICKET_SECRET,
+      enableWeComEgress: true,
+    });
+    const bound = await relay.listen(0, '127.0.0.1');
+    const socket = net.createConnection({ host: '127.0.0.1', port: bound.port }, () => {
+      socket.write([
+        'POST /egress/wecom HTTP/1.1',
+        `Host: 127.0.0.1:${bound.port}`,
+        `X-Synodx-Relay-Auth: Bearer ${HOST_SECRET}`,
+        'Content-Type: application/json',
+        'Content-Length: 512',
+        'Connection: close',
+        '',
+        '{"corp_id":',
+      ].join('\r\n'));
+    });
+    openSockets.push(socket);
+    await new Promise((r) => setTimeout(r, 30));
+    const started = Date.now();
+    await relay.close({ drainTimeoutMs: 80 });
+    expect(Date.now() - started).toBeLessThan(500);
+    expect(relay.server.listening).toBe(false);
+    expect(relay.wss.clients.size).toBe(0);
+  });
+
+  it('aborts a stalled second WeCom fetch and bounds close()', async () => {
+    let secondSignal: AbortSignal | undefined;
+    let secondStarted!: () => void;
+    const secondStartedPromise = new Promise<void>((resolve) => { secondStarted = resolve; });
+    const fetchFn = ((input: string | URL | Request, init?: RequestInit) => {
+      if (String(input).includes('gettoken')) {
+        return Promise.resolve(new Response(JSON.stringify({ errcode: 0, access_token: 'tok' }), { status: 200 }));
+      }
+      secondSignal = init?.signal;
+      secondStarted();
+      return new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => reject(new Error('aborted')), { once: true });
+      });
+    }) as typeof fetch;
+
+    relay = createBlindRelayServer({
+      hostSecret: HOST_SECRET,
+      ticketSecret: TICKET_SECRET,
+      enableWeComEgress: true,
+      fetchFn,
+      drainTimeoutMs: 3000,
+    });
+    const bound = await relay.listen(0, '127.0.0.1');
+    void fetch(`${bound.httpUrl}/egress/wecom`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Synodx-Relay-Auth': `Bearer ${HOST_SECRET}` },
+      body: JSON.stringify({
+        corp_id: 'ww1', corp_secret: 'sec1', agent_id: 1, to_user: 'u1',
+        url: 'https://example.com/x',
+        summary: { severity: 'info', project_id: 'p', title: 't', summary: 's' },
+      }),
+    }).catch(() => {});
+    await secondStartedPromise;
+
+    const started = Date.now();
+    await relay.close({ drainTimeoutMs: 80 });
+    expect(Date.now() - started).toBeLessThan(500);
+    expect(secondSignal?.aborted).toBe(true);
+    expect(relay.server.listening).toBe(false);
+  });
+
+  it('forcibly terminates a WS peer that never acknowledges the 1001 close frame', async () => {
+    relay = createBlindRelayServer({ hostSecret: HOST_SECRET, ticketSecret: TICKET_SECRET, drainTimeoutMs: 3000 });
+    const bound = await relay.listen(0, '127.0.0.1');
+    const peer = await connectRawWs(bound.port, '/ws?role=host&host_id=h1', {
+      'X-Synodx-Relay-Auth': `Bearer ${HOST_SECRET}`,
+    });
+    openSockets.push(peer.socket);
+    const welcome = await peer.nextFrame();
+    expect(JSON.parse(welcome.payload.toString('utf-8'))).toMatchObject({ type: 'welcome' });
+
+    const socketClosed = new Promise<void>((resolve) => {
+      if (peer.socket.destroyed) resolve();
+      else peer.socket.once('close', () => resolve());
+    });
+    const started = Date.now();
+    await relay.close({ drainTimeoutMs: 80 });
+    const closeFrame = await peer.nextFrame();
+    expect(closeFrame.opcode).toBe(8);
+    expect(closeFrame.payload.readUInt16BE(0)).toBe(1001);
+    await Promise.race([
+      socketClosed,
+      new Promise<never>((_, reject) => setTimeout(() => reject(new Error('peer_not_terminated')), 500)),
+    ]);
+    expect(Date.now() - started).toBeLessThan(500);
+    expect(peer.closeFrameCodes).toEqual([1001]);
     expect(relay.wss.clients.size).toBe(0);
   });
 });
