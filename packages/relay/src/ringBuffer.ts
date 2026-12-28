@@ -8,6 +8,10 @@ interface StoredEntry {
 }
 
 interface RingBucket {
+  hostId: string;
+  channelId: string;
+  recipient: PeerSide;
+  keyEpoch: number;
   items: StoredEntry[];
   latestSeq: number;
   evictedSeqWatermark: number;
@@ -45,8 +49,8 @@ export class CiphertextRingBuffer {
     this.maxBuckets = Math.max(1, options?.maxBuckets ?? 512);
   }
 
-  private static key(hostId: string, channelId: string, recipient: PeerSide): string {
-    return `${hostId}::${channelId}::${recipient}`;
+  private static key(hostId: string, channelId: string, recipient: PeerSide, keyEpoch: number): string {
+    return `${hostId}::${channelId}::${recipient}::${keyEpoch}`;
   }
 
   private dropEntry(bucket: RingBucket, entry: StoredEntry): void {
@@ -91,7 +95,9 @@ export class CiphertextRingBuffer {
   }
 
   push(frame: E2eeWireFrame, nowMs = Date.now()): void {
-    const k = CiphertextRingBuffer.key(frame.host_id, frame.channel_id, frame.recipient);
+    const epoch = frame.key_epoch;
+    if (!Number.isSafeInteger(epoch) || epoch < 1) throw new Error('invalid_key_epoch');
+    const k = CiphertextRingBuffer.key(frame.host_id, frame.channel_id, frame.recipient, epoch);
     this.pruneExpired(nowMs);
     let bucket = this.buckets.get(k);
     if (!bucket) {
@@ -103,6 +109,10 @@ export class CiphertextRingBuffer {
         this.buckets.delete(oldestKey);
       }
       bucket = {
+        hostId: frame.host_id,
+        channelId: frame.channel_id,
+        recipient: frame.recipient,
+        keyEpoch: epoch,
         items: [],
         latestSeq: 0,
         evictedSeqWatermark: 0,
@@ -122,14 +132,7 @@ export class CiphertextRingBuffer {
     this.enforceGlobalBytes();
   }
 
-  pullAfter(hostId: string, channelId: string, recipient: PeerSide, afterSeq: number, nowMs = Date.now()): PullResult {
-    const k = CiphertextRingBuffer.key(hostId, channelId, recipient);
-    const bucket = this.buckets.get(k);
-    if (!bucket) {
-      return afterSeq === 0
-        ? { mode: 'up_to_date', frames: [], latestSeq: 0 }
-        : { mode: 'resync_required', frames: [], latestSeq: 0 };
-    }
+  private pullFromBucket(bucket: RingBucket, afterSeq: number, nowMs: number): PullResult {
     this.pruneBucket(bucket, nowMs);
     if (afterSeq > bucket.latestSeq) {
       return { mode: 'resync_required', frames: [], latestSeq: bucket.latestSeq };
@@ -151,14 +154,41 @@ export class CiphertextRingBuffer {
     };
   }
 
-  purgeChannel(hostId: string, channelId: string): void {
-    for (const recipient of ['client', 'host'] as const) {
-      const key = CiphertextRingBuffer.key(hostId, channelId, recipient);
-      const bucket = this.buckets.get(key);
-      if (bucket) {
-        this.totalBytes -= bucket.totalBytes;
-        this.buckets.delete(key);
+  pullAfter(
+    hostId: string,
+    channelId: string,
+    recipient: PeerSide,
+    afterSeq: number,
+    nowMs = Date.now(),
+    keyEpoch?: number,
+  ): PullResult {
+    const emptyResult: PullResult = afterSeq === 0
+      ? { mode: 'up_to_date', frames: [], latestSeq: 0 }
+      : { mode: 'resync_required', frames: [], latestSeq: 0 };
+    if (keyEpoch !== undefined) {
+      const k = CiphertextRingBuffer.key(hostId, channelId, recipient, keyEpoch);
+      const bucket = this.buckets.get(k);
+      if (!bucket) return emptyResult;
+      return this.pullFromBucket(bucket, afterSeq, nowMs);
+    }
+    const matching: RingBucket[] = [];
+    for (const bucket of this.buckets.values()) {
+      if (bucket.hostId === hostId && bucket.channelId === channelId && bucket.recipient === recipient) {
+        matching.push(bucket);
       }
+    }
+    if (matching.length === 0) return emptyResult;
+    if (matching.length > 1) return { mode: 'resync_required', frames: [], latestSeq: 0 };
+    return this.pullFromBucket(matching[0]!, afterSeq, nowMs);
+  }
+
+  purgeChannel(hostId: string, channelId: string, upToKeyEpoch?: number): void {
+    for (const [key, bucket] of this.buckets) {
+      if (bucket.hostId !== hostId || bucket.channelId !== channelId) continue;
+      if (bucket.recipient !== 'client' && bucket.recipient !== 'host') continue;
+      if (upToKeyEpoch !== undefined && bucket.keyEpoch > upToKeyEpoch) continue;
+      this.totalBytes -= bucket.totalBytes;
+      this.buckets.delete(key);
     }
   }
 

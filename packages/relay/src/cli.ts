@@ -8,7 +8,9 @@ export interface RelayCliConfig {
   host: string;
   port: number;
   hostSecret: string;
+  previousHostSecret?: string;
   ticketSecret: string;
+  previousTicketSecret?: string;
   pwaDistDir?: string;
   enableWeComEgress: boolean;
   enableWeComCallback: boolean;
@@ -91,7 +93,37 @@ function parseAllowedPwaOriginsEnv(env: NodeJS.ProcessEnv): string[] {
   return origins;
 }
 
+function parseOptionalPreviousSecretEnv(
+  env: NodeJS.ProcessEnv,
+  name: string,
+  primary: string,
+  tooShortError: string,
+  sameAsPrimaryError: string,
+): string | undefined {
+  const raw = env[name];
+  if (raw === undefined || raw === '') return undefined;
+  if (raw.length < 16) throw new Error(tooShortError);
+  if (primary && raw === primary) throw new Error(sameAsPrimaryError);
+  return raw;
+}
+
 export function resolveRelayCliConfig(env: NodeJS.ProcessEnv = process.env): RelayCliConfig {
+  const hostSecret = env.RELAY_HOST_SECRET || '';
+  const ticketSecret = env.RELAY_TICKET_SECRET || '';
+  const previousHostSecret = parseOptionalPreviousSecretEnv(
+    env,
+    'RELAY_HOST_SECRET_PREVIOUS',
+    hostSecret,
+    'relay_previous_host_secret_too_short',
+    'relay_previous_host_secret_matches_primary',
+  );
+  const previousTicketSecret = parseOptionalPreviousSecretEnv(
+    env,
+    'RELAY_TICKET_SECRET_PREVIOUS',
+    ticketSecret,
+    'relay_previous_ticket_secret_too_short',
+    'relay_previous_ticket_secret_matches_primary',
+  );
   const port = parsePortEnv(env);
   const drainTimeoutMs = parsePositiveIntEnv(env, 'RELAY_DRAIN_TIMEOUT_MS', 3000);
   const maxHosts = parsePositiveIntEnv(env, 'RELAY_MAX_HOSTS', 64);
@@ -112,8 +144,10 @@ export function resolveRelayCliConfig(env: NodeJS.ProcessEnv = process.env): Rel
   return {
     host: env.RELAY_HOST?.trim() || '0.0.0.0',
     port,
-    hostSecret: env.RELAY_HOST_SECRET || '',
-    ticketSecret: env.RELAY_TICKET_SECRET || '',
+    hostSecret,
+    previousHostSecret,
+    ticketSecret,
+    previousTicketSecret,
     pwaDistDir: env.PWA_DIST_DIR || undefined,
     enableWeComEgress,
     enableWeComCallback,
@@ -136,6 +170,22 @@ export function resolveRelayCliConfig(env: NodeJS.ProcessEnv = process.env): Rel
   };
 }
 
+export function buildRelayStartupLog(
+  config: RelayCliConfig,
+  bound: { host: string; port: number },
+): Record<string, unknown> {
+  return {
+    ok: true,
+    mode: 'zero_knowledge_blind_relay',
+    listen: `${bound.host}:${bound.port}`,
+    pwa: Boolean(config.pwaDistDir),
+    wecom_egress: config.enableWeComEgress,
+    wecom_callback: config.enableWeComCallback,
+    dual_host_secret_active: Boolean(config.previousHostSecret),
+    dual_ticket_secret_active: Boolean(config.previousTicketSecret),
+  };
+}
+
 export function isMainEntry(): boolean {
   return Boolean(process.argv[1]) && path.resolve(process.argv[1]!) === fileURLToPath(import.meta.url);
 }
@@ -144,7 +194,9 @@ async function main(): Promise<void> {
   const config = resolveRelayCliConfig();
   const relay = createBlindRelayServer({
     hostSecret: config.hostSecret,
+    previousHostSecret: config.previousHostSecret,
     ticketSecret: config.ticketSecret,
+    previousTicketSecret: config.previousTicketSecret,
     pwaDistDir: config.pwaDistDir,
     enableWeComEgress: config.enableWeComEgress,
     enableWeComCallback: config.enableWeComCallback,
@@ -168,14 +220,7 @@ async function main(): Promise<void> {
     },
   });
   const bound = await relay.listen(config.port, config.host);
-  console.log(JSON.stringify({
-    ok: true,
-    mode: 'zero_knowledge_blind_relay',
-    listen: `${bound.host}:${bound.port}`,
-    pwa: Boolean(config.pwaDistDir),
-    wecom_egress: config.enableWeComEgress,
-    wecom_callback: config.enableWeComCallback,
-  }));
+  console.log(JSON.stringify(buildRelayStartupLog(config, bound)));
   let shuttingDown = false;
   const shutdown = () => {
     if (shuttingDown) return;
