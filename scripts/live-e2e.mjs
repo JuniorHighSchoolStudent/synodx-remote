@@ -112,8 +112,23 @@ k32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWOR
 k32.GetExitCodeProcess.restype = wintypes.BOOL
 k32.SetHandleInformation.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.DWORD]
 k32.SetHandleInformation.restype = wintypes.BOOL
+k32.GetStdHandle.argtypes = [wintypes.DWORD]
+k32.GetStdHandle.restype = wintypes.HANDLE
 k32.CloseHandle.argtypes = [wintypes.HANDLE]
 k32.CloseHandle.restype = wintypes.BOOL
+INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+
+def clear_inherit(handle):
+    if not handle or handle == INVALID_HANDLE_VALUE:
+        return
+    if not k32.SetHandleInformation(handle, 1, 0):
+        raise OSError('SetHandleInformation(clear) failed: %d' % ctypes.get_last_error())
+
+def require_inherit(handle):
+    if not handle or handle == INVALID_HANDLE_VALUE:
+        raise OSError('invalid_handle_for_inheritance')
+    if not k32.SetHandleInformation(handle, 1, 1):
+        raise OSError('SetHandleInformation(set) failed: %d' % ctypes.get_last_error())
 
 def emit(obj):
     sys.stdout.write(json.dumps(obj) + '\n')
@@ -190,11 +205,12 @@ def main():
     nul_fd = os.open(os.devnull, os.O_RDONLY)
     log_handle = msvcrt.get_osfhandle(log_fd)
     nul_handle = msvcrt.get_osfhandle(nul_fd)
-    k32.SetHandleInformation(log_handle, 1, 1)
-    k32.SetHandleInformation(nul_handle, 1, 1)
+    require_inherit(log_handle)
+    require_inherit(nul_handle)
     handles = {'h_job': k32.CreateJobObjectW(None, None)}
     if not handles['h_job']:
         raise OSError('CreateJobObjectW failed: %d' % ctypes.get_last_error())
+    clear_inherit(handles['h_job'])
     limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
     limits.BasicLimitInformation.LimitFlags = 0x2000
     if not k32.SetInformationJobObject(handles['h_job'], 9, ctypes.byref(limits), ctypes.sizeof(limits)):
@@ -209,6 +225,13 @@ def main():
     si.hStdOutput = log_handle
     si.hStdError = log_handle
     base_flags = 0x00000004 | 0x00000400 | 0x08000000
+    for std_id in (-10, -11, -12):
+        clear_inherit(k32.GetStdHandle(std_id))
+    for fd in (0, 1, 2):
+        try:
+            os.set_inheritable(fd, False)
+        except OSError:
+            pass
     leader_pid = None
     for flags in (base_flags, base_flags | 0x01000000):
         candidate = PROCESS_INFORMATION()
@@ -1368,43 +1391,68 @@ function createSupervisorChannel(proc) {
   let buffer = '';
   let stderr = '';
   let channelError = null;
-  const failChannel = (err) => {
+  let parseError = false;
+  let stdoutEnded = false;
+  const failChannel = (err, fatalParse = false) => {
     if (channelError) return;
     channelError = err;
-    queue.length = 0;
+    if (fatalParse) {
+      parseError = true;
+      queue.length = 0;
+    }
     for (const waiter of waiters.splice(0)) {
       clearTimeout(waiter.timer);
       waiter.reject(err);
     }
   };
+  const onParseError = (err) => failChannel(err, true);
+  const deliverLine = (line) => {
+    const parsed = parseSupervisorStdoutLine(line, onParseError);
+    if (channelError) return;
+    const entry = waiters.shift();
+    if (entry) {
+      clearTimeout(entry.timer);
+      entry.resolve(parsed);
+    } else queue.push(parsed);
+  };
+  const flushTrailingLine = () => {
+    if (channelError) return;
+    const line = buffer.trim();
+    buffer = '';
+    if (line) deliverLine(line);
+  };
   proc.stdout.setEncoding('utf-8');
   proc.stderr.setEncoding('utf-8');
   proc.stderr.on('data', (chunk) => { stderr += chunk; });
   proc.stdout.on('data', (chunk) => {
-    if (channelError) return;
+    if (parseError) return;
     buffer += chunk;
     let idx;
     while ((idx = buffer.indexOf('\n')) >= 0) {
       const line = buffer.slice(0, idx).trim();
       buffer = buffer.slice(idx + 1);
-      if (!line) continue;
-      const parsed = parseSupervisorStdoutLine(line, failChannel);
+      if (line) deliverLine(line);
       if (channelError) return;
-      const entry = waiters.shift();
-      if (entry) {
-        clearTimeout(entry.timer);
-        entry.resolve(parsed);
-      } else queue.push(parsed);
     }
+  });
+  proc.stdout.once('end', () => {
+    flushTrailingLine();
+    stdoutEnded = true;
   });
   proc.once('error', (err) => failChannel(err));
   proc.stdin.on('error', (err) => failChannel(err));
-  proc.once('exit', () => failChannel(new Error(`supervisor_exit:${stderr.slice(-600)}`)));
+  proc.once('close', () => {
+    if (!stdoutEnded) {
+      flushTrailingLine();
+      stdoutEnded = true;
+    }
+    failChannel(new Error(`supervisor_exit:${stderr.slice(-600)}`));
+  });
   return {
     getStderr: () => stderr,
     nextLine(timeoutMs = 10000) {
+      if (queue.length > 0 && !parseError) return Promise.resolve(queue.shift());
       if (channelError) return Promise.reject(channelError);
-      if (queue.length > 0) return Promise.resolve(queue.shift());
       return new Promise((resolve, reject) => {
         const entry = { resolve, reject };
         entry.timer = setTimeout(() => {
@@ -1983,6 +2031,45 @@ async function waitForPidDeath(pid, timeoutMs = 2000) {
   return !isPidAlive(pid);
 }
 
+function checkWindowsSupervisorHandleInheritanceSource() {
+  assert(WINDOWS_JOB_SUPERVISOR_PY.includes('for std_id in (-10, -11, -12):'),
+    'supervisor_std_handle_ids_missing');
+  assert(WINDOWS_JOB_SUPERVISOR_PY.includes('clear_inherit(k32.GetStdHandle(std_id))'),
+    'supervisor_get_std_handle_clear_missing');
+  assert(WINDOWS_JOB_SUPERVISOR_PY.includes('os.set_inheritable(fd, False)'),
+    'supervisor_os_set_inheritable_missing');
+  assert(WINDOWS_JOB_SUPERVISOR_PY.includes("clear_inherit(handles['h_job'])"),
+    'supervisor_job_handle_clear_missing');
+  return true;
+}
+
+async function checkSupervisorStdinEofJobCleanup(pythonBin, tempDir) {
+  if (process.platform !== 'win32') return true;
+  if (spawnSync(pythonBin, ['-B', '-c', 'pass'], { stdio: 'ignore' }).status !== 0) return false;
+  const logFile = path.join(tempDir, 'supervisor-stdin-eof.log');
+  let supervisorProc = null;
+  const spawnProc = (exe, args, opts) => {
+    supervisorProc = spawn(exe, args, opts);
+    supervisorProc.on('error', () => {});
+    return supervisorProc;
+  };
+  try {
+    const tree = await spawnWindowsSupervisedTree(
+      pythonBin, ['-B', '-u', '-c', 'import time; time.sleep(60)'], { logFile, spawnProc },
+    );
+    let closed = false;
+    supervisorProc.once('close', () => { closed = true; });
+    supervisorProc.stdin.end();
+    assert(await waitForChildExit(supervisorProc, 5000), 'supervisor_stdin_eof_exited');
+    assert(supervisorProc.exitCode === 0, `supervisor_stdin_eof_clean_exit:${supervisorProc.exitCode}`);
+    await waitFor(() => (closed ? true : undefined), 3000, 'supervisor_stdio_not_drained_after_eof');
+    assert(await waitForPidDeath(tree.leaderPid, 5000), `supervisor_stdin_eof_child_survived:${tree.leaderPid}`);
+    return true;
+  } finally {
+    await emergencyCleanupChild(supervisorProc);
+  }
+}
+
 async function runSupervisedTreeSelfCheck(options) {
   const { pythonBin, childEnv, logFile } = options;
   const tree = await spawnSupervisedTree(pythonBin, ['-B', '-u', '-c', ORPHAN_LEADER_PY], {
@@ -2203,6 +2290,22 @@ async function checkSupervisorChannelMalformedJson() {
   return true;
 }
 
+const SUPERVISOR_CHANNEL_FAST_EXIT_STUB = [
+  "process.stdout.write(JSON.stringify({event:'ready',leader_pid:process.pid})+'\\n');",
+  "process.stdin.setEncoding('utf8');",
+  "let buf='';",
+  "process.stdin.on('data', (c) => {",
+  "  buf += c; let i;",
+  "  while ((i = buf.indexOf('\\n')) >= 0) {",
+  "    const cmd = buf.slice(0, i).trim(); buf = buf.slice(i + 1);",
+  "    if (cmd === 'TERMINATE') {",
+  "      process.stdout.write(JSON.stringify({terminated:true,remaining_pids:[]})+'\\n');",
+  "      process.exit(0);",
+  "    }",
+  "  }",
+  "});",
+].join('\n');
+
 const SUPERVISOR_CHANNEL_FAILURE_STUB = [
   "process.stdout.write(JSON.stringify({event:'ready',leader_pid:process.pid})+'\\n');",
   "process.stdin.setEncoding('utf8');",
@@ -2311,6 +2414,25 @@ async function checkSupervisorChannelStructuredFailure(logFile) {
     await emergencyCleanupChild(supervisorProc);
   }
   return true;
+}
+
+async function checkSupervisorChannelExitBeforeStdoutDrain(logFile) {
+  let supervisorProc = null;
+  const spawnProc = () => {
+    supervisorProc = spawnSupervisorStubProc(SUPERVISOR_CHANNEL_FAST_EXIT_STUB);
+    return supervisorProc;
+  };
+  try {
+    const tree = await spawnWindowsSupervisedTree(process.execPath, [], { logFile, spawnProc });
+    const result = await tree.terminate();
+    assert(result.terminated === true && Array.isArray(result.remaining_pids)
+      && result.remaining_pids.length === 0, 'fast_exit_terminate_reply_invalid');
+    assert(await waitForChildExit(supervisorProc, 2000)
+      && supervisorProc.exitCode === 0, 'fast_exit_stub_did_not_exit_cleanly');
+    return true;
+  } finally {
+    await emergencyCleanupChild(supervisorProc);
+  }
 }
 
 async function checkMalformedPidsAcyclicDiagnostics(logFile) {
@@ -2484,7 +2606,10 @@ async function runNegativeSelfChecks(options = {}) {
   await checkSupervisorChannelMalformedJson();
   await checkSupervisorChannelTeardownFallback(path.join(tempDir, 'supervisor-channel-failure.log'));
   await checkSupervisorChannelStructuredFailure(path.join(tempDir, 'supervisor-channel-structured-failure.log'));
+  await checkSupervisorChannelExitBeforeStdoutDrain(path.join(tempDir, 'supervisor-channel-fast-exit.log'));
+  checkWindowsSupervisorHandleInheritanceSource();
   const pythonBin = options.pythonBin ?? process.env.SYNODX_PYTHON ?? 'python';
+  await checkSupervisorStdinEofJobCleanup(pythonBin, tempDir);
   await checkStalledHandshakeNegative(pythonBin);
   if (options.pythonBin) {
     await runSupervisedTreeSelfCheck({
