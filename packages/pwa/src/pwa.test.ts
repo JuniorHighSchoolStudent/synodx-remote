@@ -13605,7 +13605,7 @@ describe('S7 Wave 2C (WP-S7-4): tabLeadership, accessFence, ticketRenewal, conti
         }
       });
 
-      it('SUP-R7-01 & SUP-R7-02: unrestricted peer fence & unrestricted reconnect /remote/session supersede pending restricted reconcile cleanly', async () => {
+      it('SUP-R7-01 & SUP-R7-02 (R8-02): unrestricted peer fence & unrestricted reconnect /remote/session supersede pending restricted reconcile cleanly', async () => {
         const { storage, profile } = await seedS7Storage();
         const hub = createMockBroadcastHub();
         const peerFence = createAccessFenceCoordinator({ storage, locks: null, broadcastChannelFactory: hub });
@@ -13613,6 +13613,8 @@ describe('S7 Wave 2C (WP-S7-4): tabLeadership, accessFence, ticketRenewal, conti
         let sessionRev = 1;
         let holdProjects = false;
         const projectsGate = deferred<void>();
+        const projectsGate2 = deferred<void>();
+        let activeProjectsGate = projectsGate;
         const mock = createS7RemoteTransport(async (method, path, init) => {
           if (method === 'GET' && path === REMOTE_SESSION_PATH) {
             return {
@@ -13627,7 +13629,7 @@ describe('S7 Wave 2C (WP-S7-4): tabLeadership, accessFence, ticketRenewal, conti
           if (method === 'GET' && path === '/api/v1/projects') {
             if (holdProjects) {
               holdProjects = false;
-              await projectsGate.promise;
+              await activeProjectsGate.promise;
             }
             return {
               status: 200,
@@ -13681,9 +13683,10 @@ describe('S7 Wave 2C (WP-S7-4): tabLeadership, accessFence, ticketRenewal, conti
           expect(findFirstAttr(env.container, 'data-projects-reconciling')).toBeNull();
           expect(findFirstAttr(env.container, 'data-empty-intersection')).toBeNull();
 
-          // Part 2 (SUP-R7-02): Start another deferred restricted reconcile, then reconnect /remote/session resolves unrestricted (allowed_projects: null)
-          const projectsGate2 = deferred<void>();
+          // Part 2 (SUP-R7-02 / R8-02): Start another genuinely deferred restricted reconcile wired to projectsGate2,
+          // assert data-projects-reconciling === 'true' BEFORE reconnect, then reconnect unrestricted and release projectsGate2!
           projectsGate.resolve();
+          activeProjectsGate = projectsGate2;
           sessionAllowed = null;
           sessionRev = 5;
           holdProjects = true;
@@ -13694,20 +13697,102 @@ describe('S7 Wave 2C (WP-S7-4): tabLeadership, accessFence, ticketRenewal, conti
             });
             await flushMicrotasks(4);
           });
+          expect(findFirstAttr(env.container, 'data-projects-reconciling')).toBe('true');
+
           await React.act(async () => {
             mock.emitStatus(HOST_OFFLINE);
             await flushMicrotasks(4);
             mock.emitStatus(ONLINE);
             await flushMicrotasks(8);
           });
-          projectsGate2.resolve();
+          await React.act(async () => {
+            projectsGate2.resolve();
+            await flushMicrotasks(6);
+          });
           expect(findFirstAttr(env.container, 'data-projects-reconciling')).toBeNull();
           expect(findFirstAttr(env.container, 'data-empty-intersection')).toBeNull();
           expect(findFirstAttr(env.container, 'data-session-role')).toBe('owner');
         } finally {
           projectsGate.resolve();
+          projectsGate2.resolve();
           peerFence.dispose();
           await env.dispose();
+        }
+      });
+
+      it('R8-01: delayed /remote/session 503, malformed 200, or rejected Promise NEVER cancels or clears a newer access_updated /projects reconciliation', async () => {
+        for (const failureMode of ['http_503', 'malformed_200', 'rejected_promise'] as const) {
+          const { storage } = await seedS7Storage();
+          const sessionGate = deferred<void>();
+          const projectsGate = deferred<void>();
+          let sessionCalls = 0;
+          const mock = createS7RemoteTransport(async (method, path, init) => {
+            if (method === 'GET' && path === REMOTE_SESSION_PATH) {
+              sessionCalls += 1;
+              await sessionGate.promise;
+              if (failureMode === 'http_503') return { status: 503, body: { error: 'unavailable' } };
+              if (failureMode === 'malformed_200') return { status: 200, body: { ok: true, garbage: true } };
+              throw new Error('session_network_failure');
+            }
+            if (method === 'GET' && path === '/api/v1/projects') {
+              await projectsGate.promise;
+              return {
+                status: 200,
+                body: {
+                  ok: true, schema: 'synodx-projects-list/2',
+                  data: { active_project_id: 'proj-a', projects: [{ project_id: 'proj-a' }] },
+                },
+              };
+            }
+            if (method === 'GET' && path === '/api/v1/mobile/feed') {
+              const pid = init?.query?.project ?? 'proj-a';
+              return {
+                status: 200,
+                body: {
+                  schema: MOBILE_FEED_SCHEMA, host_id: 'host-s7', project_id: pid, dispatch_state: 'idle',
+                  inbox_revision: 1, pending_approvals: [], active_tasks: [], latest_cursor: '1',
+                } satisfies MobileFeedSnapshot,
+              };
+            }
+            return { status: 200, body: { ok: true } };
+          });
+
+          const env = createS7MiniEnv(storage, '#/feed');
+          try {
+            await env.render({ leaderLocks: null, transportFactory: () => mock.transport });
+            // Initial connect starts GET /api/v1/remote/session (deferred on sessionGate)
+            await React.act(async () => { mock.emitStatus(ONLINE); await flushMicrotasks(4); });
+            expect(sessionCalls).toBe(1);
+
+            // Newer access_updated arrives while /remote/session is still pending -> starts deferred /projects reconciliation!
+            await React.act(async () => {
+              mock.emitEvent({
+                schema: RPC_SCHEMA, kind: 'event', cursor_id: `c-r801-${failureMode}`, event_type: 'access_updated', state_revision: '2',
+                payload: { role: 'operator', allowed_projects: ['proj-a'], access_revision: 2, host_key_epoch: 1 } satisfies AccessUpdatedEventPayload,
+              });
+              await flushMicrotasks(4);
+            });
+            expect(findFirstAttr(env.container, 'data-projects-reconciling')).toBe('true');
+
+            // Delayed /remote/session now fails (503 / malformed 200 / reject) -> MUST NOT cancel /projects or clear latch!
+            await React.act(async () => {
+              sessionGate.resolve();
+              await flushMicrotasks(6);
+            });
+            expect(findFirstAttr(env.container, 'data-projects-reconciling')).toBe('true');
+
+            // Now /projects resolves -> MUST NOT have been cancelled; final <option>s equal ['proj-a']!
+            await React.act(async () => {
+              projectsGate.resolve();
+              await flushMicrotasks(8);
+            });
+            expect(findFirstAttr(env.container, 'data-projects-reconciling')).toBeNull();
+            expect(findOptionValues(env.container)).toEqual(['proj-a']);
+          } finally {
+            sessionGate.resolve();
+            projectsGate.resolve();
+            await env.dispose();
+          }
         }
       });
     });

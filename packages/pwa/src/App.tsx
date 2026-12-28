@@ -5019,6 +5019,53 @@ function beginRestrictedReconcileLatch(core: S7CoreRefs, allowed: string[] | nul
   return gen;
 }
 
+function settleAbandonedRestrictedLatch(core: S7CoreRefs, capturedGen: number): void {
+  if (!core.projectReconcileGenRef.current.isCurrent(capturedGen)) return;
+  if (core.allowedProjectsRef.current !== null && core.effectiveVisibleProjectsRef.current.length === 0) {
+    core.setEmptyIntersection(true);
+    core.setPendingManualProjectSwitch(false);
+  }
+  core.setProjectsReconciling(false);
+}
+
+function handleNonOkRemoteSessionResponse(
+  env: S7BridgeEnv,
+  res: { status: number; body: unknown },
+  capturedPreFetchReconcileGen: number,
+  triggerFeed: (projectId?: string | null) => void,
+  recordNonTerminal: S7SessionBridge['applyNonTerminalFence'],
+): RemoteSessionInfoResponse | null {
+  const { core, local } = env;
+  const ownsReconcile = () => core.projectReconcileGenRef.current.isCurrent(capturedPreFetchReconcileGen);
+  if (res.status === 404) {
+    if (!ownsReconcile()) return null;
+    beginRestrictedReconcileLatch(core, null);
+    core.setTicketRenewalEnabled(false);
+    core.setSessionRole(null);
+    core.setAllowedProjects(null);
+    core.setEffectiveVisibleProjects([]);
+    triggerFeed();
+    return null;
+  }
+  if (res.status === 403) {
+    if (!ownsReconcile()) return null;
+    core.setProjectsReconciling(false);
+    recordNonTerminal({
+      kind: extract403ErrorCode(res.body) === 'project_scope_forbidden' ? 'project_forbidden' : 'role_downgraded',
+      projectId: local.activeProjectIdRef.current,
+      pendingReconcile: false,
+      reason: extract403ErrorCode(res.body) || 'session_forbidden',
+    });
+    return null;
+  }
+  const info = res.status === 200 ? parseRemoteSessionInfo(res.body) : null;
+  if (!info && ownsReconcile()) {
+    core.setProjectsReconciling(false);
+    triggerFeed();
+  }
+  return info;
+}
+
 async function runSingleFlightRemoteSession(
   env: S7BridgeEnv,
   transport: RemoteTransport,
@@ -5029,41 +5076,22 @@ async function runSingleFlightRemoteSession(
   const { core, local, guardHandlers } = env;
   const profile = local.profileRef.current;
   if (!profile) return;
+  const capturedPreFetchReconcileGen = core.projectReconcileGenRef.current.current();
   let res: { status: number; body: unknown };
   try {
     res = await transport.request<unknown>('GET', REMOTE_SESSION_PATH);
   } catch {
-    if (guardHandlers.guard.generationRef.current.isCurrent(gen)) core.setProjectsReconciling(false);
+    if (
+      guardHandlers.guard.generationRef.current.isCurrent(gen)
+      && core.projectReconcileGenRef.current.isCurrent(capturedPreFetchReconcileGen)
+    ) {
+      core.setProjectsReconciling(false);
+    }
     return;
   }
   if (!guardHandlers.guard.generationRef.current.isCurrent(gen)) return;
-  if (res.status === 404) {
-    beginRestrictedReconcileLatch(core, null);
-    core.setTicketRenewalEnabled(false);
-    core.setSessionRole(null);
-    core.setAllowedProjects(null);
-    core.setEffectiveVisibleProjects([]);
-    triggerFeed();
-    return;
-  }
-  if (res.status === 403) {
-    core.projectReconcileGenRef.current.advance();
-    core.setProjectsReconciling(false);
-    recordNonTerminal({
-      kind: extract403ErrorCode(res.body) === 'project_scope_forbidden' ? 'project_forbidden' : 'role_downgraded',
-      projectId: local.activeProjectIdRef.current,
-      pendingReconcile: false,
-      reason: extract403ErrorCode(res.body) || 'session_forbidden',
-    });
-    return;
-  }
-  const info = res.status === 200 ? parseRemoteSessionInfo(res.body) : null;
-  if (!info) {
-    core.projectReconcileGenRef.current.advance();
-    core.setProjectsReconciling(false);
-    triggerFeed();
-    return;
-  }
+  const info = handleNonOkRemoteSessionResponse(env, res, capturedPreFetchReconcileGen, triggerFeed, recordNonTerminal);
+  if (!info) return;
   if (core.accessRevisionRef.current !== null && info.access_revision < core.accessRevisionRef.current) {
     return;
   }
@@ -5079,9 +5107,7 @@ async function runSingleFlightRemoteSession(
     fenceKey,
   );
   if (!guardHandlers.guard.generationRef.current.isCurrent(gen)) {
-    if (core.projectReconcileGenRef.current.isCurrent(capturedSessionReconcileGen)) {
-      core.setProjectsReconciling(false);
-    }
+    settleAbandonedRestrictedLatch(core, capturedSessionReconcileGen);
     return;
   }
   if (
@@ -5174,9 +5200,7 @@ async function handleS7AccessUpdated(
       fenceKey,
     );
     if (!guardHandlers.guard.generationRef.current.isCurrent(gen)) {
-      if (core.projectReconcileGenRef.current.isCurrent(capturedAccessReconcileGen)) {
-        core.setProjectsReconciling(false);
-      }
+      settleAbandonedRestrictedLatch(core, capturedAccessReconcileGen);
       return;
     }
     if (
