@@ -3,6 +3,9 @@ export interface RelayMetricsCounters {
   replayed_frames: number;
   resync_required_count: number;
   revoked_channels: number;
+  rotated_channels: number;
+  prev_host_secret_auths: number;
+  prev_ticket_secret_auths: number;
   auth_rejected_count: number;
   rate_limited_upgrades: number;
   rate_limited_frames: number;
@@ -45,6 +48,9 @@ function emptyCounters(): RelayMetricsCounters {
     replayed_frames: 0,
     resync_required_count: 0,
     revoked_channels: 0,
+    rotated_channels: 0,
+    prev_host_secret_auths: 0,
+    prev_ticket_secret_auths: 0,
     auth_rejected_count: 0,
     rate_limited_upgrades: 0,
     rate_limited_frames: 0,

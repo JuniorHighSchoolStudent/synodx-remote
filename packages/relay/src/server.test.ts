@@ -13,11 +13,12 @@ import {
   deriveE2eeSession,
   generateX25519KeyPair,
   mintRelayTicket,
+  verifyRelayTicketWithMeta,
   type E2eeWireFrame,
   type RelayTicketPayload,
 } from '@synodx/protocol';
 import { WebSocket } from 'ws';
-import { resolveRelayCliConfig } from './cli.js';
+import { buildRelayStartupLog, resolveRelayCliConfig } from './cli.js';
 import { RelayMetricsCollector } from './metrics.js';
 import {
   DEFAULT_RELAY_RATE_LIMITS,
@@ -1170,6 +1171,9 @@ describe('metrics collector', () => {
         replayed_frames: 0,
         resync_required_count: 0,
         revoked_channels: 0,
+        rotated_channels: 0,
+        prev_host_secret_auths: 0,
+        prev_ticket_secret_auths: 0,
         auth_rejected_count: 0,
         rate_limited_upgrades: 0,
         rate_limited_frames: 0,
@@ -3008,5 +3012,561 @@ describe('resolveRelayCliConfig Relay S6 env vars (AC-S6-03b)', () => {
       .toBe(2147483647);
     expect(() => resolveRelayCliConfig({ RELAY_WECOM_EGRESS_TIMEOUT_MS: '2147483648' }))
       .toThrow('invalid_relay_wecom_egress_timeout_ms');
+  });
+});
+
+describe('S7 per-epoch CiphertextRingBuffer isolation (WP-S7-2)', () => {
+  it('isolates epochs on pullAfter and never leaks another epoch when exact keyEpoch bucket is absent', () => {
+    const rb = new CiphertextRingBuffer({ maxPerKey: 100, ttlMs: 600_000 });
+    const e1f1 = testFrame(1, { recipient: 'client', key_epoch: 1 });
+    const e1f2 = testFrame(2, { recipient: 'client', key_epoch: 1 });
+    const e2f1 = testFrame(1, { recipient: 'client', key_epoch: 2 });
+    rb.push(e1f1, 1000);
+    rb.push(e1f2, 1000);
+
+    // Exact epoch 2 absent while epoch 1 exists: NEVER fall through to epoch 1
+    expect(rb.pullAfter('h1', 'd1', 'client', 0, 1000, 2)).toEqual({
+      mode: 'up_to_date', frames: [], latestSeq: 0,
+    });
+    expect(rb.pullAfter('h1', 'd1', 'client', 1, 1000, 2)).toEqual({
+      mode: 'resync_required', frames: [], latestSeq: 0,
+    });
+
+    // Exact epoch 1 replays only epoch 1
+    expect(rb.pullAfter('h1', 'd1', 'client', 0, 1000, 1)).toEqual({
+      mode: 'replay', frames: [e1f1, e1f2], latestSeq: 2,
+    });
+
+    // Push epoch 2 frame -> both epochs coexist independently
+    rb.push(e2f1, 1000);
+    expect(rb.stats().bucketCount).toBe(2);
+    expect(rb.pullAfter('h1', 'd1', 'client', 0, 1000, 2)).toEqual({
+      mode: 'replay', frames: [e2f1], latestSeq: 1,
+    });
+    expect(rb.pullAfter('h1', 'd1', 'client', 1, 1000, 1)).toEqual({
+      mode: 'replay', frames: [e1f2], latestSeq: 2,
+    });
+    expect(rb.pullAfter('h1', 'd1', 'client', 0, 1000, 3)).toEqual({
+      mode: 'up_to_date', frames: [], latestSeq: 0,
+    });
+    expect(rb.pullAfter('h1', 'd1', 'client', 1, 1000, 3)).toEqual({
+      mode: 'resync_required', frames: [], latestSeq: 0,
+    });
+  });
+
+  it('handles legacy keyEpoch === undefined with 0, 1, and >1 matching buckets fail-closed', () => {
+    const rb = new CiphertextRingBuffer({ maxPerKey: 100, ttlMs: 600_000 });
+    // 0 matching buckets
+    expect(rb.pullAfter('h1', 'd1', 'client', 0, 1000)).toEqual({
+      mode: 'up_to_date', frames: [], latestSeq: 0,
+    });
+    expect(rb.pullAfter('h1', 'd1', 'client', 1, 1000)).toEqual({
+      mode: 'resync_required', frames: [], latestSeq: 0,
+    });
+
+    // 1 matching bucket -> normal replay
+    const e1f1 = testFrame(1, { recipient: 'client', key_epoch: 1 });
+    rb.push(e1f1, 1000);
+    expect(rb.pullAfter('h1', 'd1', 'client', 0, 1000)).toEqual({
+      mode: 'replay', frames: [e1f1], latestSeq: 1,
+    });
+    expect(rb.pullAfter('h1', 'd1', 'client', 1, 1000)).toEqual({
+      mode: 'up_to_date', frames: [], latestSeq: 1,
+    });
+
+    // >1 matching buckets -> fail-closed resync_required even at afterSeq === 0
+    rb.push(testFrame(1, { recipient: 'client', key_epoch: 2 }), 1000);
+    expect(rb.pullAfter('h1', 'd1', 'client', 0, 1000)).toEqual({
+      mode: 'resync_required', frames: [], latestSeq: 0,
+    });
+    expect(rb.pullAfter('h1', 'd1', 'client', 1, 1000)).toEqual({
+      mode: 'resync_required', frames: [], latestSeq: 0,
+    });
+  });
+
+  it('purges channels up to upToKeyEpoch or completely with exact totalBytes accounting', () => {
+    const rb = new CiphertextRingBuffer({ maxPerKey: 100, ttlMs: 600_000 });
+    const c1 = testFrame(1, { recipient: 'client', key_epoch: 1 });
+    const h1 = testFrame(1, { recipient: 'host', key_epoch: 1 });
+    const c2 = testFrame(1, { recipient: 'client', key_epoch: 2 });
+    const h2 = testFrame(1, { recipient: 'host', key_epoch: 2 });
+    const c3 = testFrame(1, { recipient: 'client', key_epoch: 3 });
+    const other = testFrame(1, { channel_id: 'd2', recipient: 'client', key_epoch: 1 });
+    for (const f of [c1, h1, c2, h2, c3, other]) rb.push(f, 1000);
+
+    const expectedAll = [c1, h1, c2, h2, c3, other].reduce((sum, f) => sum + frameBytes(f), 0);
+    expect(rb.stats()).toEqual({ totalBytes: expectedAll, bucketCount: 6 });
+
+    // Purge d1 up to epoch 2 -> deletes c1, h1, c2, h2; keeps c3 and d2
+    rb.purgeChannel('h1', 'd1', 2);
+    expect(rb.stats()).toEqual({ totalBytes: frameBytes(c3) + frameBytes(other), bucketCount: 2 });
+    expect(rb.pullAfter('h1', 'd1', 'client', 0, 1000, 1).mode).toBe('up_to_date');
+    expect(rb.pullAfter('h1', 'd1', 'client', 0, 1000, 2).mode).toBe('up_to_date');
+    expect(rb.pullAfter('h1', 'd1', 'client', 0, 1000, 3)).toEqual({
+      mode: 'replay', frames: [c3], latestSeq: 1,
+    });
+    expect(rb.pullAfter('h1', 'd2', 'client', 0, 1000, 1)).toEqual({
+      mode: 'replay', frames: [other], latestSeq: 1,
+    });
+
+    // Full purge of d1 -> deletes remaining epoch 3; d2 untouched
+    rb.purgeChannel('h1', 'd1');
+    expect(rb.stats()).toEqual({ totalBytes: frameBytes(other), bucketCount: 1 });
+    rb.purgeChannel('h1', 'd2');
+    expect(rb.stats()).toEqual({ totalBytes: 0, bucketCount: 0 });
+  });
+});
+
+describe('S7 generation-safe revoke_channel, stale-epoch guard, and per-epoch WS resume (WP-S7-2)', () => {
+  let relay: BlindRelayInstance | null = null;
+  const openSockets: net.Socket[] = [];
+
+  afterEach(async () => {
+    if (relay) {
+      await relay.close({ drainTimeoutMs: 100 });
+      relay = null;
+    }
+    for (const socket of openSockets.splice(0)) {
+      if (!socket.destroyed) socket.destroy();
+    }
+  });
+
+  it('closes old-epoch client with 4004, emits revoke_channel_ack online/offline, and leaves newer-epoch client intact', async () => {
+    relay = createBlindRelayServer({ hostSecret: HOST_SECRET, ticketSecret: TICKET_SECRET });
+    const bound = await relay.listen(0, '127.0.0.1');
+    const hostWs = await openWs(`${bound.wsUrl}?role=host&host_id=h1`, {
+      'X-Synodx-Relay-Auth': `Bearer ${HOST_SECRET}`,
+    });
+    await nextJson(hostWs);
+
+    const tEpoch1 = await mintRelayTicket(TICKET_SECRET, { hostId: 'h1', deviceId: 'd1', role: 'owner', keyEpoch: 1 });
+    const tEpoch2 = await mintRelayTicket(TICKET_SECRET, { hostId: 'h1', deviceId: 'd1', role: 'owner', keyEpoch: 2 });
+    const clientUrl = (ticket: string, afterSeq = 0) =>
+      `${bound.wsUrl}?role=client&host_id=h1&device_id=d1&after_seq=${afterSeq}&ticket=${encodeURIComponent(ticket)}`;
+
+    const client1 = await openWs(clientUrl(tEpoch1));
+    await nextJson(client1);
+
+    // Route an epoch-1 downlink frame so it enters the epoch-1 ring bucket
+    const f1 = testFrame(1, { sender: 'host', recipient: 'client', key_epoch: 1 });
+    const gotF1 = nextJson(client1);
+    hostWs.send(JSON.stringify(f1));
+    expect((await gotF1).seq).toBe(1);
+    expect(relay.metrics().buffered_buckets).toBe(1);
+
+    // Send generation-scoped key_rotation_required reset up_to_key_epoch=1
+    const c1Notice = nextJson(client1);
+    const c1Close = new Promise<{ code: number; reason: string }>((resolve) =>
+      client1.once('close', (code, reason) => resolve({ code, reason: reason.toString('utf-8') })),
+    );
+    const hostAck1 = nextJson(hostWs);
+    hostWs.send(JSON.stringify({
+      type: 'revoke_channel',
+      host_id: 'h1',
+      channel_id: 'd1',
+      reason: 'key_rotation_required',
+      up_to_key_epoch: 1,
+      reset_id: 'rst-001',
+    }));
+
+    expect(await c1Notice).toEqual({
+      type: 'revoke_channel',
+      host_id: 'h1',
+      channel_id: 'd1',
+      reason: 'key_rotation_required',
+      up_to_key_epoch: 1,
+      reset_id: 'rst-001',
+    });
+    expect(await c1Close).toEqual({ code: 4004, reason: 'key_rotation_required' });
+    expect(await hostAck1).toEqual({
+      type: 'revoke_channel_ack',
+      host_id: 'h1',
+      channel_id: 'd1',
+      reset_id: 'rst-001',
+    });
+    expect(relay.metrics().buffered_buckets).toBe(0);
+    expect(relay.metrics().counters.rotated_channels).toBe(1);
+    expect(relay.metrics().counters.revoked_channels).toBe(0);
+
+    // Offline target still produces revoke_channel_ack
+    const offlineAck = nextJson(hostWs);
+    hostWs.send(JSON.stringify({
+      type: 'revoke_channel',
+      host_id: 'h1',
+      channel_id: 'd-offline',
+      reason: 'channel_revoked',
+      reset_id: 'rst-off',
+    }));
+    expect(await offlineAck).toEqual({
+      type: 'revoke_channel_ack',
+      host_id: 'h1',
+      channel_id: 'd-offline',
+      reset_id: 'rst-off',
+    });
+    expect(relay.metrics().counters.revoked_channels).toBe(1);
+
+    // Newer-epoch client connects at epoch 2; delayed reset for up_to_key_epoch=1 must NOT close it
+    const client2 = await openWs(clientUrl(tEpoch2));
+    await nextJson(client2);
+    const f2 = testFrame(1, { sender: 'host', recipient: 'client', key_epoch: 2 });
+    const gotF2 = nextJson(client2);
+    hostWs.send(JSON.stringify(f2));
+    expect((await gotF2).key_epoch).toBe(2);
+
+    let closedClient2 = false;
+    client2.once('close', () => { closedClient2 = true; });
+    const hostAck2 = nextJson(hostWs);
+    hostWs.send(JSON.stringify({
+      type: 'revoke_channel',
+      host_id: 'h1',
+      channel_id: 'd1',
+      reason: 'key_rotation_required',
+      up_to_key_epoch: 1,
+      reset_id: 'rst-stale',
+    }));
+    expect(await hostAck2).toEqual({
+      type: 'revoke_channel_ack',
+      host_id: 'h1',
+      channel_id: 'd1',
+      reset_id: 'rst-stale',
+    });
+    await new Promise((r) => setTimeout(r, 30));
+    expect(closedClient2).toBe(false);
+    expect(client2.readyState).toBe(WebSocket.OPEN);
+    expect(relay.stats().onlineClients).toBe(1);
+    expect(relay.metrics().buffered_buckets).toBe(1);
+    expect(relay.metrics().counters.rotated_channels).toBe(2);
+
+    // Still routes live frames on epoch-2 client
+    const f2b = testFrame(2, { sender: 'host', recipient: 'client', key_epoch: 2 });
+    const gotF2b = nextJson(client2);
+    hostWs.send(JSON.stringify(f2b));
+    expect((await gotF2b).seq).toBe(2);
+
+    // Invalid revoke_channel fields are rejected without ack or closing target
+    const badFrames = [
+      { type: 'revoke_channel', host_id: 'h1', channel_id: 'd1', reason: 'unknown_reason' },
+      { type: 'revoke_channel', host_id: 'h1', channel_id: 'd1', up_to_key_epoch: 0 },
+      { type: 'revoke_channel', host_id: 'h1', channel_id: 'd1', up_to_key_epoch: 1.5 },
+      { type: 'revoke_channel', host_id: 'h1', channel_id: 'd1', reset_id: '   ' },
+      { type: 'revoke_channel', host_id: 'h1', channel_id: 'd1', reset_id: 'x'.repeat(129) },
+    ];
+    for (const bad of badFrames) {
+      const err = nextJson(hostWs);
+      hostWs.send(JSON.stringify(bad));
+      expect(await err).toMatchObject({ type: 'error', code: 'invalid_revoke_channel' });
+    }
+    const wrongHostErr = nextJson(hostWs);
+    hostWs.send(JSON.stringify({ type: 'revoke_channel', host_id: 'other-host', channel_id: 'd1' }));
+    expect(await wrongHostErr).toMatchObject({ type: 'error', code: 'routing_identity_mismatch' });
+    expect(client2.readyState).toBe(WebSocket.OPEN);
+
+    client2.close();
+    hostWs.close();
+  });
+
+  it('rejects stale-epoch client upgrades with HTTP 401 stale_ticket_key_epoch without evicting active higher-epoch client', async () => {
+    relay = createBlindRelayServer({ hostSecret: HOST_SECRET, ticketSecret: TICKET_SECRET });
+    const bound = await relay.listen(0, '127.0.0.1');
+
+    const t1 = await mintRelayTicket(TICKET_SECRET, { hostId: 'h1', deviceId: 'd1', role: 'owner', keyEpoch: 1 });
+    const t2 = await mintRelayTicket(TICKET_SECRET, { hostId: 'h1', deviceId: 'd1', role: 'owner', keyEpoch: 2 });
+    const t3 = await mintRelayTicket(TICKET_SECRET, { hostId: 'h1', deviceId: 'd1', role: 'owner', keyEpoch: 3 });
+
+    const client2 = await openWs(
+      `${bound.wsUrl}?role=client&host_id=h1&device_id=d1&ticket=${encodeURIComponent(t2)}`,
+    );
+    await nextJson(client2);
+
+    let client2Closed = false;
+    client2.once('close', () => { client2Closed = true; });
+
+    const stale = await startRawUpgrade(
+      bound.port,
+      `/ws?role=client&host_id=h1&device_id=d1&ticket=${encodeURIComponent(t1)}`,
+    );
+    openSockets.push(stale.socket);
+    const staleResp = await stale.response;
+    expect(staleResp).toContain('401 stale_ticket_key_epoch');
+    expect(staleResp).toContain('stale_ticket_key_epoch');
+    expect(client2Closed).toBe(false);
+    expect(client2.readyState).toBe(WebSocket.OPEN);
+    expect(relay.stats().onlineClients).toBe(1);
+    expect(relay.metrics().counters.auth_rejected_count).toBe(1);
+
+    // Higher-epoch upgrade IS allowed and replaces epoch-2 client with 4001
+    const c2CloseCode = new Promise<number>((resolve) => client2.once('close', (code) => resolve(code)));
+    const client3 = await openWs(
+      `${bound.wsUrl}?role=client&host_id=h1&device_id=d1&ticket=${encodeURIComponent(t3)}`,
+    );
+    await nextJson(client3);
+    expect(await c2CloseCode).toBe(4001);
+    expect(relay.stats().onlineClients).toBe(1);
+
+    client3.close();
+  });
+
+  it('scopes client resume pullAfter strictly to ticketKeyEpoch and never replays cross-epoch frames', async () => {
+    relay = createBlindRelayServer({ hostSecret: HOST_SECRET, ticketSecret: TICKET_SECRET });
+    const bound = await relay.listen(0, '127.0.0.1');
+    const hostWs = await openWs(`${bound.wsUrl}?role=host&host_id=h1`, {
+      'X-Synodx-Relay-Auth': `Bearer ${HOST_SECRET}`,
+    });
+    await nextJson(hostWs);
+
+    // Buffer epoch-1 frames while client is offline
+    hostWs.send(JSON.stringify(testFrame(1, { sender: 'host', recipient: 'client', key_epoch: 1 })));
+    hostWs.send(JSON.stringify(testFrame(2, { sender: 'host', recipient: 'client', key_epoch: 1 })));
+    await new Promise((r) => setTimeout(r, 30));
+
+    // Epoch-2 client resumes with after_seq=1 -> must receive resync_required (NOT epoch-1 frame 2)
+    const t2 = await mintRelayTicket(TICKET_SECRET, { hostId: 'h1', deviceId: 'd1', role: 'owner', keyEpoch: 2 });
+    const c2 = await openWs(
+      `${bound.wsUrl}?role=client&host_id=h1&device_id=d1&after_seq=1&ticket=${encodeURIComponent(t2)}`,
+    );
+    expect((await nextJson(c2)).type).toBe('welcome');
+    expect(await nextJson(c2)).toEqual({ type: 'resync_required', reason: 'buffer_evicted', latest_seq: 0 });
+    expect(relay.metrics().counters.resync_required_count).toBe(1);
+    expect(relay.metrics().counters.replayed_frames).toBe(0);
+
+    // Buffer epoch-2 frames, reconnect at epoch-2 with after_seq=1 -> replays only epoch-2 seq=2
+    c2.close();
+    await new Promise((r) => setTimeout(r, 30));
+    hostWs.send(JSON.stringify(testFrame(1, { sender: 'host', recipient: 'client', key_epoch: 2 })));
+    hostWs.send(JSON.stringify(testFrame(2, { sender: 'host', recipient: 'client', key_epoch: 2 })));
+    await new Promise((r) => setTimeout(r, 30));
+
+    const c2b = await openWs(
+      `${bound.wsUrl}?role=client&host_id=h1&device_id=d1&after_seq=1&ticket=${encodeURIComponent(t2)}`,
+    );
+    expect((await nextJson(c2b)).type).toBe('welcome');
+    const replayed = await nextJson(c2b);
+    expect(replayed.key_epoch).toBe(2);
+    expect(replayed.seq).toBe(2);
+    expect(relay.metrics().counters.replayed_frames).toBe(1);
+
+    c2b.close();
+    hostWs.close();
+  });
+});
+
+describe('S7 4-phase dual-secret rollover, verifyTicketFn seam, and zero-secret startup log (WP-S7-2)', () => {
+  const HOST_SECRET_NEXT = 'relay-host-secret-next-minimum-16-chars';
+  const TICKET_SECRET_NEXT = 'relay-ticket-secret-next-minimum-16-chars';
+  let relay: BlindRelayInstance | null = null;
+  const openSockets: net.Socket[] = [];
+
+  afterEach(async () => {
+    if (relay) {
+      await relay.close({ drainTimeoutMs: 100 });
+      relay = null;
+    }
+    for (const socket of openSockets.splice(0)) {
+      if (!socket.destroyed) socket.destroy();
+    }
+  });
+
+  it('validates previousHostSecret and previousTicketSecret in createBlindRelayServer and resolveRelayCliConfig', () => {
+    expect(() => createBlindRelayServer({
+      hostSecret: HOST_SECRET,
+      previousHostSecret: 'too-short',
+      ticketSecret: TICKET_SECRET,
+    })).toThrow('relay_previous_host_secret_too_short');
+    expect(() => createBlindRelayServer({
+      hostSecret: HOST_SECRET,
+      previousHostSecret: HOST_SECRET,
+      ticketSecret: TICKET_SECRET,
+    })).toThrow('relay_previous_host_secret_matches_primary');
+    expect(() => createBlindRelayServer({
+      hostSecret: HOST_SECRET,
+      ticketSecret: TICKET_SECRET,
+      previousTicketSecret: 'too-short',
+    })).toThrow('relay_previous_ticket_secret_too_short');
+    expect(() => createBlindRelayServer({
+      hostSecret: HOST_SECRET,
+      ticketSecret: TICKET_SECRET,
+      previousTicketSecret: TICKET_SECRET,
+    })).toThrow('relay_previous_ticket_secret_matches_primary');
+
+    expect(() => resolveRelayCliConfig({
+      RELAY_HOST_SECRET: HOST_SECRET,
+      RELAY_HOST_SECRET_PREVIOUS: 'short',
+    })).toThrow('relay_previous_host_secret_too_short');
+    expect(() => resolveRelayCliConfig({
+      RELAY_HOST_SECRET: HOST_SECRET,
+      RELAY_HOST_SECRET_PREVIOUS: HOST_SECRET,
+    })).toThrow('relay_previous_host_secret_matches_primary');
+    expect(() => resolveRelayCliConfig({
+      RELAY_TICKET_SECRET: TICKET_SECRET,
+      RELAY_TICKET_SECRET_PREVIOUS: 'short',
+    })).toThrow('relay_previous_ticket_secret_too_short');
+    expect(() => resolveRelayCliConfig({
+      RELAY_TICKET_SECRET: TICKET_SECRET,
+      RELAY_TICKET_SECRET_PREVIOUS: TICKET_SECRET,
+    })).toThrow('relay_previous_ticket_secret_matches_primary');
+
+    const emptyPrev = resolveRelayCliConfig({
+      RELAY_HOST_SECRET: HOST_SECRET,
+      RELAY_HOST_SECRET_PREVIOUS: '',
+      RELAY_TICKET_SECRET: TICKET_SECRET,
+      RELAY_TICKET_SECRET_PREVIOUS: '',
+    });
+    expect(emptyPrev.previousHostSecret).toBeUndefined();
+    expect(emptyPrev.previousTicketSecret).toBeUndefined();
+
+    const dual = resolveRelayCliConfig({
+      RELAY_HOST_SECRET: HOST_SECRET_NEXT,
+      RELAY_HOST_SECRET_PREVIOUS: HOST_SECRET,
+      RELAY_TICKET_SECRET: TICKET_SECRET_NEXT,
+      RELAY_TICKET_SECRET_PREVIOUS: TICKET_SECRET,
+    });
+    expect(dual.previousHostSecret).toBe(HOST_SECRET);
+    expect(dual.previousTicketSecret).toBe(TICKET_SECRET);
+
+    const logSingle = JSON.stringify(buildRelayStartupLog(emptyPrev, { host: '127.0.0.1', port: 8790 }));
+    expect(JSON.parse(logSingle)).toMatchObject({
+      dual_host_secret_active: false,
+      dual_ticket_secret_active: false,
+    });
+    const logDual = JSON.stringify(buildRelayStartupLog(dual, { host: '127.0.0.1', port: 8790 }));
+    expect(JSON.parse(logDual)).toMatchObject({
+      dual_host_secret_active: true,
+      dual_ticket_secret_active: true,
+    });
+    for (const secret of [HOST_SECRET, HOST_SECRET_NEXT, TICKET_SECRET, TICKET_SECRET_NEXT]) {
+      expect(logDual).not.toContain(secret);
+    }
+  });
+
+  it('executes 4-phase dual-secret rollover across WS, /metrics, and /egress/wecom with prev_* counters', async () => {
+    const ticketOld = await mintRelayTicket(TICKET_SECRET, { hostId: 'h1', deviceId: 'd1', role: 'owner', keyEpoch: 1 });
+    const ticketNew = await mintRelayTicket(TICKET_SECRET_NEXT, { hostId: 'h1', deviceId: 'd2', role: 'owner', keyEpoch: 1 });
+    const mockFetch = (async (input: string | URL | Request) => {
+      if (String(input).includes('gettoken')) {
+        return new Response(JSON.stringify({ errcode: 0, access_token: 'tok', expires_in: 7200 }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ errcode: 0, errmsg: 'ok' }), { status: 200 });
+    }) as typeof fetch;
+
+    // Phase 2/3 (Overlap after cutover: primary=NEXT, previous=OLD)
+    relay = createBlindRelayServer({
+      hostSecret: HOST_SECRET_NEXT,
+      previousHostSecret: HOST_SECRET,
+      ticketSecret: TICKET_SECRET_NEXT,
+      previousTicketSecret: TICKET_SECRET,
+      enableWeComEgress: true,
+      fetchFn: mockFetch,
+    });
+    const bound = await relay.listen(0, '127.0.0.1');
+
+    // Old host secret succeeds on WS, /metrics, and /egress/wecom -> increments prev_host_secret_auths
+    const hostOld = await openWs(`${bound.wsUrl}?role=host&host_id=h1`, {
+      'X-Synodx-Relay-Auth': `Bearer ${HOST_SECRET}`,
+    });
+    await nextJson(hostOld);
+    const metricsOld = await fetch(`${bound.httpUrl}/metrics`, {
+      headers: { 'X-Synodx-Relay-Auth': `Bearer ${HOST_SECRET}` },
+    });
+    expect(metricsOld.status).toBe(200);
+    const egressOld = await fetch(`${bound.httpUrl}/egress/wecom`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Synodx-Relay-Auth': `Bearer ${HOST_SECRET}` },
+      body: JSON.stringify({
+        corp_id: 'ww1', corp_secret: 'sec1', agent_id: 1, to_user: 'u1',
+        url: 'https://example.com/x',
+        summary: { severity: 'info', project_id: 'p', title: 't', summary: 's' },
+      }),
+    });
+    expect(egressOld.status).toBe(200);
+    expect(relay.metrics().counters.prev_host_secret_auths).toBe(3);
+
+    // Primary host secret succeeds without incrementing prev_host_secret_auths
+    const hostNew = await openWs(`${bound.wsUrl}?role=host&host_id=h2`, {
+      'X-Synodx-Relay-Auth': `Bearer ${HOST_SECRET_NEXT}`,
+    });
+    await nextJson(hostNew);
+    expect(relay.metrics().counters.prev_host_secret_auths).toBe(3);
+
+    // Old ticket succeeds -> increments prev_ticket_secret_auths; new ticket does not
+    const clientOld = await openWs(
+      `${bound.wsUrl}?role=client&host_id=h1&device_id=d1&ticket=${encodeURIComponent(ticketOld)}`,
+    );
+    await nextJson(clientOld);
+    expect(relay.metrics().counters.prev_ticket_secret_auths).toBe(1);
+
+    const clientNew = await openWs(
+      `${bound.wsUrl}?role=client&host_id=h1&device_id=d2&ticket=${encodeURIComponent(ticketNew)}`,
+    );
+    await nextJson(clientNew);
+    expect(relay.metrics().counters.prev_ticket_secret_auths).toBe(1);
+
+    // Graceful restart drains with 1001 before Phase 4 retire
+    const oldCloseCode = new Promise<number>((resolve) => clientOld.once('close', (code) => resolve(code)));
+    await relay.close({ drainTimeoutMs: 100 });
+    expect(await oldCloseCode).toBe(1001);
+    relay = null;
+
+    // Phase 4 (Retire: primary=NEXT only; OLD secrets rejected with 401)
+    relay = createBlindRelayServer({
+      hostSecret: HOST_SECRET_NEXT,
+      ticketSecret: TICKET_SECRET_NEXT,
+    });
+    const boundRetired = await relay.listen(0, '127.0.0.1');
+
+    const badHost = await startRawUpgrade(boundRetired.port, '/ws?role=host&host_id=h1', {
+      'X-Synodx-Relay-Auth': `Bearer ${HOST_SECRET}`,
+    });
+    openSockets.push(badHost.socket);
+    expect(await badHost.response).toContain('401 Unauthorized');
+
+    const badClient = await startRawUpgrade(
+      boundRetired.port,
+      `/ws?role=client&host_id=h1&device_id=d1&ticket=${encodeURIComponent(ticketOld)}`,
+    );
+    openSockets.push(badClient.socket);
+    expect(await badClient.response).toContain('401 Unauthorized');
+
+    const goodClient = await openWs(
+      `${boundRetired.wsUrl}?role=client&host_id=h1&device_id=d2&ticket=${encodeURIComponent(ticketNew)}`,
+    );
+    await nextJson(goodClient);
+    expect(relay.metrics().counters.prev_ticket_secret_auths).toBe(0);
+    expect(relay.metrics().counters.auth_rejected_count).toBe(2);
+    goodClient.close();
+  });
+
+  it('supports backward-compatible verifyTicketFn returning plain RelayTicketPayload or VerifyRelayTicketResult', async () => {
+    // Plain RelayTicketPayload seam
+    relay = createBlindRelayServer({
+      hostSecret: HOST_SECRET,
+      ticketSecret: TICKET_SECRET,
+      verifyTicketFn: async (secret: string, _ticket: string) => {
+        expect(secret).toBe(TICKET_SECRET);
+        return { v: 1, host_id: 'h1', device_id: 'd1', role: 'owner', exp: 9_999_999_999, key_epoch: 2 };
+      },
+    });
+    const bound1 = await relay.listen(0, '127.0.0.1');
+    const c1 = await openWs(`${bound1.wsUrl}?role=client&host_id=h1&device_id=d1&ticket=plain-seam`);
+    await nextJson(c1);
+    expect(relay.metrics().counters.prev_ticket_secret_auths).toBe(0);
+    c1.close();
+    await relay.close({ drainTimeoutMs: 100 });
+    relay = null;
+
+    // VerifyRelayTicketResult seam delegating to verifyRelayTicketWithMeta
+    const oldTicket = await mintRelayTicket(TICKET_SECRET, { hostId: 'h1', deviceId: 'd1', role: 'owner', keyEpoch: 1 });
+    relay = createBlindRelayServer({
+      hostSecret: HOST_SECRET,
+      ticketSecret: TICKET_SECRET_NEXT,
+      previousTicketSecret: TICKET_SECRET,
+      verifyTicketFn: (secrets, ticket, opts) => verifyRelayTicketWithMeta(secrets, ticket, opts),
+    });
+    const bound2 = await relay.listen(0, '127.0.0.1');
+    const c2 = await openWs(
+      `${bound2.wsUrl}?role=client&host_id=h1&device_id=d1&ticket=${encodeURIComponent(oldTicket)}`,
+    );
+    await nextJson(c2);
+    expect(relay.metrics().counters.prev_ticket_secret_auths).toBe(1);
+    c2.close();
   });
 });
