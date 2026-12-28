@@ -1,6 +1,8 @@
 import type { MobileApprovalItem } from '@synodx/protocol';
 
-export type ConnectionStatus = { connected: boolean; hostOnline: boolean; note?: string };
+export type ConnectionPhase = 'connecting' | 'connected' | 'disconnected' | 'revoked';
+
+export type ConnectionStatus = { connected: boolean; hostOnline: boolean; note?: string; phase?: ConnectionPhase };
 
 export type AutoRefreshDecision = { shouldRefresh: boolean; nextAlreadyRefreshed: boolean };
 

@@ -16,6 +16,7 @@ import {
   WatermarkStorageError,
   type StorageLike,
 } from './keyStore.js';
+import type { ConnectionStatus } from './feedState.js';
 
 export interface ConnectionProfile {
   mode: 'relay_e2ee' | 'direct_http';
@@ -33,9 +34,10 @@ export interface ConnectionProfile {
 
 export interface RemoteTransport {
   readonly mode: ConnectionProfile['mode'];
+  readonly capabilities?: { webPushManagement: boolean };
   request<T = unknown>(method: 'GET' | 'POST', path: string, options?: { query?: Record<string, string>; body?: Record<string, unknown> }): Promise<{ status: number; body: T }>;
   onEvent(handler: (evt: RpcEventEnvelope) => void): () => void;
-  onStatus(handler: (state: { connected: boolean; hostOnline: boolean; note?: string }) => void): () => void;
+  onStatus(handler: (state: ConnectionStatus) => void): () => void;
   close(): void;
 }
 
@@ -89,6 +91,7 @@ async function withInProcessChannelLock<T>(key: string, fn: () => Promise<T>): P
 
 export class DirectHttpTransport implements RemoteTransport {
   readonly mode = 'direct_http' as const;
+  readonly capabilities = { webPushManagement: false } as const;
   private readonly baseUrl: string;
   private readonly token: string;
 
@@ -122,9 +125,25 @@ export class DirectHttpTransport implements RemoteTransport {
     return () => undefined;
   }
 
-  onStatus(handler: (state: { connected: boolean; hostOnline: boolean; note?: string }) => void): () => void {
-    handler({ connected: true, hostOnline: true, note: 'LAN/直连模式' });
-    return () => undefined;
+  onStatus(handler: (state: ConnectionStatus) => void): () => void {
+    const emit = () => {
+      const online = globalThis.navigator?.onLine !== false;
+      handler({
+        connected: online,
+        hostOnline: online,
+        note: online ? 'LAN/直连模式' : '浏览器离线，LAN/直连不可用',
+        phase: online ? 'connected' : 'disconnected',
+      });
+    };
+    emit();
+    const win = typeof window !== 'undefined' ? window : null;
+    if (!win || typeof win.addEventListener !== 'function') return () => undefined;
+    win.addEventListener('online', emit);
+    win.addEventListener('offline', emit);
+    return () => {
+      win.removeEventListener('online', emit);
+      win.removeEventListener('offline', emit);
+    };
   }
 
   close(): void {
@@ -134,6 +153,7 @@ export class DirectHttpTransport implements RemoteTransport {
 
 export class E2eeWssTransport implements RemoteTransport {
   readonly mode = 'relay_e2ee' as const;
+  readonly capabilities = { webPushManagement: true } as const;
   private readonly profile: ConnectionProfile;
   private readonly options: E2eeWssTransportOptions;
   private readonly storage?: StorageLike;
@@ -144,12 +164,13 @@ export class E2eeWssTransport implements RemoteTransport {
   private ws: WebSocketLike | null = null;
   private relayUrl = '';
   private closed = false;
+  private revoked = false;
   private initPromise: Promise<void> | null = null;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private reqCounter = 0;
   private readonly pending = new Map<string, PendingRequest>();
   private readonly eventListeners = new Set<(evt: RpcEventEnvelope) => void>();
-  private readonly statusListeners = new Set<(state: { connected: boolean; hostOnline: boolean; note?: string }) => void>();
+  private readonly statusListeners = new Set<(state: ConnectionStatus) => void>();
 
   constructor(profile: ConnectionProfile, options: E2eeWssTransportOptions = {}) {
     this.profile = profile;
@@ -171,7 +192,7 @@ export class E2eeWssTransport implements RemoteTransport {
     return this.initAndConnect();
   }
 
-  private emitStatus(state: { connected: boolean; hostOnline: boolean; note?: string }): void {
+  private emitStatus(state: ConnectionStatus): void {
     for (const fn of this.statusListeners) fn(state);
   }
 
@@ -198,7 +219,7 @@ export class E2eeWssTransport implements RemoteTransport {
         this.emitStatus(
           err instanceof WatermarkStorageError
             ? { connected: false, hostOnline: false, note: WATERMARK_STORAGE_UNAVAILABLE_NOTE }
-            : { connected: false, hostOnline: false, note: `E2EE 初始化失败：${this.safeErrorLabel(err)}` },
+            : { connected: false, hostOnline: false, note: `E2EE 初始化失败：${this.safeErrorLabel(err)}`, phase: 'disconnected' },
         );
         throw err;
       });
@@ -207,7 +228,8 @@ export class E2eeWssTransport implements RemoteTransport {
   }
 
   private async doInitAndConnect(): Promise<void> {
-    if (this.closed) return;
+    if (this.closed || this.revoked) return;
+    this.emitStatus({ connected: false, hostOnline: false, note: '正在建立 E2EE 连接…', phase: 'connecting' });
     const relayUrl = assertValidRelayWsUrl(this.profile.relayWsUrl);
     this.relayUrl = relayUrl;
     const { sendSeq, lastRecvSeq } = loadChannelWatermarks(this.channelKey, this.storage);
@@ -237,11 +259,11 @@ export class E2eeWssTransport implements RemoteTransport {
   }
 
   private scheduleReconnect(): void {
-    if (this.closed || this.reconnectTimer !== null) return;
+    if (this.closed || this.revoked || this.reconnectTimer !== null) return;
     const delay = this.options.reconnectDelayMs ?? 2000;
     this.reconnectTimer = globalThis.setTimeout(() => {
       this.reconnectTimer = null;
-      if (this.closed || !this.session) return;
+      if (this.closed || this.revoked || !this.session) return;
       try {
         this.connectSocket();
       } catch (err) {
@@ -253,7 +275,8 @@ export class E2eeWssTransport implements RemoteTransport {
   }
 
   private connectSocket(): void {
-    if (this.closed || !this.session) return;
+    if (this.closed || this.revoked || !this.session) return;
+    this.emitStatus({ connected: false, hostOnline: false, note: '正在连接中继…', phase: 'connecting' });
     const stored = loadChannelWatermarks(this.channelKey, this.storage);
     this.session.syncWatermarks(stored.sendSeq, stored.lastRecvSeq);
     const url = new URL(this.relayUrl || this.profile.relayWsUrl);
@@ -272,6 +295,7 @@ export class E2eeWssTransport implements RemoteTransport {
         connected: false,
         hostOnline: false,
         note: `连接失败：${this.safeErrorLabel(err)}`,
+        phase: 'disconnected',
       });
       return;
     }
@@ -282,15 +306,23 @@ export class E2eeWssTransport implements RemoteTransport {
     ws.onclose = (ev) => {
       if (this.ws === ws) this.ws = null;
       const code = typeof ev?.code === 'number' ? ev.code : undefined;
+      if (code === 4003) this.revoked = true;
+      if (this.revoked) {
+        this.emitStatus({ connected: false, hostOnline: false, note: '设备已被吊销', phase: 'revoked' });
+        return;
+      }
       this.emitStatus({
         connected: false,
         hostOnline: false,
-        note: code === 4003 ? '设备已被吊销' : '连接中断，正在重连…',
+        note: '连接中断，正在重连…',
+        phase: 'disconnected',
       });
-      if (!this.closed && code !== 4003) this.scheduleReconnect();
+      if (!this.closed) this.scheduleReconnect();
     };
     ws.onerror = () => {
       // Keep error handling generic so relay tickets can never leak into status notes.
+      if (this.revoked) return;
+      this.emitStatus({ connected: false, hostOnline: false, note: '连接异常，正在重连…', phase: 'disconnected' });
     };
     ws.onopen = () => {
       // Relay sends a welcome control frame once the socket is open.
@@ -306,8 +338,13 @@ export class E2eeWssTransport implements RemoteTransport {
     }
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return;
     const record = parsed as Record<string, unknown>;
+    if (record.type === 'revoke_channel') {
+      this.revoked = true;
+      this.emitStatus({ connected: false, hostOnline: false, note: '设备已被吊销', phase: 'revoked' });
+      return;
+    }
     if (record.type === 'welcome') {
-      this.emitStatus({ connected: true, hostOnline: Boolean(record.host_online), note: 'E2EE WSS 已连接' });
+      this.emitStatus({ connected: true, hostOnline: Boolean(record.host_online), note: 'E2EE WSS 已连接', phase: 'connected' });
       return;
     }
     if (record.type === 'presence') {
@@ -315,6 +352,7 @@ export class E2eeWssTransport implements RemoteTransport {
         connected: true,
         hostOnline: Boolean(record.online),
         note: record.online ? '宿主机在线' : '宿主机离线',
+        phase: 'connected',
       });
       return;
     }
@@ -425,7 +463,7 @@ export class E2eeWssTransport implements RemoteTransport {
     return () => this.eventListeners.delete(handler);
   }
 
-  onStatus(handler: (state: { connected: boolean; hostOnline: boolean; note?: string }) => void): () => void {
+  onStatus(handler: (state: ConnectionStatus) => void): () => void {
     this.statusListeners.add(handler);
     return () => this.statusListeners.delete(handler);
   }

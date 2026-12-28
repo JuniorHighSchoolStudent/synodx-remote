@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import React, { createElement } from 'react';
 import { createRoot } from 'react-dom/client';
 import { renderToString } from 'react-dom/server';
@@ -8,8 +8,13 @@ import {
   E2eeChannelSession,
   encodePairingFragment,
   generateX25519KeyPair,
+  MOBILE_FEED_SCHEMA,
   PAIRING_BUNDLE_SCHEMA,
   RPC_SCHEMA,
+  toBase64Url,
+  WEBPUSH_SUBSCRIBE_PATH,
+  WEBPUSH_UNSUBSCRIBE_PATH,
+  WEBPUSH_VAPID_KEY_PATH,
   type ExportedX25519KeyPair,
   type MobileApprovalItem,
   type MobileFeedSnapshot,
@@ -91,9 +96,31 @@ import {
   validateFeedProvenance,
   type AmbiguousDeepLink,
   type AppStateSetters,
+  type ServiceWorkerMessageTargetLike,
   type Tab,
   type WindowLike,
 } from './App.js';
+import { VoiceBar } from './components/VoiceBar.js';
+import {
+  createApprovalSubmissionTracker,
+  createRefreshGenerationGuard,
+  deriveWriteFreezeState,
+  hasPositiveResolvedConfirmation,
+  isStructurallyValidFeed,
+  submissionKey,
+} from './lib/offlineState.js';
+import {
+  cleanupWebPushOnHostRemoval,
+  disableWebPushForProfile,
+  enableWebPushForProfile,
+  readWebPushOwner,
+  reconcileWebPushOwnerOnLoad,
+  saveWebPushOwner,
+  WEBPUSH_OWNER_STORAGE_KEY,
+  type PushRegistrationLike,
+  type PushSubscriptionLike,
+  type WebPushOwnerRecord,
+} from './lib/webpushClient.js';
 import {
   E2eeWssTransport,
   type ConnectionProfile,
@@ -6587,6 +6614,1082 @@ describe('S3 R3->R4 mounted production App regressions', () => {
         locks.releaseAll();
         await app.dispose();
       }
+    });
+  });
+
+  describe('S6 Wave 2C mounted App & VoiceBar regressions', () => {
+    function firstAttr(root: MiniNode, name: string): string | null {
+      let found: string | null = null;
+      const walk = (node: MiniNode) => {
+        const value = node.getAttribute(name);
+        if (value !== null) found = value;
+        for (const child of node.childNodes) walk(child);
+      };
+      walk(root);
+      return found;
+    }
+
+    function findByTag(root: MiniNode, tag: string): MiniNode[] {
+      const result: MiniNode[] = [];
+      const walk = (node: MiniNode) => {
+        if (node.tagName === tag) result.push(node);
+        for (const child of node.childNodes) walk(child);
+      };
+      walk(root);
+      return result;
+    }
+
+    function isDisabled(node: MiniNode): boolean {
+      return (node as unknown as { disabled?: boolean }).disabled === true
+        || node.hasAttribute('disabled');
+    }
+
+    async function settle(times = 3): Promise<void> {
+      for (let i = 0; i < times; i += 1) await actAsync(async () => { await flushAsync(); });
+    }
+
+    function setInputText(node: MiniNode, value: string): void {
+      const legacy = node as MiniNode & { attachEvent?: unknown; detachEvent?: unknown; type?: string };
+      legacy.type = 'text';
+      legacy.attachEvent = () => {};
+      legacy.detachEvent = () => {};
+      node.dispatchEvent({ type: 'focusin' });
+      // Bypass React's own value setter (value tracker) so keyup/input fires onChange.
+      const protoSetter = Object.getOwnPropertyDescriptor(
+        Object.getPrototypeOf(node) as object, 'value',
+      )?.set;
+      if (protoSetter) protoSetter.call(node, value);
+      else node.value = value;
+      node.dispatchEvent({ type: 'keyup' });
+      node.dispatchEvent({ type: 'input' });
+      node.dispatchEvent({ type: 'change' });
+    }
+
+    function mountElement(initial: React.ReactElement) {
+      const storage = createMemoryStorage();
+      const win = installMiniWindow(storage, '');
+      const container = win.document.createElement('div');
+      win.document.body.appendChild(container);
+      const root = createRoot(container as unknown as Element);
+      return {
+        win,
+        container,
+        render: async (next: React.ReactElement) => actAsync(async () => { root.render(next); }),
+        dispose: async () => {
+          await React.act(async () => { root.unmount(); });
+          win.dispose();
+        },
+      };
+    }
+
+    it('1. offline / disconnected / host-offline / revoked freeze + held post-reconnect feed (AC-S6-02a)', async () => {
+      const { storage } = makeTwoHostStorage();
+      const reconnectFeed = deferred<{ status: number; body: MobileFeedSnapshot }>();
+      let holdReconnectFeed = false;
+      const hostA = createControllableTransport('host-a', {
+        ...feeds,
+        responseOverride: (call) => (holdReconnectFeed
+          && call.method === 'GET' && call.path === '/api/v1/mobile/feed'
+          ? reconnectFeed.promise : null),
+      });
+      let retained: ((item: MobileApprovalItem, decision: 'approve' | 'reject') => Promise<void>) | null = null;
+      const app = mountApp({
+        transportFactory: () => hostA.transport,
+        storage,
+        locks: createSerialLockManager(),
+        onDecisionHandlerChange: (handler) => { if (handler) retained = handler; },
+      }, '#/hosts/host-a/projects/default/approvals/help:17', storage);
+      try {
+        await app.render();
+        await actAsync(async () => { hostA.emitStatus(ONLINE); });
+        await settle();
+        console.log('DEBUG T1 FINAL', firstAttr(app.container, 'data-write-frozen'), firstAttr(app.container, 'data-feed-stale'), firstAttr(app.container, 'data-freeze-reason'), hostA.attemptedRequests.map((r) => `${r.method} ${r.path}`));
+        expect(firstAttr(app.container, 'data-write-frozen')).toBe('false');
+        expect(firstAttr(app.container, 'data-feed-stale')).toBe('false');
+        expect(app.container.textContent).toContain('需要协助');
+        expect(findButtons(app.container, '批准')).toHaveLength(1);
+
+        const frozenCases: Array<{ label: string; apply: () => void; reason: string }> = [
+          { label: 'host offline', apply: () => hostA.emitStatus(HOST_OFFLINE), reason: 'host_offline' },
+          { label: 'disconnected', apply: () => hostA.emitStatus(DISCONNECTED), reason: 'disconnected' },
+          {
+            label: 'revoked',
+            apply: () => hostA.emitStatus({ connected: true, hostOnline: false, phase: 'revoked' }),
+            reason: 'device_revoked',
+          },
+          { label: 'browser offline', apply: () => app.win.window.dispatchEvent({ type: 'offline' }), reason: 'browser_offline' },
+        ];
+        const postsBefore = hostA.attemptedRequests.filter((r) => r.method === 'POST').length;
+        for (const current of frozenCases) {
+          await actAsync(async () => { current.apply(); });
+          await settle(2);
+          expect(firstAttr(app.container, 'data-write-frozen'), current.label).toBe('true');
+          expect(firstAttr(app.container, 'data-feed-stale'), current.label).toBe('true');
+          expect(firstAttr(app.container, 'data-freeze-reason'), current.label).toBe(current.reason);
+          expect(app.container.textContent).toContain('需要协助');
+          expect(findButtons(app.container, '批准').every(isDisabled)).toBe(true);
+          expect(findButtons(app.container, '打回').every(isDisabled)).toBe(true);
+          expect(findButtons(app.container, '派活').every(isDisabled)).toBe(true);
+          expect(firstAttr(app.container, 'data-frozen')).toBe('true');
+        }
+        await actAsync(async () => { await retained!(makeItem({ id: 'help:17' }), 'approve'); });
+        expect(hostA.attemptedRequests.filter((r) => r.method === 'POST').length).toBe(postsBefore);
+        expect(hostA.attemptedRequests.filter((r) => r.method === 'POST' && r.path === '/api/v1/intents')).toEqual([]);
+
+        holdReconnectFeed = true;
+        await actAsync(async () => {
+          hostA.emitStatus(ONLINE);
+          app.win.window.dispatchEvent({ type: 'online' });
+        });
+        await settle(3);
+        expect(firstAttr(app.container, 'data-write-frozen')).toBe('true');
+        expect(firstAttr(app.container, 'data-freeze-reason')).toBe('syncing_stale');
+        expect(app.container.textContent).toContain('连接已恢复，正在同步最新状态…');
+        expect(findButtons(app.container, '批准').every(isDisabled)).toBe(true);
+
+        await actAsync(async () => {
+          reconnectFeed.resolve({ status: 200, body: makeFeed('host-a', 'default', 2) });
+          await flushAsync();
+          await flushAsync();
+        });
+        await settle();
+        expect(firstAttr(app.container, 'data-write-frozen')).toBe('false');
+        expect(firstAttr(app.container, 'data-feed-stale')).toBe('false');
+      } finally {
+        await app.dispose();
+      }
+    });
+
+    it('2. VoiceBar frozen suppression and async late-result discard (AC-S6-02a)', async () => {
+      const posted: string[] = [];
+      const gate = deferred<{ status: number; body: { ok?: boolean } }>();
+      let hold = false;
+      const transport: RemoteTransport = {
+        mode: 'relay_e2ee',
+        request: async <T = unknown>(method: 'GET' | 'POST', path: string): Promise<{ status: number; body: T }> => {
+          posted.push(`${method} ${path}`);
+          if (hold) return (await gate.promise) as { status: number; body: T };
+          return { status: 200, body: { ok: true } as T };
+        },
+        onEvent: () => () => {},
+        onStatus: () => () => {},
+        close: () => {},
+      };
+      const dispatched: string[] = [];
+      const onDispatched = (notice: string) => { dispatched.push(notice); };
+      const view = mountElement(createElement(VoiceBar, {
+        transport, projectId: 'default', onDispatched, frozen: true,
+      }));
+      try {
+        await view.render(createElement(VoiceBar, {
+          transport, projectId: 'default', onDispatched, frozen: true,
+        }));
+        expect(firstAttr(view.container, 'data-frozen')).toBe('true');
+        const buttons = findByTag(view.container, 'BUTTON');
+        const input = findByTag(view.container, 'INPUT')[0]!;
+        expect(buttons.length).toBeGreaterThan(0);
+        expect(buttons.every(isDisabled)).toBe(true);
+        expect(isDisabled(input)).toBe(true);
+        setInputText(input, '部署服务');
+        clickButton(view.container, '派活');
+        expect(posted).toEqual([]);
+        expect(dispatched).toEqual([]);
+
+        await view.render(createElement(VoiceBar, {
+          transport, projectId: 'default', onDispatched, frozen: false,
+        }));
+        expect(firstAttr(view.container, 'data-frozen')).toBe('false');
+        setInputText(findByTag(view.container, 'INPUT')[0]!, '部署服务');
+        hold = true;
+        await actAsync(async () => { clickButton(view.container, '派活'); });
+        expect(posted).toEqual(['POST /api/v1/voice/intake']);
+        await view.render(createElement(VoiceBar, {
+          transport, projectId: 'default', onDispatched, frozen: true,
+        }));
+        await actAsync(async () => {
+          gate.resolve({ status: 200, body: { ok: true } });
+          await flushAsync();
+        });
+        expect(dispatched.filter((n) => n.includes('已加密下发指令'))).toEqual([]);
+      } finally {
+        await view.dispose();
+      }
+    });
+
+    it('3. mounted App Service Worker navigation message validation (AC-S6-02b)', async () => {
+      const storage = createMemoryStorage();
+      const keys = await generateX25519KeyPair();
+      storage.map.set(DEVICE_KEYPAIR_STORAGE_KEY, JSON.stringify(keys));
+      let book: HostProfileBook = { schema: HOST_BOOK_SCHEMA, revision: 0, activeId: null, hosts: [] };
+      book = upsertHostProfile(book, makeProfile({ hostId: 'host-a', hostPublicKey: 'pub-a' }), { storage, nowMs: 1 });
+      switchActiveHost(book, book.hosts[0]!.id, storage);
+      const hostA = createControllableTransport('host-a', feeds);
+      const fakeController = { scriptURL: 'https://pwa.example/sw.js', state: 'activated' };
+      const listeners: Array<(event: {
+        data?: unknown; source?: unknown; origin?: string;
+      }) => void> = [];
+      const swTarget: ServiceWorkerMessageTargetLike = {
+        controller: fakeController,
+        addEventListener: (_type, listener) => { listeners.push(listener); },
+        removeEventListener: (_type, listener) => {
+          const index = listeners.indexOf(listener);
+          if (index >= 0) listeners.splice(index, 1);
+        },
+      };
+      const app = mountApp({
+        transportFactory: () => hostA.transport,
+        storage,
+        locks: createSerialLockManager(),
+        serviceWorkerTarget: swTarget,
+      }, '#/feed', storage);
+      try {
+        await app.render();
+        await actAsync(async () => { hostA.emitStatus(ONLINE); });
+        await settle();
+        const origin = app.win.window.location.origin;
+        const navData = {
+          schema: 'synodx-sw-nav/1',
+          type: 'synodx_navigate',
+          fragment: '#/approvals/help:17',
+        };
+        await actAsync(async () => {
+          for (const listener of [...listeners]) listener({ source: fakeController, origin, data: navData });
+          await flushAsync();
+        });
+        expect(app.win.window.location.hash).toBe('#/approvals/help:17');
+        expect(findButtons(app.container, '批准')).toHaveLength(1);
+
+        await actAsync(async () => {
+          for (const listener of [...listeners]) {
+            listener({ source: {}, origin, data: { ...navData, fragment: '#/connect' } });
+            listener({ source: fakeController, origin: 'https://evil.example', data: { ...navData, fragment: '#/connect' } });
+          }
+          await flushAsync();
+          await flushAsync();
+        });
+        expect(app.win.window.location.hash).toBe('#/approvals/help:17');
+      } finally {
+        await app.dispose();
+      }
+    });
+
+    it('4. mounted App WebPush host-removal cleanup & direct-mode guard (AC-S6-01c)', async () => {
+      const keys = await generateX25519KeyPair();
+      const storage = createMemoryStorage();
+      storage.map.set(DEVICE_KEYPAIR_STORAGE_KEY, JSON.stringify(keys));
+      let book: HostProfileBook = { schema: HOST_BOOK_SCHEMA, revision: 0, activeId: null, hosts: [] };
+      const profileFields = {
+        clientPrivateKeyPkcs8: keys.privateKeyPkcs8,
+        clientPublicKey: keys.publicKey,
+        deviceId: 'dev-1',
+        keyEpoch: 1,
+      };
+      book = upsertHostProfile(book, makeProfile({
+        hostId: 'host-a', hostPublicKey: 'pub-a', ...profileFields,
+      }), { storage, nowMs: 1 });
+      book = upsertHostProfile(book, makeProfile({
+        hostId: 'host-b', hostPublicKey: 'pub-b', ...profileFields,
+      }), { storage, nowMs: 2 });
+      const entryA = book.hosts.find((h) => h.profile.hostId === 'host-a')!.id;
+      book = switchActiveHost(book, entryA, storage);
+      const profileA = loadHostProfileBook(storage).hosts.find((h) => h.id === entryA)!.profile;
+      const vapidBytes = Uint8Array.from([1, 2, 3, 4, 5, 6, 7, 8]);
+      const endpoint = 'https://push.example/sub-host-a';
+      saveWebPushOwner({
+        entryId: entryA,
+        hostId: profileA.hostId,
+        deviceId: profileA.deviceId ?? 'dev-1',
+        clientPublicKey: profileA.clientPublicKey ?? '',
+        keyEpoch: profileA.keyEpoch ?? 1,
+        applicationServerKey: toBase64Url(vapidBytes),
+        endpoint,
+      }, storage);
+      let unsubscribes = 0;
+      const pushRegistration: PushRegistrationLike = {
+        pushManager: {
+          getSubscription: async () => ({
+            endpoint,
+            options: { applicationServerKey: vapidBytes },
+            unsubscribe: async () => { unsubscribes += 1; return true; },
+          }),
+          subscribe: async () => { throw new Error('unexpected_push_subscribe'); },
+        },
+      };
+      const unsubscribePost = deferred<{ status: number; body: MobileFeedSnapshot }>();
+      const hostA = createControllableTransport('host-a', {
+        ...feeds,
+        responseOverride: (call) => (call.method === 'POST' && call.path === '/api/v1/remote/webpush/unsubscribe'
+          ? unsubscribePost.promise
+          : null),
+      });
+      (hostA.transport as unknown as { capabilities?: { webPushManagement: boolean } }).capabilities = {
+        webPushManagement: true,
+      };
+      const app = mountApp({
+        transportFactory: () => hostA.transport,
+        storage,
+        locks: createSerialLockManager(),
+        pushRegistration,
+      }, '#/connect', storage);
+      try {
+        await app.render();
+        await actAsync(async () => { hostA.emitStatus(ONLINE); });
+        await settle();
+        expect(storage.getItem(WEBPUSH_OWNER_STORAGE_KEY)).not.toBeNull();
+        const removeA = findButtons(app.container, '移除')
+          .find((node) => node.parentNode?.textContent.includes('host-a'));
+        expect(removeA).toBeTruthy();
+        await actAsync(async () => { removeA!.dispatchEvent({ type: 'click' }); });
+        await settle();
+        await actAsync(async () => {
+          unsubscribePost.resolve({ status: 200, body: makeFeed('host-a', 'default', 1) });
+          await flushAsync();
+        });
+        await settle();
+        expect(storage.getItem(WEBPUSH_OWNER_STORAGE_KEY)).toBeNull();
+        expect(unsubscribes).toBe(1);
+      } finally {
+        await app.dispose();
+      }
+
+      const { storage: directStorage } = makeTwoHostStorage();
+      const directTransport = createControllableTransport('host-a', feeds);
+      (directTransport.transport as unknown as { capabilities?: { webPushManagement: boolean } }).capabilities = {
+        webPushManagement: false,
+      };
+      const directApp = mountApp({
+        transportFactory: () => directTransport.transport,
+        storage: directStorage,
+        locks: createSerialLockManager(),
+        pushRegistration,
+      }, '#/connect', directStorage);
+      try {
+        await directApp.render();
+        await actAsync(async () => { directTransport.emitStatus(ONLINE); });
+        await settle();
+        const toggle = findButtons(directApp.container, '开启 WebPush 通知')[0]!;
+        console.log('DEBUG T4', { disabled: (toggle as unknown as { disabled?: boolean }).disabled, attr: toggle.getAttribute('disabled') });
+        expect(toggle).toBeTruthy();
+        expect(isDisabled(toggle)).toBe(true);
+        expect(directApp.container.textContent).toContain('当前连接不支持 WebPush 管理');
+      } finally {
+        await directApp.dispose();
+      }
+    });
+  });
+});
+
+describe('S6 Wave 2C pure unit contracts (AC-S6-01c, AC-S6-02a, AC-S6-02b)', () => {
+  const VAPID_BYTES_1 = Uint8Array.from([1, 2, 3, 4, 5, 6, 7, 8]);
+  const VAPID_BYTES_2 = Uint8Array.from([9, 10, 11, 12, 13, 14, 15, 16]);
+  const VAPID_KEY_1 = toBase64Url(VAPID_BYTES_1);
+  const VAPID_KEY_2 = toBase64Url(VAPID_BYTES_2);
+  const SUB_ENDPOINT = 'https://push.example/sub-1';
+  const SUB_ENDPOINT_2 = 'https://push.example/sub-2';
+
+  const savedNotification = (globalThis as unknown as { Notification?: unknown }).Notification;
+  function setNotification(value: unknown): void {
+    (globalThis as unknown as { Notification?: unknown }).Notification = value;
+  }
+
+  beforeEach(() => {
+    setNotification({ permission: 'granted', requestPermission: async () => 'granted' });
+  });
+
+  afterEach(() => {
+    setNotification(savedNotification);
+  });
+
+  function makeMemoryStorage(): StorageLike & { data: Map<string, string> } {
+    const data = new Map<string, string>();
+    return {
+      data,
+      getItem: (key) => data.get(key) ?? null,
+      setItem: (key, value) => { data.set(key, String(value)); },
+      removeItem: (key) => { data.delete(key); },
+    };
+  }
+
+  function makeProfile(overrides: Partial<ConnectionProfile> = {}): ConnectionProfile {
+    return {
+      mode: 'relay_e2ee',
+      hostId: 'host-1',
+      deviceId: 'device-1',
+      relayWsUrl: 'wss://relay.example/ws',
+      relayTicket: 'ticket',
+      hostPublicKey: 'host-pub',
+      clientPrivateKeyPkcs8: 'priv',
+      clientPublicKey: 'client-pub-1',
+      keyEpoch: 1,
+      directBaseUrl: 'https://host.example',
+      directToken: 'tok',
+      ...overrides,
+    };
+  }
+
+  function makeWebPushHarness(options: {
+    vapidKey?: string;
+    ownerOverrides?: Partial<WebPushOwnerRecord>;
+    existingEndpoint?: string;
+    existingKey?: Uint8Array | null;
+    freshEndpoint?: string;
+    freshKey?: Uint8Array;
+    capabilities?: { webPushManagement: boolean };
+    subscribeStatus?: number;
+  } = {}) {
+    const storage = makeMemoryStorage();
+    const requests: Array<{ method: string; path: string; body?: unknown }> = [];
+    const subscribeCalls: Array<{ userVisibleOnly: boolean; applicationServerKey: Uint8Array }> = [];
+    const existingUnsubscribes: number[] = [];
+    const vapidKey = options.vapidKey ?? VAPID_KEY_1;
+    const profile = makeProfile();
+    const owner: WebPushOwnerRecord = {
+      entryId: 'entry-1',
+      hostId: profile.hostId,
+      deviceId: profile.deviceId,
+      clientPublicKey: profile.clientPublicKey ?? '',
+      keyEpoch: profile.keyEpoch ?? 1,
+      applicationServerKey: vapidKey,
+      endpoint: SUB_ENDPOINT,
+      ...options.ownerOverrides,
+    };
+    saveWebPushOwner(owner, storage);
+    const existingEndpoint = options.existingEndpoint ?? SUB_ENDPOINT;
+    const existing: PushSubscriptionLike = {
+      endpoint: existingEndpoint,
+      options: {
+        applicationServerKey: options.existingKey === undefined ? VAPID_BYTES_1 : options.existingKey,
+      },
+      unsubscribe: async () => { existingUnsubscribes.push(1); return true; },
+      toJSON: () => ({ endpoint: existingEndpoint, keys: { p256dh: 'p', auth: 'a' } }),
+    };
+    const freshEndpoint = options.freshEndpoint ?? existingEndpoint;
+    const fresh: PushSubscriptionLike = {
+      endpoint: freshEndpoint,
+      options: { applicationServerKey: options.freshKey ?? VAPID_BYTES_1 },
+      toJSON: () => ({ endpoint: freshEndpoint, keys: { p256dh: 'p', auth: 'a' } }),
+    };
+    const transport: RemoteTransport = {
+      mode: 'relay_e2ee',
+      capabilities: options.capabilities ?? { webPushManagement: true },
+      async request<T = unknown>(
+        method: 'GET' | 'POST',
+        path: string,
+        init?: { query?: Record<string, string>; body?: Record<string, unknown> },
+      ): Promise<{ status: number; body: T }> {
+        requests.push({ method, path, body: init?.body });
+        if (method === 'GET' && path === WEBPUSH_VAPID_KEY_PATH) {
+          return { status: 200, body: { enabled: true, public_key: vapidKey } as T };
+        }
+        return { status: options.subscribeStatus ?? 200, body: { ok: true } as T };
+      },
+      onEvent: () => () => {},
+      onStatus: () => () => {},
+      close: () => {},
+    };
+    const registration: PushRegistrationLike = {
+      pushManager: {
+        getSubscription: async () => existing,
+        subscribe: async (subscribeOptions) => {
+          subscribeCalls.push(subscribeOptions);
+          return fresh;
+        },
+      },
+    };
+    return {
+      storage, transport, registration, requests, subscribeCalls, existingUnsubscribes,
+      owner, profile, existing, fresh,
+    };
+  }
+
+  function makeFeed(overrides: Partial<MobileFeedSnapshot> = {}): MobileFeedSnapshot {
+    return {
+      schema: MOBILE_FEED_SCHEMA,
+      host_id: 'host-1',
+      project_id: 'proj-1',
+      dispatch_state: 'idle',
+      inbox_revision: 8,
+      pending_approvals: [],
+      active_tasks: [],
+      latest_cursor: 'cursor-1',
+      ...overrides,
+    };
+  }
+
+  function makeItem(overrides: Partial<MobileApprovalItem> = {}): MobileApprovalItem {
+    return {
+      id: 'help:7',
+      kind: 'help_request',
+      title: 'title',
+      summary: 'summary',
+      status: 'open',
+      ...overrides,
+    };
+  }
+
+  function startSubmission(options: {
+    entryId?: string;
+    hostId?: string;
+    projectId?: string;
+    itemId?: string;
+    kind?: MobileApprovalItem['kind'];
+    decision?: 'approve' | 'reject';
+    expectedRevision?: number;
+  } = {}) {
+    const entryId = options.entryId ?? 'entry-1';
+    const hostId = options.hostId ?? 'host-1';
+    const projectId = options.projectId ?? 'proj-1';
+    const itemId = options.itemId ?? 'help:7';
+    const kind = options.kind ?? 'help_request';
+    const decision = options.decision ?? 'approve';
+    const expectedRevision = options.expectedRevision ?? 7;
+    let seq = 0;
+    const tracker = createApprovalSubmissionTracker({ keyGenerator: () => `idem-${++seq}` });
+    const begin = tracker.beginSubmit({ entryId, hostId, projectId, itemId, kind, decision, expectedRevision });
+    if (!begin.ok) throw new Error('beginSubmit unexpectedly failed');
+    return {
+      tracker, key: begin.key, idempotencyKey: begin.idempotencyKey,
+      entryId, hostId, projectId, itemId, kind, decision, expectedRevision,
+    };
+  }
+
+  // ---------------------------------------------------------------------------
+  // 1. webpushClient.ts (AC-S6-01c)
+  // ---------------------------------------------------------------------------
+  describe('webpushClient.ts (AC-S6-01c)', () => {
+    it('enableWebPushForProfile is idempotent when owner tuple, endpoint and VAPID key all match', async () => {
+      const h = makeWebPushHarness();
+      const unsubscribeOldHost = vi.fn();
+      const result = await enableWebPushForProfile({
+        transport: h.transport,
+        registration: h.registration,
+        entryId: 'entry-1',
+        profile: h.profile,
+        storage: h.storage,
+        unsubscribeOldHost,
+      });
+      expect(result).toEqual({ ok: true, owner: h.owner });
+      const subscribePosts = h.requests.filter(
+        (r) => r.method === 'POST' && r.path === WEBPUSH_SUBSCRIBE_PATH,
+      );
+      expect(subscribePosts).toHaveLength(1);
+      expect(h.subscribeCalls).toHaveLength(0);
+      expect(h.existingUnsubscribes).toHaveLength(0);
+      expect(unsubscribeOldHost).not.toHaveBeenCalled();
+      expect(readWebPushOwner(h.storage)).toEqual(h.owner);
+    });
+
+    it('enableWebPushForProfile replaces a subscription with a stale stored endpoint and persists the new owner', async () => {
+      const h = makeWebPushHarness({
+        ownerOverrides: { endpoint: 'https://push.example/stale' },
+        existingEndpoint: SUB_ENDPOINT,
+        freshEndpoint: SUB_ENDPOINT,
+      });
+      const result = await enableWebPushForProfile({
+        transport: h.transport,
+        registration: h.registration,
+        entryId: 'entry-1',
+        profile: h.profile,
+        storage: h.storage,
+      });
+      expect(result.ok).toBe(true);
+      expect(h.existingUnsubscribes).toHaveLength(1);
+      expect(h.subscribeCalls).toHaveLength(1);
+      expect(h.requests.filter((r) => r.method === 'POST' && r.path === WEBPUSH_SUBSCRIBE_PATH)).toHaveLength(1);
+      expect(readWebPushOwner(h.storage)?.endpoint).toBe(SUB_ENDPOINT);
+    });
+
+    it('enableWebPushForProfile calls unsubscribeOldHost and takes over when a different saved host has the identical VAPID key', async () => {
+      const h = makeWebPushHarness({
+        ownerOverrides: {
+          entryId: 'entry-old',
+          hostId: 'host-old',
+          deviceId: 'device-old',
+          clientPublicKey: 'old-pub',
+          keyEpoch: 3,
+        },
+        freshEndpoint: SUB_ENDPOINT_2,
+      });
+      const unsubscribeOldHost = vi.fn().mockResolvedValue(undefined);
+      const result = await enableWebPushForProfile({
+        transport: h.transport,
+        registration: h.registration,
+        entryId: 'entry-1',
+        profile: h.profile,
+        storage: h.storage,
+        unsubscribeOldHost,
+      });
+      expect(result.ok).toBe(true);
+      expect(unsubscribeOldHost).toHaveBeenCalledTimes(1);
+      expect(unsubscribeOldHost).toHaveBeenCalledWith(h.owner);
+      expect(h.existingUnsubscribes).toHaveLength(1);
+      expect(h.subscribeCalls).toHaveLength(1);
+      expect(h.requests.filter((r) => r.method === 'POST' && r.path === WEBPUSH_SUBSCRIBE_PATH)).toHaveLength(1);
+      expect(readWebPushOwner(h.storage)).toEqual(result.ok ? result.owner : null);
+      expect(readWebPushOwner(h.storage)?.entryId).toBe('entry-1');
+      expect(readWebPushOwner(h.storage)?.hostId).toBe('host-1');
+      expect(readWebPushOwner(h.storage)?.endpoint).toBe(SUB_ENDPOINT_2);
+    });
+
+    it('enableWebPushForProfile re-subscribes with the rotated VAPID key and persists the new owner', async () => {
+      const h = makeWebPushHarness({
+        vapidKey: VAPID_KEY_2,
+        existingEndpoint: SUB_ENDPOINT,
+        existingKey: VAPID_BYTES_1,
+        freshEndpoint: SUB_ENDPOINT_2,
+        freshKey: VAPID_BYTES_2,
+      });
+      const result = await enableWebPushForProfile({
+        transport: h.transport,
+        registration: h.registration,
+        entryId: 'entry-1',
+        profile: h.profile,
+        storage: h.storage,
+      });
+      expect(result.ok).toBe(true);
+      expect(h.existingUnsubscribes).toHaveLength(1);
+      expect(h.subscribeCalls).toHaveLength(1);
+      expect(h.subscribeCalls[0]?.applicationServerKey).toEqual(VAPID_BYTES_2);
+      expect(h.requests.filter((r) => r.method === 'POST' && r.path === WEBPUSH_SUBSCRIBE_PATH)).toHaveLength(1);
+      expect(readWebPushOwner(h.storage)?.applicationServerKey).toBe(VAPID_KEY_2);
+      expect(readWebPushOwner(h.storage)?.endpoint).toBe(SUB_ENDPOINT_2);
+    });
+
+    it('enableWebPushForProfile never blocks local takeover when unsubscribeOldHost rejects', async () => {
+      const h = makeWebPushHarness({
+        ownerOverrides: { entryId: 'entry-old', hostId: 'host-old' },
+        freshEndpoint: SUB_ENDPOINT_2,
+      });
+      const unsubscribeOldHost = vi.fn().mockRejectedValue(new Error('old host offline'));
+      const result = await enableWebPushForProfile({
+        transport: h.transport,
+        registration: h.registration,
+        entryId: 'entry-1',
+        profile: h.profile,
+        storage: h.storage,
+        unsubscribeOldHost,
+      });
+      expect(result.ok).toBe(true);
+      expect(unsubscribeOldHost).toHaveBeenCalledTimes(1);
+      expect(h.existingUnsubscribes).toHaveLength(1);
+      expect(h.subscribeCalls).toHaveLength(1);
+      expect(readWebPushOwner(h.storage)?.entryId).toBe('entry-1');
+    });
+
+    it('enableWebPushForProfile rejects webPushManagement: false with webpush_unsupported_in_direct_mode', async () => {
+      const h = makeWebPushHarness({ capabilities: { webPushManagement: false } });
+      await expect(enableWebPushForProfile({
+        transport: h.transport,
+        registration: h.registration,
+        entryId: 'entry-1',
+        profile: h.profile,
+        storage: h.storage,
+      })).resolves.toEqual({ ok: false, error: 'webpush_unsupported_in_direct_mode' });
+      expect(h.requests).toEqual([]);
+    });
+
+    it('enableWebPushForProfile rejects denied Notification.permission and restores globalThis.Notification', async () => {
+      const h = makeWebPushHarness();
+      try {
+        setNotification({ permission: 'denied', requestPermission: vi.fn() });
+        await expect(enableWebPushForProfile({
+          transport: h.transport,
+          registration: h.registration,
+          entryId: 'entry-1',
+          profile: h.profile,
+          storage: h.storage,
+        })).resolves.toEqual({ ok: false, error: 'notification_permission_denied' });
+      } finally {
+        setNotification({ permission: 'granted', requestPermission: async () => 'granted' });
+      }
+      expect(h.existingUnsubscribes).toHaveLength(0);
+      expect(h.subscribeCalls).toHaveLength(0);
+    });
+
+    it('reconcileWebPushOwnerOnLoad preserves an exact pairing tuple + endpoint + key match', async () => {
+      const h = makeWebPushHarness();
+      const result = await reconcileWebPushOwnerOnLoad({
+        hostBook: { hosts: [{ id: 'entry-1', profile: h.profile }] },
+        registration: h.registration,
+        storage: h.storage,
+      });
+      expect(result).toEqual({ cleared: false, unsubscribed: false });
+      expect(readWebPushOwner(h.storage)).toEqual(h.owner);
+      expect(h.existingUnsubscribes).toHaveLength(0);
+    });
+
+    it('reconcileWebPushOwnerOnLoad clears owner without unsubscribing on clientPublicKey or keyEpoch rotation', async () => {
+      for (const profileOverride of [{ clientPublicKey: 'client-pub-2' }, { keyEpoch: 2 }]) {
+        const h = makeWebPushHarness();
+        const result = await reconcileWebPushOwnerOnLoad({
+          hostBook: { hosts: [{ id: 'entry-1', profile: makeProfile(profileOverride) }] },
+          registration: h.registration,
+          storage: h.storage,
+        });
+        expect(result).toEqual({ cleared: true, unsubscribed: false });
+        expect(readWebPushOwner(h.storage)).toBeNull();
+        expect(h.existingUnsubscribes).toHaveLength(0);
+      }
+    });
+
+    it('reconcileWebPushOwnerOnLoad clears owner without unsubscribing on stale stored endpoint', async () => {
+      const h = makeWebPushHarness({ ownerOverrides: { endpoint: 'https://push.example/stale' } });
+      const result = await reconcileWebPushOwnerOnLoad({
+        hostBook: { hosts: [{ id: 'entry-1', profile: h.profile }] },
+        registration: h.registration,
+        storage: h.storage,
+      });
+      expect(result).toEqual({ cleared: true, unsubscribed: false });
+      expect(readWebPushOwner(h.storage)).toBeNull();
+      expect(h.existingUnsubscribes).toHaveLength(0);
+    });
+
+    it('reconcileWebPushOwnerOnLoad unsubscribes and clears owner when the saved host is removed', async () => {
+      const h = makeWebPushHarness();
+      const result = await reconcileWebPushOwnerOnLoad({
+        hostBook: { hosts: [] },
+        registration: h.registration,
+        storage: h.storage,
+      });
+      expect(result).toEqual({ cleared: true, unsubscribed: true });
+      expect(h.existingUnsubscribes).toHaveLength(1);
+      expect(readWebPushOwner(h.storage)).toBeNull();
+    });
+
+    it('disableWebPushForProfile posts best-effort unsubscribe, unsubscribes locally and clears owner', async () => {
+      const h = makeWebPushHarness();
+      const result = await disableWebPushForProfile({
+        transport: h.transport,
+        registration: h.registration,
+        storage: h.storage,
+        entryId: 'entry-1',
+        profile: h.profile,
+      });
+      expect(result).toEqual({ cleared: true, unsubscribed: true });
+      expect(h.existingUnsubscribes).toHaveLength(1);
+      expect(h.requests).toEqual([{
+        method: 'POST',
+        path: WEBPUSH_UNSUBSCRIBE_PATH,
+        body: { endpoint: SUB_ENDPOINT },
+      }]);
+      expect(readWebPushOwner(h.storage)).toBeNull();
+    });
+
+    it('disableWebPushForProfile leaves a non-matching entryId untouched', async () => {
+      const h = makeWebPushHarness();
+      const result = await disableWebPushForProfile({
+        transport: h.transport,
+        registration: h.registration,
+        storage: h.storage,
+        entryId: 'entry-other',
+      });
+      expect(result).toEqual({ cleared: false, unsubscribed: false });
+      expect(h.existingUnsubscribes).toHaveLength(0);
+      expect(h.requests).toEqual([]);
+      expect(readWebPushOwner(h.storage)).toEqual(h.owner);
+    });
+
+    it('cleanupWebPushOnHostRemoval cleans up a matching owner', async () => {
+      const h = makeWebPushHarness();
+      const result = await cleanupWebPushOnHostRemoval({
+        transport: h.transport,
+        registration: h.registration,
+        storage: h.storage,
+        entryId: 'entry-1',
+      });
+      expect(result).toEqual({ cleared: true, unsubscribed: true });
+      expect(h.existingUnsubscribes).toHaveLength(1);
+      expect(h.requests).toEqual([{
+        method: 'POST',
+        path: WEBPUSH_UNSUBSCRIBE_PATH,
+        body: { endpoint: SUB_ENDPOINT },
+      }]);
+      expect(readWebPushOwner(h.storage)).toBeNull();
+    });
+
+    it('cleanupWebPushOnHostRemoval leaves a non-matching entryId untouched', async () => {
+      const h = makeWebPushHarness();
+      const result = await cleanupWebPushOnHostRemoval({
+        transport: h.transport,
+        registration: h.registration,
+        storage: h.storage,
+        entryId: 'entry-other',
+      });
+      expect(result).toEqual({ cleared: false, unsubscribed: false });
+      expect(h.existingUnsubscribes).toHaveLength(0);
+      expect(h.requests).toEqual([]);
+      expect(readWebPushOwner(h.storage)).toEqual(h.owner);
+    });
+  });
+
+  // ---------------------------------------------------------------------------
+  // 2. offlineState.ts write-freeze & refresh guard (AC-S6-02a)
+  // ---------------------------------------------------------------------------
+  describe('offlineState.ts write-freeze & refresh guard (AC-S6-02a)', () => {
+    it('deriveWriteFreezeState covers every reason with exact frozen/stale/banner', () => {
+      const base = {
+        isBrowserOnline: true,
+        connState: { connected: true, hostOnline: true } as ConnectionStatus,
+        feedIsStale: false,
+        authBlocked: false,
+        hasProfile: true,
+      };
+      const cases: Array<{
+        reason: string;
+        input: typeof base;
+        frozen: boolean;
+        stale: boolean;
+        banner: boolean;
+      }> = [
+        { reason: 'no_profile', input: { ...base, hasProfile: false, feedIsStale: true }, frozen: true, stale: true, banner: false },
+        { reason: 'browser_offline', input: { ...base, isBrowserOnline: false, feedIsStale: true }, frozen: true, stale: true, banner: true },
+        { reason: 'device_revoked', input: { ...base, connState: { connected: true, hostOnline: true, phase: 'revoked' } }, frozen: true, stale: false, banner: true },
+        { reason: 'disconnected', input: { ...base, connState: { connected: false, hostOnline: true } }, frozen: true, stale: false, banner: true },
+        { reason: 'host_offline', input: { ...base, connState: { connected: true, hostOnline: false } }, frozen: true, stale: false, banner: true },
+        { reason: 'auth_blocked', input: { ...base, authBlocked: true }, frozen: true, stale: false, banner: true },
+        { reason: 'syncing_stale', input: { ...base, feedIsStale: true }, frozen: true, stale: true, banner: true },
+        { reason: 'ready', input: base, frozen: false, stale: false, banner: false },
+      ];
+      for (const c of cases) {
+        const state = deriveWriteFreezeState(c.input);
+        expect(state.reason, c.reason).toBe(c.reason);
+        expect(state.frozen, c.reason).toBe(c.frozen);
+        expect(state.stale, c.reason).toBe(c.stale);
+        if (c.banner) {
+          expect(typeof state.banner, c.reason).toBe('string');
+          expect(state.banner?.trim().length, c.reason).toBeGreaterThan(0);
+        } else {
+          expect(state.banner, c.reason).toBeNull();
+        }
+      }
+    });
+
+    it('createRefreshGenerationGuard invalidates prior tokens on advanceConn/advanceProfile and beginRefresh supersedes older sequences', () => {
+      const guard = createRefreshGenerationGuard();
+      const t0 = guard.beginRefresh();
+      expect(guard.isCurrent(t0)).toBe(true);
+      const t1 = guard.beginRefresh();
+      expect(guard.isCurrent(t0)).toBe(false);
+      expect(guard.isCurrent(t1)).toBe(true);
+
+      expect(guard.advanceConn()).toBe(1);
+      expect(guard.isCurrent(t1)).toBe(false);
+      const tc = guard.beginRefresh();
+      expect(guard.isCurrent(tc)).toBe(true);
+      expect(guard.beginRefresh().refreshSeq).toBe(tc.refreshSeq + 1);
+      expect(guard.isCurrent(tc)).toBe(false);
+
+      expect(guard.advanceProfile()).toBe(1);
+      expect(guard.isCurrent(tc)).toBe(false);
+      const tp = guard.beginRefresh();
+      expect(guard.isCurrent(tp)).toBe(true);
+      expect(guard.isCurrent(t0)).toBe(false);
+    });
+
+    it('isStructurallyValidFeed rejects wrong schema/host/project/revision/conflicting item and accepts a valid feed', () => {
+      const valid = makeFeed({ inbox_revision: 8, pending_approvals: [makeItem({ expected_revision: 8 })] });
+      expect(isStructurallyValidFeed(valid, 'host-1', 'proj-1')).toBe(true);
+      expect(isStructurallyValidFeed(makeFeed({ schema: 'other' as never }), 'host-1', 'proj-1')).toBe(false);
+      expect(isStructurallyValidFeed(valid, 'host-2', 'proj-1')).toBe(false);
+      expect(isStructurallyValidFeed(valid, 'host-1', 'proj-2')).toBe(false);
+      for (const badRevision of [0, -1, 1.5, '8']) {
+        expect(isStructurallyValidFeed(makeFeed({ inbox_revision: badRevision as never }), 'host-1', 'proj-1')).toBe(false);
+      }
+      expect(isStructurallyValidFeed(
+        makeFeed({ inbox_revision: 8, pending_approvals: [makeItem({ expected_revision: 7 })] }),
+        'host-1', 'proj-1',
+      )).toBe(false);
+      expect(isStructurallyValidFeed(makeFeed({ pending_approvals: null as never }), 'host-1', 'proj-1')).toBe(false);
+      expect(isStructurallyValidFeed(null, 'host-1', 'proj-1')).toBe(false);
+    });
+
+    it('hasPositiveResolvedConfirmation is true only for a help_request listed in resolved_help_ids', () => {
+      expect(hasPositiveResolvedConfirmation(makeFeed({ resolved_help_ids: ['help:7'] }), 'help:7', 'help_request')).toBe(true);
+      expect(hasPositiveResolvedConfirmation(makeFeed(), 'help:7', 'help_request')).toBe(false);
+      expect(hasPositiveResolvedConfirmation(makeFeed({ resolved_help_ids: [] }), 'help:7', 'help_request')).toBe(false);
+      expect(hasPositiveResolvedConfirmation(makeFeed({ resolved_help_ids: ['help:8'] }), 'help:7', 'help_request')).toBe(false);
+      expect(hasPositiveResolvedConfirmation(makeFeed({ resolved_help_ids: ['help:7'] }), 'help:7', 'turn_approval')).toBe(false);
+    });
+  });
+
+  // ---------------------------------------------------------------------------
+  // 3. offlineState.ts 7-state ApprovalSubmissionTracker (AC-S6-02b)
+  // ---------------------------------------------------------------------------
+  describe('offlineState.ts 7-state ApprovalSubmissionTracker (AC-S6-02b)', () => {
+    it('enforces strict 3-step precedence with zero release on refreshOk:false, wrong host/project, malformed feed, conflicting item revision and regressing feed revision', () => {
+      const releaseFeed = makeFeed({ inbox_revision: 8, pending_approvals: [], resolved_help_ids: ['help:7'] });
+      const cases: Array<{ label: string; feed: unknown; options?: { refreshOk?: boolean } }> = [
+        { label: 'refreshOk:false', feed: releaseFeed, options: { refreshOk: false } },
+        { label: 'wrong host', feed: makeFeed({ host_id: 'host-other', resolved_help_ids: ['help:7'] }) },
+        { label: 'wrong project', feed: makeFeed({ project_id: 'proj-other', resolved_help_ids: ['help:7'] }) },
+        { label: 'malformed schema', feed: { ...releaseFeed, schema: 'bad' } },
+        { label: 'malformed inbox_revision', feed: makeFeed({ inbox_revision: 0, resolved_help_ids: ['help:7'] }) },
+        { label: 'null feed', feed: null },
+        {
+          label: 'conflicting item.expected_revision',
+          feed: makeFeed({ inbox_revision: 8, pending_approvals: [makeItem({ expected_revision: 7 })], resolved_help_ids: ['help:7'] }),
+        },
+        { label: 'regressing inbox_revision', feed: makeFeed({ inbox_revision: 7, resolved_help_ids: ['help:7'] }) },
+      ];
+      for (const c of cases) {
+        const s = startSubmission();
+        const ack = s.tracker.recordResult(s.key, { ok: true, status: 200, body: { inbox_revision: 8 } });
+        expect(ack.state, c.label).toBe('confirmed_success_pending_refresh');
+        const notices = s.tracker.reconcileWithFeed(s.entryId, c.feed, c.options);
+        expect(notices, c.label).toEqual([]);
+        expect(s.tracker.getState(s.key).state, c.label).toBe('confirmed_success_pending_refresh');
+      }
+    });
+
+    it('State 3 honours every (submitted, acknowledged, feedRev, presence, positiveResolved) tuple', () => {
+      const tuples: Array<{
+        submitted: number;
+        acknowledged: number;
+        feedRev: number;
+        presence: 'open' | 'absent';
+        positiveResolved: boolean;
+        expected: 'idle' | 'confirmed_success_pending_refresh';
+      }> = [
+        { submitted: 7, acknowledged: 8, feedRev: 7, presence: 'open', positiveResolved: false, expected: 'confirmed_success_pending_refresh' },
+        { submitted: 7, acknowledged: 8, feedRev: 7, presence: 'absent', positiveResolved: true, expected: 'confirmed_success_pending_refresh' },
+        { submitted: 7, acknowledged: 8, feedRev: 8, presence: 'absent', positiveResolved: true, expected: 'idle' },
+        { submitted: 7, acknowledged: 9, feedRev: 8, presence: 'open', positiveResolved: false, expected: 'confirmed_success_pending_refresh' },
+        { submitted: 7, acknowledged: 9, feedRev: 8, presence: 'absent', positiveResolved: true, expected: 'confirmed_success_pending_refresh' },
+        { submitted: 7, acknowledged: 8, feedRev: 8, presence: 'absent', positiveResolved: false, expected: 'confirmed_success_pending_refresh' },
+      ];
+      for (const t of tuples) {
+        const s = startSubmission({ expectedRevision: t.submitted });
+        const ack = s.tracker.recordResult(s.key, { ok: true, status: 200, body: { inbox_revision: t.acknowledged } });
+        expect(ack.state).toBe('confirmed_success_pending_refresh');
+        expect(ack.acknowledgedRevision).toBe(t.acknowledged);
+        const feed = makeFeed({
+          inbox_revision: t.feedRev,
+          pending_approvals: t.presence === 'open' ? [makeItem({ status: 'open' })] : [],
+          ...(t.positiveResolved ? { resolved_help_ids: ['help:7'] } : {}),
+        });
+        s.tracker.reconcileWithFeed(s.entryId, feed);
+        expect(s.tracker.getState(s.key).state, JSON.stringify(t)).toBe(t.expected);
+      }
+    });
+
+    it('State 4 (network error / HTTP 500) -> State 5 blocks opposite decision, reuses idempotencyKey, and releases on newer item', () => {
+      const unchangedFeed = makeFeed({ inbox_revision: 7, pending_approvals: [makeItem({ status: 'open' })] });
+      const newerFeed = makeFeed({ inbox_revision: 8, pending_approvals: [makeItem({ status: 'open' })] });
+      for (const unknownResult of [
+        { ok: false, error: new Error('network down') },
+        { ok: true, status: 500 },
+      ] as const) {
+        const s = startSubmission();
+        const unknown = s.tracker.recordResult(s.key, unknownResult);
+        expect(unknown.state).toBe('unknown_outcome_reconciling');
+        expect(unknown.needsAutoRefresh).toBe(true);
+
+        expect(s.tracker.reconcileWithFeed(s.entryId, unchangedFeed).length).toBeGreaterThan(0);
+        expect(s.tracker.getState(s.key).state).toBe('retry_eligible_same_decision');
+
+        const opposite = s.tracker.beginSubmit({
+          entryId: s.entryId, hostId: s.hostId, projectId: s.projectId,
+          itemId: s.itemId, kind: s.kind, decision: 'reject', expectedRevision: 7,
+        });
+        expect(opposite.ok).toBe(false);
+        if (!opposite.ok) expect(opposite.error).toBe('opposite_decision_blocked');
+
+        const retry = s.tracker.beginSubmit({
+          entryId: s.entryId, hostId: s.hostId, projectId: s.projectId,
+          itemId: s.itemId, kind: s.kind, decision: 'approve', expectedRevision: 7,
+        });
+        expect(retry.ok).toBe(true);
+        expect(retry.ok && retry.idempotencyKey).toBe(s.idempotencyKey);
+        expect(retry.ok && retry.decision).toBe('approve');
+        expect(s.tracker.getState(s.key).state).toBe('submitting');
+
+        s.tracker.recordResult(s.key, { ok: false, error: new Error('network down again') });
+        s.tracker.reconcileWithFeed(s.entryId, unchangedFeed);
+        expect(s.tracker.getState(s.key).state).toBe('retry_eligible_same_decision');
+        s.tracker.reconcileWithFeed(s.entryId, newerFeed);
+        expect(s.tracker.getState(s.key).state).toBe('idle');
+      }
+    });
+
+    it('real-core 409 codes map to exact state, conflictReason/terminalReason, needsAutoRefresh and auto/manual release', () => {
+      const cases: Array<{
+        code: string;
+        state: 'conflict_blocked' | 'terminal_blocked';
+        conflictReason?: 'revision_conflict' | 'fenced_or_unknown';
+        terminalReason?: 'already_resolved' | 'idempotency_mismatch';
+        needsAutoRefresh: boolean;
+        autoReleases: boolean;
+      }> = [
+        { code: 'inbox_revision_conflict', state: 'conflict_blocked', conflictReason: 'revision_conflict', needsAutoRefresh: true, autoReleases: true },
+        { code: 'revision_conflict', state: 'conflict_blocked', conflictReason: 'revision_conflict', needsAutoRefresh: true, autoReleases: true },
+        { code: 'help_request_already_resolved', state: 'terminal_blocked', terminalReason: 'already_resolved', needsAutoRefresh: true, autoReleases: true },
+        { code: 'idempotency_payload_mismatch', state: 'terminal_blocked', terminalReason: 'idempotency_mismatch', needsAutoRefresh: false, autoReleases: false },
+        { code: 'runtime_object_fenced', state: 'conflict_blocked', conflictReason: 'fenced_or_unknown', needsAutoRefresh: false, autoReleases: false },
+        { code: 'some_unknown_409', state: 'conflict_blocked', conflictReason: 'fenced_or_unknown', needsAutoRefresh: false, autoReleases: false },
+      ];
+      const absentResolvedFeed = makeFeed({ inbox_revision: 8, pending_approvals: [], resolved_help_ids: ['help:7'] });
+      for (const c of cases) {
+        const s = startSubmission();
+        const snap = s.tracker.recordResult(s.key, { ok: true, status: 409, body: { error: c.code } });
+        expect(snap.state, c.code).toBe(c.state);
+        expect(snap.conflictReason, c.code).toBe(c.conflictReason);
+        expect(snap.terminalReason, c.code).toBe(c.terminalReason);
+        expect(snap.needsAutoRefresh, c.code).toBe(c.needsAutoRefresh);
+        expect(snap.idempotencyKey, c.code).toBeUndefined();
+
+        s.tracker.reconcileWithFeed(s.entryId, absentResolvedFeed, { manual: false });
+        expect(s.tracker.getState(s.key).state, `${c.code} auto`).toBe(
+          c.autoReleases ? 'idle' : c.state,
+        );
+        if (!c.autoReleases) {
+          s.tracker.reconcileWithFeed(s.entryId, absentResolvedFeed, { manual: true });
+          expect(s.tracker.getState(s.key).state, `${c.code} manual`).toBe('idle');
+        }
+      }
+    });
+
+    it('terminal 400/403/404 set terminal_http_error with needsAutoRefresh:false and release only on manual refresh', () => {
+      for (const status of [400, 403, 404]) {
+        const s = startSubmission();
+        const snap = s.tracker.recordResult(s.key, { ok: true, status, body: { error: 'denied' } });
+        expect(snap.state).toBe('terminal_blocked');
+        expect(snap.terminalReason).toBe('terminal_http_error');
+        expect(snap.needsAutoRefresh).toBe(false);
+        expect(snap.idempotencyKey).toBeUndefined();
+
+        const outdatedFeed = makeFeed({
+          inbox_revision: 8,
+          pending_approvals: [makeItem({ expected_revision: 8 })],
+          resolved_help_ids: ['help:7'],
+        });
+        s.tracker.reconcileWithFeed(s.entryId, outdatedFeed, { manual: false });
+        expect(s.tracker.getState(s.key).state).toBe('terminal_blocked');
+        s.tracker.reconcileWithFeed(s.entryId, makeFeed({ inbox_revision: 8, resolved_help_ids: ['help:7'] }), { manual: true });
+        expect(s.tracker.getState(s.key).state).toBe('idle');
+      }
+    });
+
+    it('resetAll clears all tracked submissions and submissionKey matches the expected composite key', () => {
+      const tracker = createApprovalSubmissionTracker({ keyGenerator: () => 'idem-reset' });
+      const first = tracker.beginSubmit({
+        entryId: 'entry-1', hostId: 'host-1', projectId: 'proj-1',
+        itemId: 'help:7', kind: 'help_request', decision: 'approve', expectedRevision: 7,
+      });
+      expect(first.ok).toBe(true);
+      if (!first.ok) return;
+      expect(first.key).toBe(submissionKey({
+        entryId: 'entry-1', projectId: 'proj-1', itemId: 'help:7', kind: 'help_request',
+      }));
+      const second = tracker.beginSubmit({
+        entryId: 'entry-1', hostId: 'host-1', projectId: 'proj-1',
+        itemId: 'help:8', kind: 'help_request', decision: 'reject', expectedRevision: 7,
+      });
+      expect(second.ok).toBe(true);
+      expect(tracker.getState(first.key).state).toBe('submitting');
+      tracker.resetAll();
+      expect(tracker.getState(first.key).state).toBe('idle');
+      if (second.ok) expect(tracker.getState(second.key).state).toBe('idle');
+      expect(tracker.reconcileWithFeed('entry-1', makeFeed({ resolved_help_ids: ['help:7'] }))).toEqual([]);
     });
   });
 });

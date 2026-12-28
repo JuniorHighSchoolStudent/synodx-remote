@@ -1146,3 +1146,222 @@ describe('S5 Wave 2A mounted full-stack E2E', () => {
     });
   });
 });
+
+describe('S6 Wave 2C offline freeze & idempotent retry E2E (AC-S6-02a, AC-S6-02b)', () => {
+  const S6_HOST = 'host-s6';
+  const S6_PROJECT = 'proj-s6';
+  const S6_APPROVAL_ID = 'help:901';
+
+  async function startS6Core(config: { failFirstIntent: boolean }) {
+    const calls: CoreCall[] = [];
+    let inboxRevision = 1;
+    let resolved = false;
+    let failedKey: string | null = null;
+    const server = http.createServer((req, res) => {
+      void (async () => {
+        const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+        const query = Object.fromEntries(url.searchParams.entries());
+        let body: Record<string, unknown> = {};
+        if (req.method === 'POST') {
+          const chunks: Buffer[] = [];
+          for await (const chunk of req) chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk)));
+          try { body = JSON.parse(Buffer.concat(chunks).toString('utf-8')) as Record<string, unknown>; }
+          catch { body = {}; }
+        }
+        let status = 200;
+        let payload: unknown = { ok: true };
+        if (req.method === 'GET' && url.pathname === '/api/v1/mobile/feed') {
+          payload = {
+            schema: MOBILE_FEED_SCHEMA,
+            host_id: S6_HOST,
+            project_id: S6_PROJECT,
+            dispatch_state: 'awaiting_owner',
+            inbox_revision: inboxRevision,
+            pending_approvals: resolved ? [] : [{
+              id: S6_APPROVAL_ID,
+              kind: 'help_request',
+              title: 'S6 deploy approval',
+              summary: '确认部署',
+              status: 'open',
+              expected_revision: inboxRevision,
+            }],
+            active_tasks: [],
+            latest_cursor: `ep-${S6_HOST}:${inboxRevision}`,
+            ...(resolved ? { resolved_help_ids: [S6_APPROVAL_ID] } : {}),
+          } satisfies MobileFeedSnapshot;
+        } else if (req.method === 'POST' && url.pathname === '/api/v1/intents') {
+          const key = typeof body.idempotency_key === 'string' ? body.idempotency_key : '';
+          if (config.failFirstIntent && failedKey === null) {
+            failedKey = key;
+            status = 500;
+            payload = { error: 'injected_server_error' };
+          } else if (resolved) {
+            status = 409;
+            payload = { error: 'help_request_already_resolved' };
+          } else if (key && (failedKey === null || key === failedKey)) {
+            resolved = true;
+            inboxRevision += 1;
+            payload = { ok: true, inbox_revision: inboxRevision };
+          } else {
+            status = 409;
+            payload = { error: 'idempotency_key_mismatch' };
+          }
+        } else {
+          status = 404;
+          payload = { error: 'not_found' };
+        }
+        calls.push({
+          method: req.method ?? 'GET', path: url.pathname, query,
+          authorization: String(req.headers.authorization ?? ''), body, status,
+        });
+        res.writeHead(status, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify(payload));
+      })().catch(() => { if (!res.headersSent) res.writeHead(500).end('{}'); else res.end(); });
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+    return {
+      url: `http://127.0.0.1:${(server.address() as AddressInfo).port}`,
+      calls,
+      get resolved(): boolean { return resolved; },
+      close: () => new Promise<void>((resolve) => {
+        server.close(() => resolve());
+        server.closeAllConnections?.();
+      }),
+    };
+  }
+
+  it(
+    'drives real App <-> Relay <-> Bridge <-> Mock Core offline freeze and 500 idempotent retry',
+    async () => {
+      const originalNavigator = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+      Object.defineProperty(globalThis, 'navigator', {
+        value: { userAgent: 'node' }, configurable: true, writable: true,
+      });
+      let core: Awaited<ReturnType<typeof startS6Core>> | null = null;
+      let relay: BlindRelayInstance | null = null;
+      let bridge: HostOutboundBridge | null = null;
+      let fixture: MiniWindowFixture | null = null;
+      let root: Root | null = null;
+      let mediaEnv: FakeMediaRecorderEnv | null = null;
+      let tempRoot = '';
+      try {
+        // Only the first POST /api/v1/intents returns 500; the same idempotency_key retry succeeds.
+        core = await startS6Core({ failFirstIntent: true });
+        relay = createBlindRelayServer({ hostSecret: HOST_SECRET, ticketSecret: TICKET_SECRET });
+        const bound = await relay.listen(0, '127.0.0.1');
+        tempRoot = mkdtempSync(path.join(os.tmpdir(), 'synodx-s6-e2e-'));
+        const env = { ...process.env, RELAY_TICKET_SECRET: TICKET_SECRET };
+        const storage = createMemoryStorage();
+        const locks = createSerialLockManager();
+        const deviceKeys = await loadOrCreateDeviceKeyPair(storage, locks);
+        const pairRes = await runBridgeCliCommand([
+          'pair', '--device-id', 'mob-s6', '--client-pubkey', deviceKeys.publicKey,
+          '--role', 'owner', '--device-token', 'tok-s6', '--relay-ws-url', bound.wsUrl,
+          '--pwa-base-url', PWA_BASE_URL, '--state-dir', path.join(tempRoot, S6_HOST),
+          '--host-id', S6_HOST,
+        ], env);
+        expect(pairRes.exitCode).toBe(0);
+        const pair = JSON.parse(pairRes.stdout) as PairCliOutput;
+        const store = await HostBridgeStore.openExisting(path.join(tempRoot, S6_HOST));
+        bridge = new HostOutboundBridge({
+          relayWsUrl: bound.wsUrl, relayHostSecret: HOST_SECRET,
+          localSynodxUrl: core.url, store,
+        });
+        await bridge.start();
+        mediaEnv = createFakeMediaRecorderEnv();
+        fixture = installMiniWindow({ hash: pair.pairing_fragment, storage });
+        root = createRoot(fixture.container as unknown as Element);
+        const appProps: AppProps = {
+          storage, locks,
+          windowTarget: fixture.window as unknown as WindowLike,
+          transportFactory: (profile) => new E2eeWssTransport(profile, {
+            storage, locks, wsFactory: createNodeWsAdapter(NodeWebSocket as never), reconnectDelayMs: 50,
+          }),
+        };
+        await act(async () => {
+          root!.render(createElement(App as FunctionComponent<AppProps>, appProps));
+          await tick(40);
+        });
+
+        const firstAttr = (name: string): string | null => {
+          let found: string | null = null;
+          const walk = (node: MiniNode) => {
+            const value = node.getAttribute(name);
+            if (value !== null) found = value;
+            for (const child of node.childNodes) walk(child);
+          };
+          walk(fixture!.container);
+          return found;
+        };
+        const isDisabled = (node: MiniNode): boolean =>
+          (node as unknown as { disabled?: boolean }).disabled === true || node.hasAttribute('disabled');
+        const dispatchWindowEvent = (type: string) => {
+          (fixture!.window.dispatchEvent as (ev: { type: string }) => void)({ type });
+        };
+
+        // 1. Initial E2EE connection loads feed with data-write-frozen="false"
+        await waitForDom(() => core!.calls.some((c) => c.method === 'GET' && c.path === '/api/v1/mobile/feed'));
+        await waitForDom(() => fixture!.container.textContent.includes(S6_PROJECT)
+          && firstAttr('data-write-frozen') === 'false'
+          && firstAttr('data-feed-stale') === 'false');
+        expect(firstAttr('data-freeze-reason')).toBeNull();
+        await clickAct(requireButton(fixture.container, '审批'));
+        await waitForDom(() => fixture!.container.textContent.includes('S6 deploy approval')
+          && findButtonByText(fixture!.container, '批准') !== null);
+
+        // 2. Browser offline freezes UI, keeps feed visible, disables/blocks approval writes
+        const intentsBeforeFreeze = core.calls.filter((c) => c.path === '/api/v1/intents').length;
+        await act(async () => { dispatchWindowEvent('offline'); await tick(30); });
+        await waitForDom(() => firstAttr('data-write-frozen') === 'true'
+          && firstAttr('data-feed-stale') === 'true'
+          && firstAttr('data-freeze-reason') === 'browser_offline');
+        expect(fixture.container.textContent).toContain('S6 deploy approval');
+        expect(isDisabled(requireButton(fixture.container, '批准'))).toBe(true);
+        expect(isDisabled(requireButton(fixture.container, '打回'))).toBe(true);
+        await clickAct(requireButton(fixture.container, '批准'));
+        await actTick(30);
+        expect(core.calls.filter((c) => c.path === '/api/v1/intents').length).toBe(intentsBeforeFreeze);
+
+        // 3. Browser online + fresh 200 feed clears freeze (exercises the stale-closure fix)
+        const feedsBeforeOnline = core.calls.filter((c) => c.path === '/api/v1/mobile/feed').length;
+        await act(async () => { dispatchWindowEvent('online'); await tick(50); });
+        await waitForDom(() => core!.calls.filter((c) => c.path === '/api/v1/mobile/feed').length > feedsBeforeOnline
+          && firstAttr('data-write-frozen') === 'false'
+          && firstAttr('data-feed-stale') === 'false');
+        expect(firstAttr('data-freeze-reason')).toBeNull();
+        expect(isDisabled(requireButton(fixture.container, '批准'))).toBe(false);
+
+        // 4. First intent POST -> 500 -> reconciling -> retry_eligible_same_decision;
+        //    retry reuses exact idempotency_key -> 200 + resolved_help_ids releases lock
+        await clickAct(requireButton(fixture.container, '批准'));
+        await waitForDom(() => core!.calls.some((c) => c.path === '/api/v1/intents' && c.status === 500));
+        const failedCall = core.calls.find((c) => c.path === '/api/v1/intents' && c.status === 500)!;
+        expect(typeof failedCall.body.idempotency_key).toBe('string');
+        expect(failedCall.body.idempotency_key).not.toBe('');
+        await waitForDom(() => isDisabled(requireButton(fixture!.container, '批准')) === false
+          && isDisabled(requireButton(fixture!.container, '打回')) === true);
+        expect(core.calls.filter((c) => c.path === '/api/v1/intents').length).toBe(1);
+        await clickAct(requireButton(fixture.container, '批准'));
+        await waitForDom(() => core!.calls.some((c) => c.path === '/api/v1/intents' && c.status === 200));
+        const acceptedCall = core.calls.find((c) => c.path === '/api/v1/intents' && c.status === 200)!;
+        expect(acceptedCall.body.idempotency_key).toBe(failedCall.body.idempotency_key);
+        expect(core.calls.filter((c) => c.path === '/api/v1/intents').map((c) => c.status)).toEqual([500, 200]);
+        await waitForDom(() => fixture!.container.textContent.includes('当前无待审批事项。'));
+        expect(core.resolved).toBe(true);
+        expect(firstAttr('data-write-frozen')).toBe('false');
+        expect(firstAttr('data-freeze-reason')).toBeNull();
+      } finally {
+        if (root) { await act(async () => { root!.unmount(); }); root = null; }
+        fixture?.dispose();
+        mediaEnv?.restore();
+        if (bridge) await bridge.stop();
+        if (relay) await relay.close({ drainTimeoutMs: 50 });
+        if (core) await core.close();
+        if (tempRoot) rmSync(tempRoot, { recursive: true, force: true });
+        if (originalNavigator) Object.defineProperty(globalThis, 'navigator', originalNavigator);
+        else delete (globalThis as Record<string, unknown>).navigator;
+      }
+    },
+    60_000,
+  );
+});
