@@ -36,6 +36,13 @@ import {
   LoopbackSynodxClient,
   runBridgeCliCommand,
 } from '@synodx/bridge';
+import {
+  channelSeqStorageKey,
+  loadChannelWatermarks,
+  type StorageLike,
+} from '../../pwa/src/lib/keyStore.js';
+import { E2eeWssTransport, type ConnectionProfile, type LockManagerLike } from '../../pwa/src/lib/transport.js';
+import { createNodeWsAdapter } from '../../pwa/src/testDomFixture.js';
 
 const HOST_SECRET = 'e2e-host-secret-minimum-16-chars';
 const TICKET_SECRET = 'e2e-ticket-secret-minimum-16-chars';
@@ -45,6 +52,85 @@ const PROJECT_ID = 'proj-live';
 const APPROVAL_ID = 'help:301';
 const DEVICE_TOKEN = 'tok-live-owner';
 
+// Production E2eeWssTransport persists per-channel seq watermarks under this prefix
+// (conceptual channel-watermarks v1 store: synodx_remote_channel_watermarks_v1).
+const CHANNEL_WATERMARK_KEY_PREFIX = 'synodx_remote_seq_v1:';
+
+function createChannelWatermarkStorage(initial: Record<string, string> = {}) {
+  const map = new Map<string, string>(Object.entries(initial));
+  const writes: Array<{ op: 'set' | 'remove'; key: string; value: string | null }> = [];
+  const storage: StorageLike & { map: Map<string, string>; writes: typeof writes } = {
+    map,
+    writes,
+    getItem(key: string): string | null { return map.has(key) ? map.get(key)! : null; },
+    setItem(key: string, value: string): void {
+      writes.push({ op: 'set', key, value });
+      map.set(key, value);
+    },
+    removeItem(key: string): void {
+      writes.push({ op: 'remove', key, value: null });
+      map.delete(key);
+    },
+  };
+  return storage;
+}
+
+function createSerialLockManager(): LockManagerLike {
+  const chains = new Map<string, Promise<void>>();
+  return {
+    request<T>(name: string, callback: () => Promise<T>): Promise<T> {
+      const previous = chains.get(name) ?? Promise.resolve();
+      let release!: () => void;
+      const current = new Promise<void>((resolve) => { release = resolve; });
+      chains.set(name, previous.then(() => current));
+      return previous.then(async () => {
+        try {
+          return await callback();
+        } finally {
+          release();
+        }
+      });
+    },
+  };
+}
+
+function createInstrumentedWsFactory(
+  observedCloseEvents: Array<{ code: number; reason: string }>,
+  observedControlFrames: ControlFrame[],
+): (url: string) => ReturnType<typeof createNodeWsAdapter> {
+  return (url) => {
+    const socket = createNodeWsAdapter(WebSocket as never)(url);
+    let transportOnMessage: ((ev: { data: unknown }) => void) | null = null;
+    Object.defineProperty(socket, 'onmessage', {
+      configurable: true,
+      get: () => transportOnMessage && ((ev: { data: unknown }) => {
+        try {
+          const parsed = JSON.parse(String(ev.data)) as Record<string, unknown>;
+          if (!isValidE2eeWireFrame(parsed)) observedControlFrames.push(parsed as ControlFrame);
+        } catch {
+          // Ignore non-JSON frames.
+        }
+        transportOnMessage?.(ev);
+      }),
+      set: (fn: ((ev: { data: unknown }) => void) | null) => {
+        transportOnMessage = fn;
+      },
+    });
+    let transportOnClose: ((ev: { code?: number; reason?: string }) => void) | null = null;
+    Object.defineProperty(socket, 'onclose', {
+      configurable: true,
+      get: () => transportOnClose && ((ev: { code?: number; reason?: string }) => {
+        observedCloseEvents.push({ code: ev.code ?? 0, reason: ev.reason ?? '' });
+        transportOnClose?.(ev);
+      }),
+      set: (fn: ((ev: { code?: number; reason?: string }) => void) | null) => {
+        transportOnClose = fn;
+      },
+    });
+    return socket;
+  };
+}
+
 class ResourceBag {
   private readonly cleanups: Array<() => Promise<void> | void> = [];
 
@@ -52,8 +138,24 @@ class ResourceBag {
     this.cleanups.push(fn);
   }
 
-  async dispose(): Promise<void> {
-    for (const fn of this.cleanups.splice(0).reverse()) await fn();
+  async dispose(originalFailure?: unknown): Promise<void> {
+    const errors: unknown[] = [];
+    // REV-013: isolate every cleanup in reverse acquisition order; never skip remaining steps.
+    for (const fn of this.cleanups.splice(0).reverse()) {
+      try {
+        await fn();
+      } catch (err) {
+        errors.push(err);
+      }
+    }
+    if (errors.length > 0) {
+      const aggregate = new AggregateError(errors, 'resource_bag_dispose_failed');
+      if (originalFailure !== undefined) {
+        (originalFailure as Error & { cleanupErrors?: AggregateError }).cleanupErrors = aggregate;
+      } else {
+        throw aggregate;
+      }
+    }
   }
 }
 
@@ -473,6 +575,7 @@ describe('S5 Wave 2A real-socket live stack E2E', () => {
     '1-4. #pair= E2EE CAS 409->200, bridge restart seq continuity, relay 1001 drain/reconnect, and device revocation',
     async () => {
       const bag = new ResourceBag();
+      let originalFailure: unknown = null;
       try {
         const stateDir = mkdtempSync(path.join(os.tmpdir(), 'synodx-live-e2e-'));
         bag.add(() => rmSync(stateDir, { recursive: true, force: true }));
@@ -504,10 +607,53 @@ describe('S5 Wave 2A real-socket live stack E2E', () => {
         bag.add(() => bridge1.stop());
         await bridge1.start();
 
-        const client1 = await connectE2eeClient(bag, { bundle: paired.bundle, clientKeys });
+        // REV-006: drive the real production E2eeWssTransport with a real ws adapter and
+        // a persistent in-memory channel-watermark StorageLike (no fake client / manual seq copy).
+        const clientStorage = createChannelWatermarkStorage();
+        const observedCloseEvents: Array<{ code: number; reason: string }> = [];
+        const observedControlFrames: ControlFrame[] = [];
+        const clientStatuses: Array<{ connected: boolean; hostOnline: boolean; note?: string }> = [];
+        const profile: ConnectionProfile = {
+          mode: 'relay_e2ee',
+          hostId: HOST_ID,
+          deviceId: paired.bundle.device_id,
+          relayWsUrl: bound1.wsUrl,
+          relayTicket: paired.bundle.relay_ticket,
+          hostPublicKey: paired.bundle.host_pubkey,
+          clientPrivateKeyPkcs8: clientKeys.privateKeyPkcs8,
+          clientPublicKey: clientKeys.publicKey,
+          keyEpoch: paired.bundle.key_epoch,
+          directBaseUrl: PWA_BASE_URL,
+          directToken: DEVICE_TOKEN,
+        };
+        const client = new E2eeWssTransport(profile, {
+          storage: clientStorage,
+          locks: createSerialLockManager(),
+          wsFactory: createInstrumentedWsFactory(observedCloseEvents, observedControlFrames),
+          reconnectDelayMs: 50,
+        });
+        bag.add(() => client.close());
+        client.onStatus((state) => clientStatuses.push(state));
+        await client.ready();
+        await waitUntil(
+          () => clientStatuses.some((s) => s.connected && s.note === 'E2EE WSS 已连接'),
+          5000,
+          'production_transport_welcome_timeout',
+        );
+
+        const channelKey = channelWatermarkKey({
+          hostId: HOST_ID,
+          hostPublicKey: paired.bundle.host_pubkey,
+          deviceId: paired.bundle.device_id,
+          clientPublicKey: clientKeys.publicKey,
+          keyEpoch: paired.bundle.key_epoch,
+        });
+        const watermarkStorageKey = channelSeqStorageKey(channelKey);
+        expect(watermarkStorageKey.startsWith(CHANNEL_WATERMARK_KEY_PREFIX)).toBe(true);
+        const readClientWatermarks = () => loadChannelWatermarks(channelKey, clientStorage);
 
         // ---- Scenario 1: live #pair= -> E2EE feed -> 409 CAS conflict -> refresh -> 200 ----
-        const feed1 = await rpcRoundTrip(client1, feedRpc('s1-feed-1'));
+        const feed1 = await client.request('GET', '/api/v1/mobile/feed');
         expect(feed1.status).toBe(200);
         expect(feed1.body).toMatchObject({
           schema: MOBILE_FEED_SCHEMA,
@@ -516,18 +662,21 @@ describe('S5 Wave 2A real-socket live stack E2E', () => {
           inbox_revision: 1,
           pending_approvals: [{ id: APPROVAL_ID, kind: 'help_request', status: 'open', expected_revision: 1 }],
         });
-        const conflict = await rpcRoundTrip(client1, intentRpc('s1-intent-1', 1, 'idem-live-1'));
+        const conflict = await client.request('POST', '/api/v1/intents', {
+          body: intentRpc('s1-intent-1', 1, 'idem-live-1').body,
+        });
         expect(conflict.status).toBe(409);
-        const feed2 = await rpcRoundTrip(client1, feedRpc('s1-feed-2'));
+        const feed2 = await client.request('GET', '/api/v1/mobile/feed');
         expect(feed2.status).toBe(200);
         expect((feed2.body as { inbox_revision: number }).inbox_revision).toBe(2);
-        const accepted = await rpcRoundTrip(client1, intentRpc('s1-intent-2', 2, 'idem-live-1'));
+        const accepted = await client.request('POST', '/api/v1/intents', {
+          body: intentRpc('s1-intent-2', 2, 'idem-live-1').body,
+        });
         expect(accepted.status).toBe(200);
         expect(core.calls.filter((c) => c.path === '/api/v1/intents').map((c) => c.status)).toEqual([409, 200]);
         expect(core.calls.every((c) => c.authorization === `Bearer ${DEVICE_TOKEN}`)).toBe(true);
-        expect(client1.sentSeqs).toEqual([1, 2, 3, 4]);
-        expect(client1.receivedSeqs).toEqual([1, 2, 3, 4]);
-        expect(client1.decryptErrors).toEqual([]);
+        expect(clientStorage.writes.some((w) => w.key === watermarkStorageKey)).toBe(true);
+        expect(readClientWatermarks()).toEqual({ sendSeq: 4, lastRecvSeq: 4 });
 
         // ---- Scenario 2: stop bridge, reopen stateDir, strict monotonic seq continuity ----
         await bridge1.stop();
@@ -537,6 +686,7 @@ describe('S5 Wave 2A real-socket live stack E2E', () => {
           keyEpoch: paired.bundle.key_epoch,
         });
         expect(watermarksBefore).toEqual({ sendSeq: 4, lastRecvSeq: 4 });
+        expect(readClientWatermarks()).toEqual(watermarksBefore);
 
         const store2 = await HostBridgeStore.openExisting(stateDir, HOST_ID);
         const bridge2 = new HostOutboundBridge({
@@ -552,40 +702,48 @@ describe('S5 Wave 2A real-socket live stack E2E', () => {
         bag.add(() => bridge2.stop());
         await bridge2.start();
 
-        expect((await rpcRoundTrip(client1, feedRpc('s2-feed-1'))).status).toBe(200);
-        expect((await rpcRoundTrip(client1, feedRpc('s2-feed-2'))).status).toBe(200);
-        expect(client1.sentSeqs).toEqual([1, 2, 3, 4, 5, 6]);
-        expect(client1.receivedSeqs).toEqual([1, 2, 3, 4, 5, 6]);
+        expect((await client.request('GET', '/api/v1/mobile/feed')).status).toBe(200);
+        expect((await client.request('GET', '/api/v1/mobile/feed')).status).toBe(200);
         const watermarksAfter = readSeqWatermark({
           stateDir, hostPublicKey: store2.hostPublicKey,
           deviceId: paired.bundle.device_id, clientPublicKey: clientKeys.publicKey,
           keyEpoch: paired.bundle.key_epoch,
         });
         expect(watermarksAfter).toEqual({ sendSeq: 6, lastRecvSeq: 6 });
-        expect(client1.decryptErrors).toEqual([]);
+        expect(readClientWatermarks()).toEqual(watermarksAfter);
 
-        // ---- Scenario 3: 1001 drain, restart relay on same port, auto-reconnect ----
-        const drained = client1.waitClose();
+        // ---- Scenario 3: 1001 drain, same-port relay restart, automatic production transport reconnect ----
+        const statusCountBeforeDrain = clientStatuses.length;
+        const drained = waitUntil(
+          () => (clientStatuses.slice(statusCountBeforeDrain).some(
+            (s) => !s.connected && s.note === '连接中断，正在重连…',
+          ) ? true : undefined),
+          5000,
+          'production_transport_1001_disconnect_timeout',
+        );
         await relay1.close({ drainTimeoutMs: 150 });
-        expect(await drained).toEqual({ code: 1001, reason: 'relay_shutting_down' });
+        await drained;
+        expect(observedCloseEvents).toContainEqual({ code: 1001, reason: 'relay_shutting_down' });
 
         const relay2 = createBlindRelayServer({ hostSecret: HOST_SECRET, ticketSecret: TICKET_SECRET });
         const bound2 = await relay2.listen(bound1.port, '127.0.0.1');
         expect(bound2.port).toBe(bound1.port);
         bag.add(() => relay2.close({ drainTimeoutMs: 50 }));
         await waitUntil(() => relay2.stats().onlineHosts === 1, 5000, 'bridge_auto_reconnect_timeout');
+        await waitUntil(
+          () => clientStatuses.slice(statusCountBeforeDrain).some(
+            (s) => s.connected && s.note === 'E2EE WSS 已连接',
+          ),
+          5000,
+          'production_transport_auto_reconnect_timeout',
+        );
 
-        const client2 = await connectE2eeClient(bag, {
-          bundle: paired.bundle,
-          clientKeys,
-          initialSendSeq: client1.session.currentSendSeq,
-          initialLastRecvSeq: client1.session.currentLastRecvSeq,
-        });
-        expect((await rpcRoundTrip(client2, feedRpc('s3-feed-1'))).status).toBe(200);
-        expect(client2.sentSeqs).toEqual([7]);
-        expect(client2.receivedSeqs).toEqual([7]);
-        expect(client2.decryptErrors).toEqual([]);
+        // Same production transport reconnected and restored persisted watermarks on its own.
+        expect(readClientWatermarks()).toEqual({ sendSeq: 6, lastRecvSeq: 6 });
+        expect((await client.request('GET', '/api/v1/mobile/feed')).status).toBe(200);
+        expect(readClientWatermarks()).toEqual({ sendSeq: 7, lastRecvSeq: 7 });
         expect(relay2.metrics().buffered_bytes).toBeGreaterThan(0);
+        const persistedWatermarks = readClientWatermarks();
 
         // ---- Scenario 4: CLI revoke + SSE device_revoked -> revoke_channel / 4003 / ring purge ----
         const revokeRes = await runBridgeCliCommand([
@@ -598,10 +756,7 @@ describe('S5 Wave 2A real-socket live stack E2E', () => {
         });
 
         await waitUntil(() => core.sseConnections() >= 1, 5000, 'sse_connection_timeout');
-        const revokeFrame = client2.waitControl(
-          (c) => c.type === 'revoke_channel' && c.channel_id === paired.bundle.device_id,
-        );
-        const revokedClose = client2.waitClose();
+        const statusCountBeforeRevoke = clientStatuses.length;
         core.pushSse(
           `id: ep-live:9\nevent: delta\ndata: ${JSON.stringify({
             event_type: 'device_revoked',
@@ -609,20 +764,36 @@ describe('S5 Wave 2A real-socket live stack E2E', () => {
             payload: { device_id: paired.bundle.device_id },
           })}\n\n`,
         );
-        expect(await revokeFrame).toMatchObject({
+        // Production transport observes the 4003 channel_revoked wire frame and stops reconnecting.
+        await waitUntil(
+          () => observedControlFrames.some(
+            (c) => c.type === 'revoke_channel' && c.channel_id === paired.bundle.device_id,
+          ),
+          5000,
+          'revoke_channel_frame_timeout',
+        );
+        expect(observedControlFrames.find((c) => c.type === 'revoke_channel')).toMatchObject({
           type: 'revoke_channel', host_id: HOST_ID, channel_id: paired.bundle.device_id,
         });
-        expect(await revokedClose).toEqual({ code: 4003, reason: 'channel_revoked' });
+        await waitUntil(
+          () => clientStatuses.slice(statusCountBeforeRevoke).some(
+            (s) => !s.connected && s.note === '设备已被吊销',
+          ),
+          5000,
+          'production_transport_revoke_timeout',
+        );
+        expect(observedCloseEvents).toContainEqual({ code: 4003, reason: 'channel_revoked' });
         expect(relay2.metrics().buffered_bytes).toBe(0);
 
         const callsBeforeRejoin = core.calls.length;
         const client3 = await connectE2eeClient(bag, {
           bundle: paired.bundle,
           clientKeys,
-          initialSendSeq: client2.session.currentSendSeq,
-          initialLastRecvSeq: client2.session.currentLastRecvSeq,
+          initialSendSeq: persistedWatermarks.sendSeq,
+          initialLastRecvSeq: persistedWatermarks.lastRecvSeq,
         });
         await client3.sendRpc(feedRpc('s4-revoked-feed'));
+        expect(client3.sentSeqs).toEqual([persistedWatermarks.sendSeq + 1]);
         expect(await client3.waitControl((c) => c.type === 'revoke_channel')).toMatchObject({
           type: 'revoke_channel', channel_id: paired.bundle.device_id,
         });
@@ -630,8 +801,11 @@ describe('S5 Wave 2A real-socket live stack E2E', () => {
         await new Promise((resolve) => setTimeout(resolve, 100));
         expect(core.calls.length).toBe(callsBeforeRejoin);
         expect(client3.decryptErrors).toEqual([]);
+      } catch (err) {
+        originalFailure = err;
+        throw err;
       } finally {
-        await bag.dispose();
+        await bag.dispose(originalFailure);
       }
     },
     45_000,
@@ -641,6 +815,7 @@ describe('S5 Wave 2A real-socket live stack E2E', () => {
     '5. client frame burst yields non-fatal rate_limit_exceeded without E2EE seq desync',
     async () => {
       const bag = new ResourceBag();
+      let originalFailure: unknown = null;
       try {
         const stateDir = mkdtempSync(path.join(os.tmpdir(), 'synodx-live-rate-'));
         bag.add(() => rmSync(stateDir, { recursive: true, force: true }));
@@ -693,8 +868,11 @@ describe('S5 Wave 2A real-socket live stack E2E', () => {
         expect(client.sentSeqs).toEqual([1, 2, 3]);
         expect(client.receivedSeqs).toEqual([1, 2]);
         expect(client.decryptErrors).toEqual([]);
+      } catch (err) {
+        originalFailure = err;
+        throw err;
       } finally {
-        await bag.dispose();
+        await bag.dispose(originalFailure);
       }
     },
     30_000,
@@ -704,6 +882,7 @@ describe('S5 Wave 2A real-socket live stack E2E', () => {
     '6. hermetic loopback FeishuLongConnClient pbbp2 approval flow end-to-end',
     async () => {
       const bag = new ResourceBag();
+      let originalFailure: unknown = null;
       try {
         const stateDir = mkdtempSync(path.join(os.tmpdir(), 'synodx-live-feishu-'));
         bag.add(() => rmSync(stateDir, { recursive: true, force: true }));
@@ -859,8 +1038,11 @@ describe('S5 Wave 2A real-socket live stack E2E', () => {
             payload: { help_id: APPROVAL_ID, decision: 'approve', note: '飞书卡片批准' },
           },
         });
+      } catch (err) {
+        originalFailure = err;
+        throw err;
       } finally {
-        await bag.dispose();
+        await bag.dispose(originalFailure);
       }
     },
     30_000,

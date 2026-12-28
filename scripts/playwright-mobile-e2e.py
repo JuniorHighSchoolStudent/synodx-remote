@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import base64
 import json
+from contextlib import ExitStack
 import os
 import queue
 import shutil
@@ -32,6 +33,22 @@ TICKET_SECRET = "e2e-mobile-ticket-secret-min-16"
 MOBILE_FEED_SCHEMA = "synodx-mobile-feed/1"
 DEVICE_KEYPAIR_STORAGE_KEY = "synodx_remote_device_keypair_v1"
 EXPECTED_CLIP_BYTES = bytes([1, 2, 3, 4, 5, 6])
+
+# Controlled allowlist for child processes: never inherit host integration secrets.
+ALLOWED_BASE_ENV_KEYS = (
+    "PATH", "PATHEXT", "SYSTEMROOT", "COMSPEC", "WINDIR",
+    "TEMP", "TMP", "HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA",
+    "NODE_OPTIONS",
+)
+EXCLUDED_BASE_ENV_PREFIXES = ("FEISHU_", "WECOM_", "SYNODX_", "RELAY_", "BRIDGE_")
+
+
+def build_clean_base_env() -> dict[str, str]:
+    env = {key: os.environ[key] for key in ALLOWED_BASE_ENV_KEYS if key in os.environ}
+    for key in list(env):
+        if key.startswith(EXCLUDED_BASE_ENV_PREFIXES):
+            del env[key]
+    return env
 
 INIT_SCRIPT = r"""
 (() => {
@@ -190,7 +207,7 @@ def make_handler(state: CoreState) -> type[BaseHTTPRequestHandler]:
                 approvals = [] if resolved else [{
                     "id": state.approval_id,
                     "kind": "help_request",
-                    "title": state.approval_title,
+                    "title": f"{state.approval_title} (rev {rev})",
                     "summary": "请确认本次操作",
                     "status": "open",
                     "expected_revision": rev,
@@ -266,7 +283,16 @@ def start_core(state: CoreState) -> ThreadingHTTPServer:
     return server
 
 
-def spawn_detached(cmd: list[str], env: dict[str, str], stderr_handle: Any) -> subprocess.Popen:
+class ManagedProcess:
+    """A spawned child with its spawn-time pid and (POSIX) process-group id."""
+
+    def __init__(self, proc: subprocess.Popen):
+        self.proc = proc
+        self.pid = proc.pid
+        self.pgid = os.getpgid(proc.pid) if os.name != "nt" else None
+
+
+def spawn_detached(cmd: list[str], env: dict[str, str], stderr_handle: Any) -> ManagedProcess:
     kwargs: dict[str, Any] = {
         "cwd": str(REPO_ROOT),
         "env": env,
@@ -282,7 +308,7 @@ def spawn_detached(cmd: list[str], env: dict[str, str], stderr_handle: Any) -> s
         kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
     else:
         kwargs["start_new_session"] = True
-    return subprocess.Popen(cmd, **kwargs)
+    return ManagedProcess(subprocess.Popen(cmd, **kwargs))
 
 
 def stream_lines(stream: Any, sink: queue.Queue) -> None:
@@ -296,14 +322,14 @@ def stream_lines(stream: Any, sink: queue.Queue) -> None:
             pass
 
 
-def wait_for_relay_port(proc: subprocess.Popen, lines: queue.Queue,
+def wait_for_relay_port(proc: ManagedProcess, lines: queue.Queue,
                         stderr_path: Path, timeout_sec: float = 25.0) -> int:
     deadline = time.monotonic() + timeout_sec
     tail: list[str] = []
     while time.monotonic() < deadline:
-        if proc.poll() is not None:
+        if proc.proc.poll() is not None:
             detail = stderr_path.read_text(encoding="utf-8", errors="replace") if stderr_path.is_file() else ""
-            raise RuntimeError(f"relay_early_exit:{proc.returncode}: {detail[-800:]}")
+            raise RuntimeError(f"relay_early_exit:{proc.proc.returncode}: {detail[-800:]}")
         try:
             line = lines.get(timeout=0.1)
         except queue.Empty:
@@ -319,38 +345,53 @@ def wait_for_relay_port(proc: subprocess.Popen, lines: queue.Queue,
     raise RuntimeError(f"relay_startup_timeout: {tail[-5:]}")
 
 
-def terminate_process_tree(proc: subprocess.Popen) -> None:
-    if proc.poll() is not None:
-        return
+def _pgid_has_members(pgid: int) -> bool:
+    try:
+        os.killpg(pgid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+
+
+def _wait_pgid_gone(proc: subprocess.Popen, pgid: int, timeout_sec: float) -> None:
+    deadline = time.monotonic() + timeout_sec
+    while True:
+        # Reap our direct child if it exited so a zombie does not keep the group alive.
+        proc.poll()
+        if not _pgid_has_members(pgid):
+            return
+        if time.monotonic() >= deadline:
+            raise RuntimeError(f"cleanup_process_group_still_alive:{pgid}")
+        time.sleep(0.05)
+
+
+def terminate_process_tree(proc: subprocess.Popen, pgid: int | None) -> None:
+    # Always perform tree teardown, even if the direct child already exited,
+    # because orphaned descendants can still be alive in the process group/tree.
     pid = proc.pid
     if os.name == "nt":
-        try:
-            subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"],
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
-        except OSError:
-            pass
+        result = subprocess.run(
+            ["taskkill", "/PID", str(pid), "/T", "/F"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False,
+        )
+        if result.returncode not in (0, 128):
+            detail = (result.stderr or result.stdout or b"").decode("utf-8", errors="replace").strip()
+            raise RuntimeError(f"cleanup_taskkill_failed:{pid}:{result.returncode}:{detail[-400:]}")
+        proc.wait(timeout=5)
     else:
+        assert_true(pgid is not None, "cleanup_pgid_missing")
         try:
-            os.killpg(os.getpgid(pid), signal.SIGTERM)
-        except OSError:
+            os.killpg(pgid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        try:
+            _wait_pgid_gone(proc, pgid, 3.0)
+        except RuntimeError:
             try:
-                proc.terminate()
-            except OSError:
+                os.killpg(pgid, signal.SIGKILL)
+            except ProcessLookupError:
                 pass
-        try:
-            proc.wait(timeout=2.0)
-        except subprocess.TimeoutExpired:
-            try:
-                os.killpg(os.getpgid(pid), signal.SIGKILL)
-            except OSError:
-                try:
-                    proc.kill()
-                except OSError:
-                    pass
-    try:
-        proc.wait(timeout=3.0)
-    except subprocess.TimeoutExpired:
-        pass
+            _wait_pgid_gone(proc, pgid, 3.0)
 
 
 def run_pair_cli(device_id: str, client_pubkey: str, device_token: str,
@@ -382,9 +423,47 @@ def main() -> None:
     sync_playwright = check_availability()
     tmp_dir = Path(tempfile.mkdtemp(prefix="synodx-playwright-mobile-"))
     servers: list[ThreadingHTTPServer] = []
-    processes: list[subprocess.Popen] = []
+    processes: list[ManagedProcess] = []
     browser = None
     context = None
+    cleanup_errors: list[str] = []
+
+    def cleanup_browser() -> None:
+        nonlocal browser, context
+        if context is not None:
+            try:
+                context.close()
+            except Exception as exc:  # noqa: BLE001
+                cleanup_errors.append(f"context_close_failed:{exc}")
+            context = None
+        if browser is not None:
+            try:
+                browser.close()
+            except Exception as exc:  # noqa: BLE001
+                cleanup_errors.append(f"browser_close_failed:{exc}")
+            browser = None
+
+    def cleanup() -> None:
+        cleanup_browser()
+        for managed in reversed(processes):
+            try:
+                terminate_process_tree(managed.proc, managed.pgid)
+            except Exception as exc:  # noqa: BLE001
+                cleanup_errors.append(f"process_teardown_failed:{managed.pid}:{exc}")
+        for server in reversed(servers):
+            try:
+                server.shutdown()
+            except Exception as exc:  # noqa: BLE001
+                cleanup_errors.append(f"server_shutdown_failed:{exc}")
+            try:
+                server.server_close()
+            except Exception as exc:  # noqa: BLE001
+                cleanup_errors.append(f"server_close_failed:{exc}")
+        try:
+            shutil.rmtree(tmp_dir)
+        except Exception as exc:  # noqa: BLE001
+            cleanup_errors.append(f"tmp_dir_cleanup_failed:{exc}")
+
     try:
         core_a = CoreState("host-a", "proj-alpha", "help:101", "Deploy approval alpha", cas_conflict=True)
         core_b = CoreState("host-b", "proj-beta", "help:201", "Beta release check", cas_conflict=False)
@@ -395,32 +474,32 @@ def main() -> None:
         core_a_url = f"http://127.0.0.1:{server_a.server_address[1]}"
         core_b_url = f"http://127.0.0.1:{server_b.server_address[1]}"
 
-        base_env = os.environ.copy()
-        base_env.update({
-            "RELAY_HOST_SECRET": HOST_SECRET,
-            "RELAY_TICKET_SECRET": TICKET_SECRET,
-        })
+        clean_base_env = build_clean_base_env()
 
         relay_stderr = tmp_dir / "relay.stderr.log"
         with relay_stderr.open("w", encoding="utf-8") as relay_err:
-            relay_env = base_env.copy()
+            relay_env = clean_base_env.copy()
             relay_env.update({
                 "RELAY_HOST": "127.0.0.1",
                 "RELAY_PORT": "0",
+                "RELAY_HOST_SECRET": HOST_SECRET,
+                "RELAY_TICKET_SECRET": TICKET_SECRET,
                 "PWA_DIST_DIR": str(PWA_INDEX.parent),
             })
             relay_proc = spawn_detached(
                 ["node", str(RELAY_CLI)], relay_env, relay_err)
             processes.append(relay_proc)
             relay_lines: queue.Queue = queue.Queue()
-            threading.Thread(target=stream_lines, args=(relay_proc.stdout, relay_lines), daemon=True).start()
+            threading.Thread(target=stream_lines, args=(relay_proc.proc.stdout, relay_lines), daemon=True).start()
             relay_port = wait_for_relay_port(relay_proc, relay_lines, relay_stderr)
 
         relay_base = f"http://127.0.0.1:{relay_port}"
         relay_ws_url = f"ws://127.0.0.1:{relay_port}/ws"
         pwa_base_url = f"{relay_base}/pwa"
 
-        with sync_playwright() as pw:
+        pw_stack = ExitStack()
+        pw = pw_stack.enter_context(sync_playwright())
+        try:
             browser = pw.chromium.launch(headless=True)
             context = browser.new_context(
                 viewport={"width": 390, "height": 844},
@@ -431,7 +510,7 @@ def main() -> None:
             # S5-V12-REV-002: install the fake media shims BEFORE the very first navigation.
             context.add_init_script(INIT_SCRIPT)
 
-            # Step 1: device keypair bootstrap.
+            # Step 1: device keypair bootstrap (never log privateKeyPkcs8).
             page_1 = context.new_page()
             page_1.goto(f"{pwa_base_url}/#/connect", wait_until="domcontentloaded")
             raw_keypair = wait_until(
@@ -439,39 +518,50 @@ def main() -> None:
                     "() => window.localStorage.getItem('synodx_remote_device_keypair_v1')"),
                 15000, "device_keypair_bootstrap_timeout",
             )
-            browser_pub_key = json.loads(raw_keypair).get("publicKey")
+            orig_keypair = json.loads(raw_keypair)
+            browser_pub_key = orig_keypair.get("publicKey")
+            browser_priv_key = orig_keypair.get("privateKeyPkcs8")
             assert_true(isinstance(browser_pub_key, str) and len(browser_pub_key) > 0,
                         "browser_pubkey_missing")
+            assert_true(isinstance(browser_priv_key, str) and len(browser_priv_key) > 0,
+                        "browser_privkey_missing")
+            page_1.wait_for_function(
+                "(pub) => document.body && document.body.innerText.includes(pub)",
+                arg=browser_pub_key, timeout=10000,
+            )
             page_1.close()
 
             # Step 2: CLI pairing + live bridges.
+            pair_env = clean_base_env.copy()
+            pair_env["RELAY_TICKET_SECRET"] = TICKET_SECRET
             pair_url_a = run_pair_cli(
                 "mobile-1", browser_pub_key, "tok-a", relay_ws_url, pwa_base_url,
-                tmp_dir / "bridge-a", "host-a", base_env)
+                tmp_dir / "bridge-a", "host-a", pair_env)
             pair_url_b = run_pair_cli(
                 "mobile-2", browser_pub_key, "tok-b", relay_ws_url, pwa_base_url,
-                tmp_dir / "bridge-b", "host-b", base_env)
+                tmp_dir / "bridge-b", "host-b", pair_env)
 
             for host_id, state_dir, core_url in (
                 ("host-a", tmp_dir / "bridge-a", core_a_url),
                 ("host-b", tmp_dir / "bridge-b", core_b_url),
             ):
-                bridge_env = base_env.copy()
+                bridge_env = clean_base_env.copy()
                 bridge_env.update({
-                    "SYNODX_LOCAL_URL": core_url,
+                    "RELAY_HOST_SECRET": HOST_SECRET,
                     "RELAY_WS_URL": relay_ws_url,
+                    "SYNODX_LOCAL_URL": core_url,
                     "SYNODX_HOST_ID": host_id,
-                    "ENABLE_SYNODX_SSE": "false",
+                    "SYNODX_ENABLE_SSE": "false",
                 })
                 bridge_err = tmp_dir / f"bridge-{host_id}.stderr.log"
                 with bridge_err.open("w", encoding="utf-8") as err_handle:
-                    proc = spawn_detached(
+                    managed = spawn_detached(
                         ["node", str(BRIDGE_CLI), "run",
                          "--state-dir", str(state_dir), "--host-id", host_id],
                         bridge_env, err_handle)
-                    processes.append(proc)
+                    processes.append(managed)
                 # stdout is unused for the bridge daemon; close the pipe cleanly.
-                proc.stdout.close()
+                managed.proc.stdout.close()
 
             wait_until(
                 lambda: (http_get_json(f"{relay_base}/health") or {}).get("online_hosts") == 2,
@@ -481,18 +571,25 @@ def main() -> None:
             # Step 3: fresh document mount for Host A #pair=.
             page_a = context.new_page()
             page_a.goto(pair_url_a, wait_until="domcontentloaded")
+            page_a.wait_for_function(
+                "() => !window.location.hash.includes('pair=')", timeout=10000,
+            )
+            assert_true("#pair=" not in page_a.url, "host_a_pair_fragment_not_scrubbed")
+            page_a.get_by_text("proj-alpha", exact=True).wait_for(state="visible", timeout=20000)
             persisted_a = wait_until(
                 lambda: page_a.evaluate(
                     "() => window.localStorage.getItem('synodx_remote_device_keypair_v1')"),
                 15000, "host_a_keypair_missing",
             )
-            assert_true(json.loads(persisted_a).get("publicKey") == browser_pub_key,
-                        "host_a_keypair_changed")
-            assert_true("#pair=" not in page_a.url, "host_a_pair_fragment_not_scrubbed")
-            page_a.get_by_text("proj-alpha", exact=True).wait_for(state="visible", timeout=20000)
+            current_a = json.loads(persisted_a)
+            assert_true(current_a.get("publicKey") == browser_pub_key,
+                        "host_a_keypair_public_key_changed")
+            assert_true(current_a.get("privateKeyPkcs8") == browser_priv_key,
+                        "host_a_keypair_private_key_changed")
 
             page_a.get_by_role("button", name="审批", exact=False).first.click()
-            page_a.get_by_text("Deploy approval alpha").wait_for(state="visible", timeout=15000)
+            page_a.get_by_text("Deploy approval alpha (rev 1)", exact=True).wait_for(
+                state="visible", timeout=15000)
             page_a.get_by_role("button", name="批准", exact=True).click()
             wait_until(
                 lambda: any(c["status"] == 409 and c["body"].get("expected_revision") == 1
@@ -503,7 +600,8 @@ def main() -> None:
             page_a.get_by_role("button", name="进度", exact=True).click()
             page_a.get_by_role("button", name="刷新", exact=True).click()
             page_a.get_by_role("button", name="审批", exact=False).first.click()
-            page_a.get_by_text("Deploy approval alpha").wait_for(state="visible", timeout=15000)
+            page_a.get_by_text("Deploy approval alpha (rev 2)", exact=True).wait_for(
+                state="visible", timeout=15000)
             page_a.get_by_role("button", name="批准", exact=True).click()
             wait_until(
                 lambda: any(c["status"] == 200 and c["body"].get("expected_revision") == 2
@@ -512,20 +610,35 @@ def main() -> None:
                             for c in core_a.find_calls("/api/v1/intents")),
                 15000, "cas_200_not_recorded",
             )
+            intent_calls = core_a.find_calls("/api/v1/intents")
+            assert_true(len(intent_calls) == 2, "cas_intent_call_count_mismatch")
+            assert_true([c["status"] for c in intent_calls] == [409, 200],
+                        "cas_intent_statuses_mismatch")
+            assert_true([c["body"].get("expected_revision") for c in intent_calls] == [1, 2],
+                        "cas_intent_expected_revisions_mismatch")
+            intent_keys = [c["body"].get("idempotency_key") for c in intent_calls]
+            assert_true(all(isinstance(k, str) and len(k.strip()) > 0 for k in intent_keys),
+                        "cas_intent_idempotency_keys_missing")
             page_a.close()
 
             # Step 4: fresh document mount for Host B #pair= + multi-host switch.
             page_b = context.new_page()
             page_b.goto(pair_url_b, wait_until="domcontentloaded")
+            page_b.wait_for_function(
+                "() => !window.location.hash.includes('pair=')", timeout=10000,
+            )
+            assert_true("#pair=" not in page_b.url, "host_b_pair_fragment_not_scrubbed")
+            page_b.get_by_text("proj-beta", exact=True).wait_for(state="visible", timeout=20000)
             persisted_b = wait_until(
                 lambda: page_b.evaluate(
                     "() => window.localStorage.getItem('synodx_remote_device_keypair_v1')"),
                 15000, "host_b_keypair_missing",
             )
-            assert_true(json.loads(persisted_b).get("publicKey") == browser_pub_key,
-                        "host_b_keypair_changed")
-            assert_true("#pair=" not in page_b.url, "host_b_pair_fragment_not_scrubbed")
-            page_b.get_by_text("proj-beta", exact=True).wait_for(state="visible", timeout=20000)
+            current_b = json.loads(persisted_b)
+            assert_true(current_b.get("publicKey") == browser_pub_key,
+                        "host_b_keypair_public_key_changed")
+            assert_true(current_b.get("privateKeyPkcs8") == browser_priv_key,
+                        "host_b_keypair_private_key_changed")
             page_b.get_by_role("button", name="审批", exact=False).first.click()
             page_b.get_by_text("Beta release check").wait_for(state="visible", timeout=15000)
 
@@ -579,8 +692,14 @@ def main() -> None:
                 15000, "voice_intake_not_recorded",
             )
             page_b.close()
+        finally:
+            cleanup_browser()
+            try:
+                pw_stack.close()
+            except Exception as exc:  # noqa: BLE001
+                cleanup_errors.append(f"playwright_stop_failed:{exc}")
 
-        print(json.dumps({
+        passed_receipt = {
             "status": "passed",
             "mode": "playwright_mobile_e2e",
             "viewport": "390x844",
@@ -588,30 +707,16 @@ def main() -> None:
             "keypair_persisted": True,
             "cas_409_to_200": True,
             "voice_two_step": True,
-        }, ensure_ascii=False))
-    finally:
-        if context is not None:
-            try:
-                context.close()
-            except Exception:  # noqa: BLE001
-                pass
-        if browser is not None:
-            try:
-                browser.close()
-            except Exception:  # noqa: BLE001
-                pass
-        for proc in reversed(processes):
-            terminate_process_tree(proc)
-        for server in reversed(servers):
-            try:
-                server.shutdown()
-            except Exception:  # noqa: BLE001
-                pass
-            try:
-                server.server_close()
-            except Exception:  # noqa: BLE001
-                pass
-        shutil.rmtree(tmp_dir, ignore_errors=True)
+        }
+    except BaseException:
+        cleanup()
+        if cleanup_errors:
+            print("cleanup_errors_on_failure: " + "; ".join(cleanup_errors), file=sys.stderr)
+        raise
+    cleanup()
+    if cleanup_errors:
+        raise RuntimeError("cleanup_failed: " + "; ".join(cleanup_errors))
+    print(json.dumps(passed_receipt, ensure_ascii=False))
 
 
 if __name__ == "__main__":

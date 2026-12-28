@@ -42,9 +42,15 @@ interface CoreCall {
   status: number;
 }
 
+interface OneShotFeedDelay {
+  arrived: Promise<void>;
+  release: () => void;
+}
+
 interface LoopbackCore {
   url: string;
   calls: CoreCall[];
+  delayNextFeed(): OneShotFeedDelay;
   close(): Promise<void>;
 }
 
@@ -151,6 +157,7 @@ async function startLoopbackCore(config: {
   let inboxRevision = 1;
   let conflictDelivered = false;
   let resolved = false;
+  let pendingFeedDelay: { signal: () => void; wait: Promise<void> } | null = null;
   const server = http.createServer((req, res) => {
     void (async () => {
       const url = new URL(req.url ?? '/', 'http://127.0.0.1');
@@ -223,6 +230,13 @@ async function startLoopbackCore(config: {
         body,
         status,
       });
+      // One-shot hook to hold a Host A feed response while the UI switches hosts.
+      if (req.method === 'GET' && url.pathname === '/api/v1/mobile/feed' && pendingFeedDelay) {
+        const gate = pendingFeedDelay;
+        pendingFeedDelay = null;
+        gate.signal();
+        await gate.wait;
+      }
       res.writeHead(status, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify(payload));
     })().catch(() => {
@@ -235,6 +249,14 @@ async function startLoopbackCore(config: {
   return {
     url: `http://127.0.0.1:${port}`,
     calls,
+    delayNextFeed(): OneShotFeedDelay {
+      let signal!: () => void;
+      let release!: () => void;
+      const arrived = new Promise<void>((resolve) => { signal = resolve; });
+      const wait = new Promise<void>((resolve) => { release = resolve; });
+      pendingFeedDelay = { signal, wait };
+      return { arrived, release };
+    },
     close: () => new Promise<void>((resolve) => {
       server.close(() => resolve());
       server.closeAllConnections?.();
@@ -254,6 +276,7 @@ describe('S5 Wave 2A mounted full-stack E2E', () => {
       let fixture: MiniWindowFixture | null = null;
       let mediaEnv: FakeMediaRecorderEnv | null = null;
       const unhandledRejections: unknown[] = [];
+      const observedCloseEvents: Array<{ code: number; reason: string }> = [];
       const onUnhandledRejection = (reason: unknown) => { unhandledRejections.push(reason); };
       process.on('unhandledRejection', onUnhandledRejection);
       // Node 24's global Navigator has getter-only userAgent/locks; provide a plain
@@ -264,6 +287,7 @@ describe('S5 Wave 2A mounted full-stack E2E', () => {
         configurable: true,
         writable: true,
       });
+      let originalFailure: unknown = null;
 
       try {
         // ---- Scenario 1: #pair= fragment import -> URL scrub -> live E2EE WSS feed ----
@@ -325,7 +349,23 @@ describe('S5 Wave 2A mounted full-stack E2E', () => {
           transportFactory: (profile) => new E2eeWssTransport(profile, {
             storage,
             locks,
-            wsFactory: createNodeWsAdapter(NodeWebSocket as never),
+            wsFactory: (url) => {
+              const socket = createNodeWsAdapter(NodeWebSocket as never)(url);
+              // E2eeWssTransport assigns ws.onclose after wsFactory returns; intercept via
+              // an accessor so every socket close is recorded without losing its handler.
+              let transportOnClose: ((ev: { code?: number; reason?: string }) => void) | null = null;
+              Object.defineProperty(socket, 'onclose', {
+                configurable: true,
+                get: () => transportOnClose && ((ev: { code?: number; reason?: string }) => {
+                  observedCloseEvents.push({ code: ev.code ?? 0, reason: ev.reason ?? '' });
+                  transportOnClose?.(ev);
+                }),
+                set: (fn: ((ev: { code?: number; reason?: string }) => void) | null) => {
+                  transportOnClose = fn;
+                },
+              });
+              return socket;
+            },
             reconnectDelayMs: 50,
           }),
         };
@@ -404,6 +444,23 @@ describe('S5 Wave 2A mounted full-stack E2E', () => {
         bridges.push(bridgeB);
         await bridgeB.start();
 
+        // REV-007: capture both hosts' call baselines around every action and switch.
+        const captureBaselines = () => ({ aBaseline: coreA.calls.length, bBaseline: coreB.calls.length });
+        const assertNoCrossHostLeak = (
+          label: string,
+          baselines: { aBaseline: number; bBaseline: number },
+          activeHost: 'host-a' | 'host-b',
+        ) => {
+          if (activeHost === 'host-a') {
+            expect(coreB.calls.length, `${label}: Host B received requests while Host A active`)
+              .toBe(baselines.bBaseline);
+          } else {
+            expect(coreA.calls.length, `${label}: Host A received requests while Host B active`)
+              .toBe(baselines.aBaseline);
+          }
+        };
+
+        let baselines = captureBaselines();
         await clickAct(requireButton(fixture.container, '连接'));
         await act(async () => {
           setReactTextInput(requireInput(fixture!.container, '一键导入配对链接 / 二维码内容'), pairB.pairing_url!);
@@ -413,41 +470,93 @@ describe('S5 Wave 2A mounted full-stack E2E', () => {
         await waitForDom(() => coreB.calls.some((c) => c.method === 'GET' && c.path === '/api/v1/mobile/feed'));
         expect(coreB.calls.find((c) => c.path === '/api/v1/mobile/feed')?.authorization).toBe('Bearer tok-b');
         await waitForDom(() => fixture!.container.textContent.includes('proj-beta'));
+        assertNoCrossHostLeak('pair import host-b', baselines, 'host-b');
+        expect(coreB.calls.length).toBeGreaterThan(baselines.bBaseline);
+
+        baselines = captureBaselines();
         await clickAct(requireButton(fixture.container, '审批'));
         await waitForDom(() => fixture!.container.textContent.includes('Beta release check'));
+        assertNoCrossHostLeak('approvals tab host-b', baselines, 'host-b');
         expect(fixture.container.textContent).not.toContain('proj-alpha');
         expect(fixture.container.textContent).not.toContain('Deploy approval alpha');
         expect(loadHostProfileBook(storage).hosts.map((h) => h.profile.hostId).sort()).toEqual(['host-a', 'host-b']);
 
         // host-a's approval was resolved in Scenario 2, so its feed has no pending approvals now.
+        baselines = captureBaselines();
         await switchHostByLabel(fixture.container, 'host-a');
         await waitForDom(() => fixture!.container.textContent.includes('proj-alpha'));
+        assertNoCrossHostLeak('switch -> host-a', baselines, 'host-a');
+        expect(coreA.calls.length).toBeGreaterThan(baselines.aBaseline);
         expect(fixture.container.textContent).not.toContain('proj-beta');
         expect(fixture.container.textContent).not.toContain('Beta release check');
 
+        baselines = captureBaselines();
         await switchHostByLabel(fixture.container, 'host-b');
         await waitForDom(() => fixture!.container.textContent.includes('proj-beta'));
         await waitForDom(() => fixture!.container.textContent.includes('Beta release check'));
+        assertNoCrossHostLeak('switch -> host-b', baselines, 'host-b');
+        expect(coreB.calls.length).toBeGreaterThan(baselines.bBaseline);
         expect(fixture.container.textContent).not.toContain('proj-alpha');
 
+        baselines = captureBaselines();
         await switchHostByLabel(fixture.container, 'host-a');
         await waitForDom(() => fixture!.container.textContent.includes('proj-alpha'));
+        assertNoCrossHostLeak('switch -> host-a (2)', baselines, 'host-a');
+        expect(coreA.calls.length).toBeGreaterThan(baselines.aBaseline);
         expect(fixture.container.textContent).not.toContain('proj-beta');
+
+        // REV-007: stale delayed Host A feed response must never revert the mounted Host B UI.
+        await clickAct(requireButton(fixture.container, '进度'));
+        const delayedFeed = coreA.delayNextFeed();
+        baselines = captureBaselines();
+        await clickAct(requireButton(fixture.container, '刷新'));
+        await delayedFeed.arrived;
+        expect(coreA.calls.length).toBe(baselines.aBaseline + 1);
+        assertNoCrossHostLeak('delayed refresh host-a', baselines, 'host-a');
+
+        baselines = captureBaselines();
+        await switchHostByLabel(fixture.container, 'host-b');
+        await waitForDom(() => fixture!.container.textContent.includes('proj-beta'));
+        assertNoCrossHostLeak('switch -> host-b during delayed A response', baselines, 'host-b');
+        expect(coreB.calls.length).toBeGreaterThan(baselines.bBaseline);
+        const bCallsBeforeRelease = coreB.calls.length;
+        await act(async () => {
+          delayedFeed.release();
+          await tick(40);
+        });
+        await waitForDom(() => fixture!.container.textContent.includes('proj-beta'));
+        expect(fixture.container.textContent).toContain('proj-beta');
+        expect(fixture.container.textContent).not.toContain('proj-alpha');
+        assertNoCrossHostLeak('release stale A response while host-b active', baselines, 'host-b');
+        expect(coreB.calls.length).toBe(bCallsBeforeRelease);
+
+        baselines = captureBaselines();
+        await switchHostByLabel(fixture.container, 'host-a');
+        await waitForDom(() => fixture!.container.textContent.includes('proj-alpha'));
+        assertNoCrossHostLeak('switch -> host-a for voice', baselines, 'host-a');
+        expect(coreA.calls.length).toBeGreaterThan(baselines.aBaseline);
 
         // ---- Scenario 4: two-step Voice API contract ----
         expect(mediaEnv.startedCount).toBe(0);
         await waitForDom(() => findButtonByText(fixture!.container, '录音') !== null);
+        baselines = captureBaselines();
         await clickAct(requireButton(fixture.container, '录音'));
         await waitForDom(() => mediaEnv!.startedCount >= 1 && findButtonByText(fixture!.container, '停止') !== null);
+        assertNoCrossHostLeak('voice record host-a', baselines, 'host-a');
+
+        baselines = captureBaselines();
         await clickAct(requireButton(fixture.container, '停止'));
         await waitForDom(() => coreA.calls.some((c) => c.path === '/api/v1/voice/transcribe'));
+        assertNoCrossHostLeak('voice transcribe host-a', baselines, 'host-a');
         const transcribeCall = coreA.calls.find((c) => c.path === '/api/v1/voice/transcribe')!;
         expect(transcribeCall.body.filename).toBe('clip.webm');
         expect(transcribeCall.body.locale).toBe('zh-CN');
         expect(Buffer.from(String(transcribeCall.body.audio_b64), 'base64')).toEqual(Buffer.from([1, 2, 3, 4, 5, 6]));
         await waitForDom(() => requireInput(fixture!.container, '输入法语音口述或输入指令…').value === '部署已确认');
+        baselines = captureBaselines();
         await clickAct(requireButton(fixture.container, '派活'));
         await waitForDom(() => coreA.calls.some((c) => c.path === '/api/v1/voice/intake'));
+        assertNoCrossHostLeak('voice intake host-a', baselines, 'host-a');
         const intakeCall = coreA.calls.find((c) => c.path === '/api/v1/voice/intake')!;
         expect(intakeCall.body).toEqual({
           project_id: 'proj-alpha',
@@ -459,44 +568,78 @@ describe('S5 Wave 2A mounted full-stack E2E', () => {
           mode: 'ask',
         });
 
-        // ---- Scenario 5: Relay 1001 graceful drain ----
+        // ---- Scenario 5: Relay 1001 graceful drain (REV-008) ----
+        // Wait until VoiceBar has fully completed (notice + cleared input) before snapshotting storage.
+        await waitForDom(() => fixture!.container.textContent.includes('已加密下发指令')
+          && requireInput(fixture!.container, '输入法语音口述或输入指令…').value === '');
         await waitForDom(() => fixture!.container.textContent.includes('宿主机在线')
           || fixture!.container.textContent.includes('E2EE WSS 已连接'));
         const writesBeforeDrain = storage.writeLog.length;
+        const snapshotBeforeDrain = Object.fromEntries(storage.map.entries());
         await relay.close({ drainTimeoutMs: 150 });
         await waitForDom(() => fixture!.container.textContent.includes('连接中断')
           && !fixture!.container.textContent.includes('宿主机在线')
           && !fixture!.container.textContent.includes('E2EE WSS 已连接'));
+        expect(observedCloseEvents).toContainEqual({ code: 1001, reason: 'relay_shutting_down' });
         await actTick(60);
         expect(storage.writeLog.length).toBe(writesBeforeDrain);
+        expect(Object.fromEntries(storage.map.entries())).toEqual(snapshotBeforeDrain);
         expect(unhandledRejections).toEqual([]);
+      } catch (err) {
+        originalFailure = err;
+        throw err;
       } finally {
-        process.off('unhandledRejection', onUnhandledRejection);
-        if (root) {
-          await act(async () => { root!.unmount(); });
-          root = null;
-        }
-        if (fixture) {
-          fixture.dispose();
+        const cleanupErrors: unknown[] = [];
+        const disposeStep = async (label: string, fn: () => Promise<void> | void) => {
+          try {
+            await fn();
+          } catch (err) {
+            cleanupErrors.push(
+              new Error(`${label} cleanup failed: ${err instanceof Error ? err.message : String(err)}`, { cause: err }),
+            );
+          }
+        };
+        // Reverse acquisition order; each step is isolated so all resources get disposed.
+        await disposeStep('root unmount', async () => {
+          if (root) {
+            await act(async () => { root!.unmount(); });
+            root = null;
+          }
+        });
+        await disposeStep('mini window fixture', () => {
+          fixture?.dispose();
           fixture = null;
-        }
-        if (mediaEnv) {
-          mediaEnv.restore();
+        });
+        await disposeStep('fake media env', () => {
+          mediaEnv?.restore();
           mediaEnv = null;
+        });
+        for (const bridge of bridges.splice(0).reverse()) {
+          await disposeStep('bridge stop', () => bridge.stop());
         }
-        if (originalNavigator) Object.defineProperty(globalThis, 'navigator', originalNavigator);
-        else delete (globalThis as Record<string, unknown>).navigator;
-        for (const bridge of bridges.splice(0)) {
-          await bridge.stop();
+        for (const relay of relays.splice(0).reverse()) {
+          await disposeStep('relay close', () => relay.close({ drainTimeoutMs: 50 }));
         }
-        for (const relay of relays.splice(0)) {
-          await relay.close({ drainTimeoutMs: 50 });
+        for (const core of cores.splice(0).reverse()) {
+          await disposeStep('core close', () => core.close());
         }
-        for (const core of cores.splice(0)) {
-          await core.close();
+        for (const dir of tempDirs.splice(0).reverse()) {
+          await disposeStep('temp dir removal', () => rmSync(dir, { recursive: true, force: true }));
         }
-        for (const dir of tempDirs.splice(0)) {
-          rmSync(dir, { recursive: true, force: true });
+        await disposeStep('navigator restore', () => {
+          if (originalNavigator) Object.defineProperty(globalThis, 'navigator', originalNavigator);
+          else delete (globalThis as Record<string, unknown>).navigator;
+        });
+        await disposeStep('unhandledRejection listener removal', () => {
+          process.off('unhandledRejection', onUnhandledRejection);
+        });
+        if (cleanupErrors.length > 0) {
+          const aggregate = new AggregateError(cleanupErrors, 'full_stack_e2e_cleanup_failed');
+          if (originalFailure !== null) {
+            (originalFailure as Error & { cleanupErrors?: AggregateError }).cleanupErrors = aggregate;
+          } else {
+            throw aggregate;
+          }
         }
       }
     },

@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /** Real-socket live E2EE E2E runner (--mock-core default, --real-core mandatory local check). */
 import { spawn, spawnSync } from 'node:child_process';
-import { once } from 'node:events';
+import { randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import net from 'node:net';
@@ -27,6 +27,11 @@ const MOCK_PROJECT_ID = 'proj-live-e2e';
 const APPROVAL_ID = 'help:301';
 const DEVICE_TOKEN = 'tok-live-e2e-owner';
 const FALLBACK_PATHS = new Set(['/api/v1/inbox', '/api/v1/turns', '/api/v1/projects']);
+const SANITIZED_GIT_ENV_KEYS = [
+  'GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_COMMON_DIR',
+  'GIT_OBJECT_DIRECTORY', 'GIT_ALTERNATE_OBJECT_DIRECTORIES', 'GIT_PREFIX',
+  'GIT_CONFIG_PARAMETERS', 'GIT_CONFIG_COUNT', 'GIT_CONFIG_GLOBAL', 'GIT_CONFIG_SYSTEM',
+];
 
 function assert(condition, message) {
   if (!condition) throw new Error(message);
@@ -55,13 +60,24 @@ async function waitUntil(condition, timeoutMs = 5000, label = 'live_e2e_wait_tim
 }
 
 async function disposeCleanups(cleanups) {
+  const errors = [];
   for (const fn of cleanups.splice(0).reverse()) {
     try {
       await fn();
-    } catch {
-      // Best-effort teardown; keep disposing remaining resources.
+    } catch (err) {
+      errors.push(err);
     }
   }
+  return errors;
+}
+
+function createSanitizedChildEnv(overrides = {}) {
+  const env = { ...process.env };
+  for (const key of SANITIZED_GIT_ENV_KEYS) delete env[key];
+  for (const key of Object.keys(env)) {
+    if (key.startsWith('FEISHU_') || key.startsWith('WECOM_')) delete env[key];
+  }
+  return { ...env, ...overrides };
 }
 
 function createTempDir(cleanups, prefix) {
@@ -595,6 +611,7 @@ async function runMockCoreRevoke(opts) {
 
 async function runMockCoreMode() {
   const cleanups = [];
+  let passedResult;
   try {
     const stateDir = createTempDir(cleanups, 'synodx-live-mock-');
     const core = await startMockCore({
@@ -619,15 +636,19 @@ async function runMockCoreMode() {
       cleanups, core, client: drain.client, bundle: paired.bundle, stateDir, hostId: MOCK_HOST_ID,
     });
     const negativeControlsPassed = runDeterministicNegativeControls(MOCK_HOST_ID, MOCK_PROJECT_ID);
-    console.log(JSON.stringify({
+    passedResult = {
       status: 'passed',
       mode: 'mock_core',
       negative_controls_passed: negativeControlsPassed,
       assertions: { ...assertions, ...drain.assertions, ...revoke },
-    }, null, 2));
+    };
   } finally {
-    await disposeCleanups(cleanups);
+    const cleanupErrors = await disposeCleanups(cleanups);
+    if (cleanupErrors.length > 0) {
+      throw new AggregateError(cleanupErrors, 'mock_core_cleanup_failed');
+    }
   }
+  console.log(JSON.stringify(passedResult, null, 2));
 }
 
 function isSynodxPythonAvailable(pythonBin) {
@@ -646,59 +667,94 @@ async function findFreeLoopbackPort() {
   return port;
 }
 
-function createIsolatedTempRoot(cleanups) {
+function createIsolatedTempRoot(cleanups, expectedProjectId) {
   const tmpRoot = createTempDir(cleanups, 'synodx-live-real-');
-  const tmpProject = path.join(tmpRoot, 'project');
+  const tmpProject = path.join(tmpRoot, expectedProjectId);
   const home = path.join(tmpRoot, 'home');
   const stateDir = path.join(tmpRoot, 'bridge-state');
   fs.mkdirSync(tmpProject, { recursive: true });
   fs.mkdirSync(home, { recursive: true });
   fs.mkdirSync(stateDir, { recursive: true });
   fs.writeFileSync(path.join(tmpProject, 'README.md'), '# SynodX Live E2E Isolated Project\n');
-  tryInitIsolatedGitRepo(tmpProject, home);
-  const childEnv = {
-    ...process.env,
+  initIsolatedGitRepo(tmpProject, home);
+  const childEnv = createSanitizedChildEnv({
     HOME: home,
     USERPROFILE: home,
     SYNODX_REGISTRY_PATH: path.join(tmpRoot, 'registry.json'),
     GIT_CONFIG_GLOBAL: path.join(home, '.gitconfig'),
     GIT_CONFIG_NOSYSTEM: '1',
-  };
+  });
   return { tmpRoot, tmpProject, stateDir, childEnv };
 }
 
-function tryInitIsolatedGitRepo(tmpProject, home) {
-  const env = {
-    ...process.env,
+function runIsolatedGit(args, cwd, env) {
+  const result = spawnSync('git', args, { cwd, env, encoding: 'utf-8' });
+  assert(result.status === 0, `isolated_git_failed:${args.join(' ')}:${result.stderr ?? result.error ?? ''}`);
+  return String(result.stdout ?? '').trim();
+}
+
+function assertGitTopLevel(tmpProject, env) {
+  const toplevel = runIsolatedGit(['rev-parse', '--show-toplevel'], tmpProject, env);
+  assert(
+    fs.realpathSync(toplevel).toLowerCase() === fs.realpathSync(tmpProject).toLowerCase(),
+    `isolated_git_toplevel_mismatch:${toplevel}`,
+  );
+}
+
+function initIsolatedGitRepo(tmpProject, home) {
+  const env = createSanitizedChildEnv({
     HOME: home,
     USERPROFILE: home,
     GIT_CONFIG_GLOBAL: path.join(home, '.gitconfig'),
     GIT_CONFIG_NOSYSTEM: '1',
-  };
-  try {
-    spawnSync('git', ['init', '-q'], { cwd: tmpProject, env, stdio: 'ignore' });
-    spawnSync('git', ['add', 'README.md'], { cwd: tmpProject, env, stdio: 'ignore' });
-    spawnSync('git', [
-      '-c', 'user.name=live-e2e', '-c', 'user.email=live-e2e@example.invalid',
-      'commit', '-q', '-m', 'init',
-    ], { cwd: tmpProject, env, stdio: 'ignore' });
-  } catch {
-    // A valid project directory is sufficient if git is unavailable.
-  }
+  });
+  runIsolatedGit(['init', '-q'], tmpProject, env);
+  assertGitTopLevel(tmpProject, env);
+  runIsolatedGit(['add', 'README.md'], tmpProject, env);
+  assertGitTopLevel(tmpProject, env);
+  runIsolatedGit([
+    '-c', 'user.name=live-e2e', '-c', 'user.email=live-e2e@example.invalid',
+    'commit', '-q', '-m', 'init',
+  ], tmpProject, env);
 }
 
-function parseBoundCoreUrl(output, fallbackPort) {
-  const matches = [...String(output).matchAll(/http:\/\/127\.0\.0\.1:(\d+)/g)];
-  for (const match of matches.reverse()) {
-    const port = Number(match[1]);
-    if (port > 0 && port < 65536) return `http://127.0.0.1:${port}`;
+function parseBoundCoreUrl(output, expectedProjectId) {
+  const matches = [...String(output).matchAll(/https?:\/\/127\.0\.0\.1:\d+[^\s"'<>)]*/g)];
+  for (const raw of matches.reverse()) {
+    try {
+      const url = new URL(raw[0]);
+      const port = Number(url.port);
+      if (!(port > 0 && port < 65536)) continue;
+      if (url.searchParams.get('project') !== expectedProjectId) continue;
+      return `http://127.0.0.1:${port}`;
+    } catch {
+      // Ignore malformed URL fragments in child output.
+    }
   }
-  return `http://127.0.0.1:${fallbackPort}`;
+  return null;
 }
 
-async function probeCoreFeed(url) {
+function verifyRegistryBinding(registryPath, expectedProjectId, tmpProject, port) {
+  let payload;
   try {
-    const res = await fetch(`${url}/api/v1/mobile/feed`, { redirect: 'error' });
+    payload = JSON.parse(fs.readFileSync(registryPath, 'utf-8'));
+  } catch (err) {
+    throw new Error(`synodx_registry_unreadable:${String(err?.message ?? err)}`);
+  }
+  const entry = payload?.projects?.[expectedProjectId];
+  assert(isRecord(entry), `synodx_registry_missing_project:${expectedProjectId}`);
+  assert(entry.project_id === expectedProjectId, 'synodx_registry_project_id_mismatch');
+  assert(
+    fs.realpathSync(String(entry.target_root)).toLowerCase() === fs.realpathSync(tmpProject).toLowerCase(),
+    'synodx_registry_target_root_mismatch',
+  );
+  assert(Number(entry.dashboard_port) === port, 'synodx_registry_dashboard_port_mismatch');
+}
+
+async function probeCoreFeed(url, expectedProjectId) {
+  try {
+    const target = `${url}/api/v1/mobile/feed?project=${encodeURIComponent(expectedProjectId)}`;
+    const res = await fetch(target, { redirect: 'error' });
     if (res.status !== 200) return { status: res.status, body: null };
     return { status: 200, body: await res.json() };
   } catch {
@@ -706,40 +762,77 @@ async function probeCoreFeed(url) {
   }
 }
 
-async function waitForCoreReady(child, getOutput, fallbackPort, timeoutMs = 25000) {
+async function waitForCoreReady(child, getOutput, registryPath, expectedProjectId, tmpProject, timeoutMs = 25000) {
   const start = Date.now();
   let exited = false;
   let exitCode = null;
   child.once('exit', (code) => { exited = true; exitCode = code; });
   while (Date.now() - start < timeoutMs) {
-    if (exited) throw new Error(`synodx_core_early_exit:${exitCode}`);
-    const url = parseBoundCoreUrl(getOutput(), fallbackPort);
-    const probe = await probeCoreFeed(url);
-    if (probe && probe.status === 200) return { url, body: probe.body };
+    if (exited || child.exitCode !== null || child.signalCode !== null) {
+      throw new Error(`synodx_core_early_exit:${exitCode ?? child.exitCode ?? child.signalCode}`);
+    }
+    const boundUrl = parseBoundCoreUrl(getOutput(), expectedProjectId);
+    if (boundUrl) {
+      const port = Number(new URL(boundUrl).port);
+      verifyRegistryBinding(registryPath, expectedProjectId, tmpProject, port);
+      const probe = await probeCoreFeed(boundUrl, expectedProjectId);
+      if (probe && probe.status === 200) {
+        assert(
+          isRecord(probe.body) && probe.body.project_id === expectedProjectId,
+          'real_core_direct_feed_project_mismatch',
+        );
+        return { url: boundUrl, body: probe.body };
+      }
+    }
     await sleep(100);
   }
   throw new Error('synodx_core_readiness_timeout');
 }
 
-async function terminateCoreTree(child) {
-  if (!child || child.exitCode !== null || child.signalCode !== null) return;
-  if (process.platform === 'win32') {
-    try {
-      spawnSync('taskkill', ['/PID', String(child.pid), '/T', '/F'], { stdio: 'ignore' });
-    } catch {
-      // Best-effort tree termination.
-    }
-  } else {
-    try { process.kill(-child.pid, 'SIGTERM'); } catch { try { child.kill('SIGTERM'); } catch {} }
-    await Promise.race([once(child, 'exit'), sleep(1500)]);
-    if (child.exitCode === null && child.signalCode === null) {
-      try { process.kill(-child.pid, 'SIGKILL'); } catch { try { child.kill('SIGKILL'); } catch {} }
-    }
+function isProcessGroupGone(pid) {
+  try {
+    process.kill(-pid, 0);
+    return false;
+  } catch (err) {
+    if (err?.code === 'ESRCH') return true;
+    throw err;
   }
-  await Promise.race([once(child, 'exit'), sleep(1500)]);
 }
 
-async function spawnRealCoreChild(pythonBin, childEnv, tmpProject) {
+async function waitForProcessGroupExit(pid, timeoutMs = 3000) {
+  const start = Date.now();
+  while (Date.now() - start < timeoutMs) {
+    if (isProcessGroupGone(pid)) return true;
+    await sleep(50);
+  }
+  return isProcessGroupGone(pid);
+}
+
+async function terminateProcessTree(child) {
+  if (!child || !child.pid) return;
+  const pid = child.pid;
+  if (process.platform === 'win32') {
+    const result = spawnSync('taskkill', ['/PID', String(pid), '/T', '/F'], { encoding: 'utf-8' });
+    if (result.status !== 0 && result.status !== 128) {
+      throw new Error(`taskkill_process_tree_failed:${result.status}:${result.stderr ?? result.error ?? ''}`);
+    }
+    return;
+  }
+  try {
+    process.kill(-pid, 'SIGTERM');
+  } catch (err) {
+    if (err?.code !== 'ESRCH') throw err;
+  }
+  await waitForProcessGroupExit(pid, 3000);
+  try {
+    process.kill(-pid, 'SIGKILL');
+  } catch (err) {
+    if (err?.code !== 'ESRCH') throw err;
+  }
+  assert(await waitForProcessGroupExit(pid, 3000), `process_group_survived_teardown:${pid}`);
+}
+
+async function spawnRealCoreChild(pythonBin, childEnv, expectedProjectId, tmpProject) {
   let lastError;
   for (let attempt = 0; attempt < 3; attempt += 1) {
     const port = await findFreeLoopbackPort();
@@ -757,11 +850,13 @@ async function spawnRealCoreChild(pythonBin, childEnv, tmpProject) {
     child.stdout.on('data', (chunk) => { output += chunk.toString('utf-8'); });
     child.stderr.on('data', (chunk) => { output += chunk.toString('utf-8'); });
     try {
-      const ready = await waitForCoreReady(child, () => output, port);
+      const ready = await waitForCoreReady(
+        child, () => output, childEnv.SYNODX_REGISTRY_PATH, expectedProjectId, tmpProject,
+      );
       return { child, url: ready.url, body: ready.body };
     } catch (err) {
       lastError = err;
-      await terminateCoreTree(child);
+      await terminateProcessTree(child);
       const bindConflict = /EADDRINUSE|address already in use|WinError 10048|bind|port/i.test(output);
       if (!String(err.message).startsWith('synodx_core_early_exit') || !bindConflict) {
         throw new Error(`${String(err.message)}: ${output.slice(-800)}`);
@@ -793,6 +888,7 @@ async function runRealCoreE2eeGate(opts) {
   });
   const response = await rpcRoundTrip(client, feedRpc('real-feed-1', { project: opts.coreProjectId }), 10000);
   assert(response.status === 200, `real_core_e2ee_feed_not_200:${JSON.stringify(response.body)}`);
+  assert(response.body?.project_id === opts.coreProjectId, 'real_core_e2ee_feed_project_mismatch');
   assert(client.decryptErrors.length === 0, 'real_core_e2ee_decrypt_errors');
   const gate = verifyNativeFeedResult(recording.calls, response.body, {
     expectedHostId: opts.coreHostId,
@@ -815,37 +911,44 @@ async function runRealCoreMode() {
     return;
   }
   const cleanups = [];
+  let passedResult;
   try {
-    const isolated = createIsolatedTempRoot(cleanups);
-    const core = await spawnRealCoreChild(pythonBin, isolated.childEnv, isolated.tmpProject);
-    cleanups.push(() => terminateCoreTree(core.child));
+    const expectedProjectId = `s5-realcore-${randomBytes(4).toString('hex')}`;
+    const isolated = createIsolatedTempRoot(cleanups, expectedProjectId);
+    const core = await spawnRealCoreChild(
+      pythonBin, isolated.childEnv, expectedProjectId, isolated.tmpProject,
+    );
+    cleanups.push(() => terminateProcessTree(core.child));
     const directFeed = core.body;
     assert(isRecord(directFeed) && directFeed.schema === MOBILE_FEED_SCHEMA, 'real_core_direct_feed_schema_mismatch');
+    assert(directFeed.project_id === expectedProjectId, 'real_core_direct_feed_project_mismatch');
     const coreHostId = String(directFeed.host_id || '').trim();
-    const coreProjectId = String(directFeed.project_id || '').trim();
     assert(coreHostId.length > 0, 'real_core_direct_feed_missing_host_id');
-    assert(coreProjectId.length > 0, 'real_core_direct_feed_missing_project_id');
     const gate = await runRealCoreE2eeGate({
       cleanups,
       stateDir: isolated.stateDir,
       coreUrl: core.url,
       coreHostId,
-      coreProjectId,
+      coreProjectId: expectedProjectId,
     });
-    const negativeControlsPassed = runDeterministicNegativeControls(coreHostId, coreProjectId);
-    console.log(JSON.stringify({
+    const negativeControlsPassed = runDeterministicNegativeControls(coreHostId, expectedProjectId);
+    passedResult = {
       status: 'passed',
       mode: 'real_synodx_core',
       auth_mode: 'direct_loopback_read',
       host_id: coreHostId,
-      project_id: coreProjectId,
+      project_id: expectedProjectId,
       native_feed_http_200: gate.native_feed_http_200,
       fallback_requests: gate.fallback_requests,
       negative_controls_passed: negativeControlsPassed,
-    }, null, 2));
+    };
   } finally {
-    await disposeCleanups(cleanups);
+    const cleanupErrors = await disposeCleanups(cleanups);
+    if (cleanupErrors.length > 0) {
+      throw new AggregateError(cleanupErrors, 'real_core_cleanup_failed');
+    }
   }
+  console.log(JSON.stringify(passedResult, null, 2));
 }
 
 async function main() {
@@ -856,5 +959,8 @@ async function main() {
 
 main().catch((err) => {
   console.error(String(err?.stack ?? err));
+  if (Array.isArray(err?.errors)) {
+    for (const item of err.errors) console.error(String(item?.stack ?? item));
+  }
   process.exitCode = 1;
 });

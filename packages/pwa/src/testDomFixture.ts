@@ -178,18 +178,25 @@ export class MiniDocument extends MiniNode {
   }
 }
 
+export type MemoryStorageWrite =
+  | { op: 'set'; key: string; value: string }
+  | { op: 'remove'; key: string };
+
 export function createMemoryStorage(initial: Record<string, string> = {}) {
   const map = new Map<string, string>(Object.entries(initial));
-  const writeLog: Array<{ key: string; value: string }> = [];
+  const writeLog: MemoryStorageWrite[] = [];
   const storage: StorageLike & { map: Map<string, string>; writeLog: typeof writeLog } = {
     map,
     writeLog,
     getItem(key: string): string | null { return map.has(key) ? map.get(key)! : null; },
     setItem(key: string, value: string): void {
-      writeLog.push({ key, value });
+      writeLog.push({ op: 'set', key, value });
       map.set(key, value);
     },
-    removeItem(key: string): void { map.delete(key); },
+    removeItem(key: string): void {
+      writeLog.push({ op: 'remove', key });
+      map.delete(key);
+    },
   };
   return storage;
 }
