@@ -27,17 +27,11 @@ import { serveStaticPwa } from './staticPwa.js';
 import { WeComCallbackTunnel, type CallbackTunnelRuntime } from './wecomCallbackTunnel.js';
 import { WeComTokenCache, handleWeComEgress } from './wecomEgress.js';
 
-export type VerifyRelayTicketSeam =
-  | ((
-      secretOrSecrets: string | readonly string[],
-      ticket: string,
-      options?: VerifyRelayTicketOptions,
-    ) => Promise<RelayTicketPayload | VerifyRelayTicketResult>)
-  | ((
-      secret: string,
-      ticket: string,
-      options?: VerifyRelayTicketOptions,
-    ) => Promise<RelayTicketPayload | VerifyRelayTicketResult>);
+export type VerifyRelayTicketSeam = (
+  secret: string,
+  ticket: string,
+  options?: VerifyRelayTicketOptions,
+) => Promise<RelayTicketPayload | VerifyRelayTicketResult>;
 
 export interface BlindRelayOptions {
   hostSecret: string;
@@ -187,16 +181,12 @@ async function verifyClientTicket(
   if (!ctx.options.verifyTicketFn) {
     return verifyRelayTicketWithMeta(secrets, ticket, verifyOptions);
   }
-  const verifyFn = ctx.options.verifyTicketFn as (
-    secret: string,
-    rawTicket: string,
-    opts?: VerifyRelayTicketOptions,
-  ) => Promise<RelayTicketPayload | VerifyRelayTicketResult>;
-  // Evaluate every configured candidate secret as a single string so both legacy
-  // `(secret: string) => RelayTicketPayload` and metadata-returning verifiers work
-  // seamlessly under single-secret and dual-secret rollover with exact attribution.
+  const verifyFn = ctx.options.verifyTicketFn;
+  // Evaluate every configured candidate secret as a single string inside an async callback
+  // so synchronous throws cannot short-circuit remaining candidates and both legacy
+  // `(secret: string) => RelayTicketPayload` and metadata-returning verifiers attribute accurately.
   const outcomes = await Promise.allSettled(
-    secrets.map((secret) => verifyFn(secret, ticket, verifyOptions)),
+    secrets.map(async (secret) => verifyFn(secret, ticket, verifyOptions)),
   );
   for (let i = 0; i < outcomes.length; i += 1) {
     const outcome = outcomes[i]!;

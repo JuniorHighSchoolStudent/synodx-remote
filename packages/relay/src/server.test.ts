@@ -3564,7 +3564,7 @@ describe('S7 4-phase dual-secret rollover, verifyTicketFn seam, and zero-secret 
       hostSecret: HOST_SECRET,
       ticketSecret: TICKET_SECRET_NEXT,
       previousTicketSecret: TICKET_SECRET,
-      verifyTicketFn: async (secret: string, ticket: string, opts) => {
+      verifyTicketFn: (secret, ticket, opts) => {
         expect(typeof secret).toBe('string');
         seenSecrets.push(secret);
         return verifyRelayTicket(secret, ticket, opts);
@@ -3588,12 +3588,12 @@ describe('S7 4-phase dual-secret rollover, verifyTicketFn seam, and zero-secret 
     await relay.close({ drainTimeoutMs: 100 });
     relay = null;
 
-    // VerifyRelayTicketResult seam delegating to verifyRelayTicketWithMeta under dual secrets
+    // VerifyRelayTicketResult seam delegating to verifyRelayTicketWithMeta under dual secrets (unannotated params verify contextual typing)
     relay = createBlindRelayServer({
       hostSecret: HOST_SECRET,
       ticketSecret: TICKET_SECRET_NEXT,
       previousTicketSecret: TICKET_SECRET,
-      verifyTicketFn: (secrets, ticket, opts) => verifyRelayTicketWithMeta(secrets, ticket, opts),
+      verifyTicketFn: (secret, ticket, opts) => verifyRelayTicketWithMeta(secret, ticket, opts),
     });
     const bound2 = await relay.listen(0, '127.0.0.1');
     const c2 = await openWs(
@@ -3602,12 +3602,38 @@ describe('S7 4-phase dual-secret rollover, verifyTicketFn seam, and zero-secret 
     await nextJson(c2);
     expect(relay.metrics().counters.prev_ticket_secret_auths).toBe(1);
     c2.close();
+    await relay.close({ drainTimeoutMs: 100 });
+    relay = null;
+
+    // R2-01 regression: synchronous throw on primary secret must not short-circuit previous secret evaluation.
+    const syncEvaluated: string[] = [];
+    relay = createBlindRelayServer({
+      hostSecret: HOST_SECRET,
+      ticketSecret: TICKET_SECRET_NEXT,
+      previousTicketSecret: TICKET_SECRET,
+      verifyTicketFn: (secret, ticket, opts) => {
+        syncEvaluated.push(secret);
+        if (secret === TICKET_SECRET_NEXT) {
+          throw new Error('sync_primary_mismatch');
+        }
+        return verifyRelayTicket(secret, ticket, opts);
+      },
+    });
+    const boundSync = await relay.listen(0, '127.0.0.1');
+    const cSync = await openWs(
+      `${boundSync.wsUrl}?role=client&host_id=h1&device_id=d1&ticket=${encodeURIComponent(oldTicket)}`,
+    );
+    await nextJson(cSync);
+    expect(syncEvaluated).toEqual([TICKET_SECRET_NEXT, TICKET_SECRET]);
+    expect(relay.metrics().counters.prev_ticket_secret_auths).toBe(1);
+    cSync.close();
   });
 
   it('derives ring bucket epoch exclusively from frame.key_epoch and prevents cross-epoch insertion (R1-02)', () => {
     const ring = new CiphertextRingBuffer({ maxPerKey: 10, ttlMs: 60_000 });
     const frameEpoch1 = testFrame(1, { host_id: 'h1', channel_id: 'd1', recipient: 'client', key_epoch: 1 });
-    ring.push(frameEpoch1, 1000);
+    // Even if an untyped JS caller passes a 3rd argument, push ignores it and buckets strictly by frame.key_epoch.
+    (ring.push as (frame: E2eeWireFrame, nowMs?: number, ignored?: number) => void)(frameEpoch1, 1000, 2);
     expect(ring.pullAfter('h1', 'd1', 'client', 0, 1000, 1)).toMatchObject({ mode: 'replay', latestSeq: 1 });
     expect(ring.pullAfter('h1', 'd1', 'client', 0, 1000, 2)).toEqual({ mode: 'up_to_date', frames: [], latestSeq: 0 });
     expect(() => ring.push(testFrame(1, { host_id: 'h1', channel_id: 'd1', recipient: 'client', key_epoch: 0 }), 1000)).toThrow(
@@ -3629,7 +3655,7 @@ describe('S7 4-phase dual-secret rollover, verifyTicketFn seam, and zero-secret 
     relay = createBlindRelayServer({
       hostSecret: HOST_SECRET,
       ticketSecret: TICKET_SECRET,
-      verifyTicketFn: async (secret: string, ticket: string, opts) => {
+      verifyTicketFn: async (secret, ticket, opts) => {
         const res = await verifyRelayTicketWithMeta(secret, ticket, opts);
         if (res.payload.key_epoch === 1) {
           markStaleEntered();
