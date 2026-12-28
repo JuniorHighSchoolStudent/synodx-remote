@@ -4944,7 +4944,10 @@ async function reconcileS7RestrictedProjects(
   try {
     res = await transport.request<unknown>('GET', '/api/v1/projects');
   } catch {
-    if (!stillValid()) return;
+    if (!stillValid()) {
+      settleAbandonedRestrictedLatch(core, capturedReconcileGen);
+      return;
+    }
     core.setProjectsReconciling(false);
     clearLiveScreenForFence(env);
     core.setEffectiveVisibleProjects([]);
@@ -4952,7 +4955,10 @@ async function reconcileS7RestrictedProjects(
     guardHandlers.guard.syncDerivedDecisionBlock();
     return;
   }
-  if (!stillValid()) return;
+  if (!stillValid()) {
+    settleAbandonedRestrictedLatch(core, capturedReconcileGen);
+    return;
+  }
   core.setProjectsReconciling(false);
   if (res.status !== 200) {
     clearLiveScreenForFence(env);
@@ -5038,7 +5044,7 @@ function handleNonOkRemoteSessionResponse(
   const { core, local } = env;
   const ownsReconcile = () => core.projectReconcileGenRef.current.isCurrent(capturedPreFetchReconcileGen);
   if (res.status === 404) {
-    if (!ownsReconcile()) return null;
+    if (!ownsReconcile() || core.projectsReconcilingRef.current) return null;
     beginRestrictedReconcileLatch(core, null);
     core.setTicketRenewalEnabled(false);
     core.setSessionRole(null);
@@ -5048,8 +5054,6 @@ function handleNonOkRemoteSessionResponse(
     return null;
   }
   if (res.status === 403) {
-    if (!ownsReconcile()) return null;
-    core.setProjectsReconciling(false);
     recordNonTerminal({
       kind: extract403ErrorCode(res.body) === 'project_scope_forbidden' ? 'project_forbidden' : 'role_downgraded',
       projectId: local.activeProjectIdRef.current,
@@ -5059,8 +5063,7 @@ function handleNonOkRemoteSessionResponse(
     return null;
   }
   const info = res.status === 200 ? parseRemoteSessionInfo(res.body) : null;
-  if (!info && ownsReconcile()) {
-    core.setProjectsReconciling(false);
+  if (!info && ownsReconcile() && !core.projectsReconcilingRef.current) {
     triggerFeed();
   }
   return info;
@@ -5081,12 +5084,6 @@ async function runSingleFlightRemoteSession(
   try {
     res = await transport.request<unknown>('GET', REMOTE_SESSION_PATH);
   } catch {
-    if (
-      guardHandlers.guard.generationRef.current.isCurrent(gen)
-      && core.projectReconcileGenRef.current.isCurrent(capturedPreFetchReconcileGen)
-    ) {
-      core.setProjectsReconciling(false);
-    }
     return;
   }
   if (!guardHandlers.guard.generationRef.current.isCurrent(gen)) return;

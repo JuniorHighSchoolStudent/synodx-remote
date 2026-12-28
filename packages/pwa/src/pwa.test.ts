@@ -10896,6 +10896,10 @@ describe('S7 Wave 2C (WP-S7-4): tabLeadership, accessFence, ticketRenewal, conti
         win,
         container,
         findButtons,
+        setHash(nextHash: string) {
+          location.hash = nextHash;
+          for (const fn of [...(listeners.get('hashchange') ?? [])]) fn({ type: 'hashchange' });
+        },
         clickButton(label: string) {
           const btn = findButtons(label)[0];
           if (!btn) throw new Error(`button_not_found:${label}`);
@@ -13790,6 +13794,179 @@ describe('S7 Wave 2C (WP-S7-4): tabLeadership, accessFence, ticketRenewal, conti
             expect(findOptionValues(env.container)).toEqual(['proj-a']);
           } finally {
             sessionGate.resolve();
+            projectsGate.resolve();
+            await env.dispose();
+          }
+        }
+      });
+
+      it('R9-01: reconnect /remote/session failing (503, malformed 200, rejected Promise) NEVER clears an independently pending access_updated /projects reconciliation', async () => {
+        for (const failureMode of ['http_503', 'malformed_200', 'rejected_promise'] as const) {
+          const { storage } = await seedS7Storage();
+          let sessionCalls = 0;
+          let holdProjects = false;
+          const projectsGate = deferred<void>();
+          const mock = createS7RemoteTransport(async (method, path, init) => {
+            if (method === 'GET' && path === REMOTE_SESSION_PATH) {
+              sessionCalls += 1;
+              if (sessionCalls === 1) {
+                return {
+                  status: 200,
+                  body: {
+                    ok: true, host_id: 'host-s7', device_id: 'dev-s7', role: 'operator',
+                    allowed_projects: ['proj-a'], key_epoch: 1, host_key_epoch: 1,
+                    access_revision: 1, ticket_renewal_enabled: false,
+                  } satisfies RemoteSessionInfoResponse,
+                };
+              }
+              if (failureMode === 'http_503') return { status: 503, body: { error: 'unavailable' } };
+              if (failureMode === 'malformed_200') return { status: 200, body: { ok: true, garbage: true } };
+              throw new Error('reconnect_session_network_error');
+            }
+            if (method === 'GET' && path === '/api/v1/projects') {
+              if (holdProjects) {
+                holdProjects = false;
+                await projectsGate.promise;
+              }
+              return {
+                status: 200,
+                body: {
+                  ok: true, schema: 'synodx-projects-list/2',
+                  data: { active_project_id: 'proj-a', projects: [{ project_id: 'proj-a' }, { project_id: 'proj-b' }] },
+                },
+              };
+            }
+            if (method === 'GET' && path === '/api/v1/mobile/feed') {
+              const pid = init?.query?.project ?? 'proj-a';
+              return {
+                status: 200,
+                body: {
+                  schema: MOBILE_FEED_SCHEMA, host_id: 'host-s7', project_id: pid, dispatch_state: 'idle',
+                  inbox_revision: 1, pending_approvals: [], active_tasks: [], latest_cursor: '1',
+                } satisfies MobileFeedSnapshot,
+              };
+            }
+            return { status: 200, body: { ok: true } };
+          });
+
+          const env = createS7MiniEnv(storage, '#/feed');
+          try {
+            await env.render({ leaderLocks: null, transportFactory: () => mock.transport });
+            await React.act(async () => { mock.emitStatus(ONLINE); await flushMicrotasks(6); });
+            expect(sessionCalls).toBe(1);
+            expect(findOptionValues(env.container)).toEqual(['proj-a']);
+
+            // Receive access_updated expanding to [proj-a, proj-b] and defer /projects
+            holdProjects = true;
+            await React.act(async () => {
+              mock.emitEvent({
+                schema: RPC_SCHEMA, kind: 'event', cursor_id: `c-r901-${failureMode}`, event_type: 'access_updated', state_revision: '2',
+                payload: { role: 'operator', allowed_projects: ['proj-a', 'proj-b'], access_revision: 2, host_key_epoch: 1 } satisfies AccessUpdatedEventPayload,
+              });
+              await flushMicrotasks(4);
+            });
+            expect(findFirstAttr(env.container, 'data-projects-reconciling')).toBe('true');
+
+            // Emit HOST_OFFLINE -> ONLINE triggering reconnect /remote/session which fails while /projects is still pending!
+            await React.act(async () => {
+              mock.emitStatus(HOST_OFFLINE);
+              await flushMicrotasks(4);
+              mock.emitStatus(ONLINE);
+              await flushMicrotasks(6);
+            });
+            expect(sessionCalls).toBe(2);
+            // Unowned /remote/session failure MUST NOT clear projectsReconciling!
+            expect(findFirstAttr(env.container, 'data-projects-reconciling')).toBe('true');
+
+            // Release deferred /projects -> expected options restore cleanly!
+            await React.act(async () => {
+              projectsGate.resolve();
+              await flushMicrotasks(8);
+            });
+            expect(findFirstAttr(env.container, 'data-projects-reconciling')).toBeNull();
+            expect(findOptionValues(env.container)).toEqual(['proj-a', 'proj-b']);
+          } finally {
+            projectsGate.resolve();
+            await env.dispose();
+          }
+        }
+      });
+
+      it('R9-02: abandoned deferred /projects completion (both 200 resolve and reject) after same-host project navigation settles to actionable empty-intersection recovery UI', async () => {
+        for (const outcome of ['resolve_200', 'reject_error'] as const) {
+          const { storage } = await seedS7Storage();
+          let holdProjects = false;
+          const projectsGate = deferred<void>();
+          const mock = createS7RemoteTransport(async (method, path, init) => {
+            if (method === 'GET' && path === REMOTE_SESSION_PATH) {
+              return {
+                status: 200,
+                body: {
+                  ok: true, host_id: 'host-s7', device_id: 'dev-s7', role: 'operator',
+                  allowed_projects: ['proj-a'], key_epoch: 1, host_key_epoch: 1,
+                  access_revision: 1, ticket_renewal_enabled: false,
+                } satisfies RemoteSessionInfoResponse,
+              };
+            }
+            if (method === 'GET' && path === '/api/v1/projects') {
+              if (holdProjects) {
+                holdProjects = false;
+                await projectsGate.promise;
+                if (outcome === 'reject_error') throw new Error('projects_abandoned_network_error');
+              }
+              return {
+                status: 200,
+                body: {
+                  ok: true, schema: 'synodx-projects-list/2',
+                  data: { active_project_id: 'proj-a', projects: [{ project_id: 'proj-a' }] },
+                },
+              };
+            }
+            if (method === 'GET' && path === '/api/v1/mobile/feed') {
+              const pid = init?.query?.project ?? 'proj-a';
+              return {
+                status: 200,
+                body: {
+                  schema: MOBILE_FEED_SCHEMA, host_id: 'host-s7', project_id: pid, dispatch_state: 'idle',
+                  inbox_revision: 1, pending_approvals: [], active_tasks: [], latest_cursor: '1',
+                } satisfies MobileFeedSnapshot,
+              };
+            }
+            return { status: 200, body: { ok: true } };
+          });
+
+          const env = createS7MiniEnv(storage, '#/hosts/host-s7/projects/proj-a/feed');
+          try {
+            await env.render({ leaderLocks: null, transportFactory: () => mock.transport });
+            await React.act(async () => { mock.emitStatus(ONLINE); await flushMicrotasks(6); });
+            expect(findOptionValues(env.container)).toEqual(['proj-a']);
+
+            // Start deferred /projects via access_updated
+            holdProjects = true;
+            await React.act(async () => {
+              mock.emitEvent({
+                schema: RPC_SCHEMA, kind: 'event', cursor_id: `c-r902-${outcome}`, event_type: 'access_updated', state_revision: '2',
+                payload: { role: 'operator', allowed_projects: ['proj-a'], access_revision: 2, host_key_epoch: 1 } satisfies AccessUpdatedEventPayload,
+              });
+              await flushMicrotasks(4);
+            });
+            expect(findFirstAttr(env.container, 'data-projects-reconciling')).toBe('true');
+
+            // Perform same-host project navigation advancing transport generation while /projects is pending!
+            await React.act(async () => {
+              env.setHash('#/hosts/host-s7/projects/proj-b/feed');
+              await flushMicrotasks(6);
+            });
+
+            // Complete deferred /projects (200 or rejected) -> MUST settle projectsReconciling to null and expose empty-intersection recovery UI!
+            await React.act(async () => {
+              projectsGate.resolve();
+              await flushMicrotasks(8);
+            });
+            expect(findFirstAttr(env.container, 'data-projects-reconciling')).toBeNull();
+            expect(findFirstAttr(env.container, 'data-empty-intersection')).toBe('true');
+            expect(env.findButtons('重新拉取项目列表').length).toBeGreaterThan(0);
+          } finally {
             projectsGate.resolve();
             await env.dispose();
           }
