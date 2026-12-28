@@ -1022,6 +1022,80 @@ describe('WebPush VAPID (RFC 8291 / 8292 / 8030)', () => {
     expect(toBase64Url(sent.body.subarray(21, 86))).not.toBe(vapidKeys.publicKey);
   });
 
+  it('passes lockscreen_minimal projected NotifySummary (preserving validated scope_project_id) to getSubscriptions before delivery', async () => {
+    const vapidKeys = generateVapidKeyPair();
+    const alphaKeys = makeUaKeys();
+    const betaKeys = makeUaKeys();
+    const alphaSub = { ...makeSubscription('https://93.184.216.34/push/alpha', alphaKeys), subscriptionId: 'sub-alpha', deviceId: 'dev-alpha' };
+    const betaSub = { ...makeSubscription('https://93.184.216.34/push/beta', betaKeys), subscriptionId: 'sub-beta', deviceId: 'dev-beta' };
+    const observedSummaries: Array<NotifySummary | undefined> = [];
+    const deliveredUrls: string[] = [];
+    const fetchImpl = (async (input: string | URL | Request) => {
+      deliveredUrls.push(String(input));
+      return new Response(null, { status: 201 });
+    }) as typeof fetch;
+
+    const notifier = new WebPushNotifier({
+      vapidKeys,
+      subject: 'mailto:ops@example.com',
+      getSubscriptions: (summary) => {
+        observedSummaries.push(summary);
+        if (summary?.scope_project_id === 'proj-alpha') return [alphaSub];
+        return [];
+      },
+      fetchFn: fetchImpl,
+    });
+
+    const scopedRes = await notifier.send({
+      severity: 'action_required',
+      project_id: 'display-name',
+      scope_project_id: 'proj-alpha',
+      title: 'RAW SECRET TITLE sk-abcdefghijklmnop',
+      summary: 'RAW SECRET SUMMARY C:\\secret\\key.pem',
+      action_kind: 'help_request',
+      target_id: 'help:101',
+      deep_link_fragment: '#/approvals/help:101',
+    });
+    expect(scopedRes).toEqual({ channel: 'webpush', ok: true });
+    expect(deliveredUrls).toEqual(['https://93.184.216.34/push/alpha']);
+    expect(observedSummaries).toHaveLength(1);
+    expect(observedSummaries[0]).toMatchObject({
+      project_id: 'proj-alpha',
+      scope_project_id: 'proj-alpha',
+      title: 'SynodX · proj-alpha',
+      action_kind: 'help_request',
+      target_id: 'help:101',
+    });
+    expect(JSON.stringify(observedSummaries[0])).not.toContain('RAW SECRET');
+    expect(JSON.stringify(observedSummaries[0])).not.toContain('sk-abcdefghijklmnop');
+
+    const unscopedRes = await notifier.send({
+      severity: 'info',
+      project_id: 'bad/path/../project',
+      scope_project_id: '../invalid',
+      title: 'RAW SECRET UNSCOPED',
+      summary: 'RAW SECRET',
+      action_kind: 'view_only',
+      target_id: 'evt-1',
+      deep_link_fragment: '#/feed',
+    });
+    expect(unscopedRes).toEqual({ channel: 'webpush', ok: true });
+    expect(deliveredUrls).toEqual(['https://93.184.216.34/push/alpha']);
+    expect(observedSummaries).toHaveLength(2);
+    expect(observedSummaries[1]?.scope_project_id).toBeUndefined();
+    expect(observedSummaries[1]?.project_id).toBe('project');
+
+    // Zero-arg legacy callback remains fully compatible.
+    const legacyNotifier = new WebPushNotifier({
+      vapidKeys,
+      subject: 'mailto:ops@example.com',
+      getSubscriptions: () => [betaSub],
+      fetchFn: fetchImpl,
+    });
+    await expect(legacyNotifier.send(helpSummary())).resolves.toEqual({ channel: 'webpush', ok: true });
+    expect(deliveredUrls).toEqual(['https://93.184.216.34/push/alpha', 'https://93.184.216.34/push/beta']);
+  });
+
   it('blocks insecure schemes, credentials, loopback, metadata, CGNAT, and tunnel IPv6 targets', async () => {
     const blocked = [
       'https://localhost/p', 'https://a.localhost/p', 'https://127.0.0.1/p',

@@ -113,7 +113,9 @@ export type WebPushLookupFn = (
 export interface WebPushNotifierConfig {
   vapidKeys: WebPushVapidKeyPair;
   subject: string;
-  getSubscriptions: () => Promise<readonly WebPushActiveSubscription[]> | readonly WebPushActiveSubscription[];
+  getSubscriptions: (
+    summary?: NotifySummary,
+  ) => Promise<readonly WebPushActiveSubscription[]> | readonly WebPushActiveSubscription[];
   onSubscriptionExpired?: (info: WebPushExpiredSubscriptionInfo) => Promise<void> | void;
   deliveryTtlSec?: number;
   jwtTtlSec?: number;

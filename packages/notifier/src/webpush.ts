@@ -557,14 +557,14 @@ export class WebPushNotifier implements NotifierChannel {
   }
 
   async send(rawSummary: NotifySummary): Promise<NotificationResult> {
+    const projected = projectExternalNotifySummary(rawSummary, 'lockscreen_minimal');
     let subscriptions: readonly WebPushActiveSubscription[];
     try {
-      subscriptions = await this.cfg.getSubscriptions();
+      subscriptions = await this.cfg.getSubscriptions(projected);
     } catch {
       return { channel: this.name, ok: false, error: 'webpush_subscriptions_error' };
     }
     if (!subscriptions || subscriptions.length === 0) return { channel: this.name, ok: true };
-    const projected = projectExternalNotifySummary(rawSummary, 'lockscreen_minimal');
     const payload: WebPushLockscreenPayload = {
       schema: 'synodx-webpush-msg/1',
       severity: projected.severity,

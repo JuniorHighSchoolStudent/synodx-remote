@@ -5,3 +5,4 @@ export * from './ticket.js';
 export * from './sanitize.js';
 export * from './pairing.js';
 export * from './notifications.js';
+export * from './rbac.js';
