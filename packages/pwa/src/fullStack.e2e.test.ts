@@ -1,4 +1,4 @@
-import { createECDH, createPrivateKey, randomBytes } from 'node:crypto';
+import { createECDH, createPrivateKey, createPublicKey, randomBytes, verify } from 'node:crypto';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import http, { type IncomingHttpHeaders, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
@@ -23,11 +23,15 @@ import {
   HostBridgeStore,
   HostOutboundBridge,
   WebPushSubscriptionCoordinator,
-  buildNotifierFromEnv,
   readAuthoritativeHostState,
   runBridgeCliCommand,
 } from '@synodx/bridge';
-import { decryptWebPushPayload, generateVapidKeyPair } from '@synodx/notifier';
+import {
+  NotificationDispatcher,
+  WebPushNotifier,
+  decryptWebPushPayload,
+  generateVapidKeyPair,
+} from '@synodx/notifier';
 import { App, type AppProps, type WindowLike } from './App.js';
 import { loadHostProfileBook } from './lib/hostProfiles.js';
 import { loadOrCreateDeviceKeyPair } from './lib/keyStore.js';
@@ -1439,6 +1443,10 @@ describe('S6 Wave 2D live WebPush delivery & live approval tracker E2E (AC-S6-01
   const LIVE_APPROVAL_2 = 'help:702';
   const LIVE_DEVICE_1 = 'mob-s6-live-1';
   const LIVE_DEVICE_2 = 'mob-s6-live-2';
+  const LIVE_DEVICE_3 = 'mob-s6-live-3';
+  const PUSH_PATH_DEVICE_1 = '/push/dev1-ok';
+  const PUSH_PATH_DEVICE_2 = '/push/dev2-gone';
+  const PUSH_PATH_DEVICE_3 = '/push/dev3-ok';
   const SECRET_PROMPT = 'SECRET_PROMPT_DO_NOT_LEAK';
 
   interface SseLiveCore {
@@ -1664,7 +1672,7 @@ describe('S6 Wave 2D live WebPush delivery & live approval tracker E2E (AC-S6-01
         });
         bag.add(() => core.close());
         const push = await startLoopbackPushService(
-          (urlPath) => (urlPath.includes('/gone') ? 410 : 201),
+          (urlPath) => (urlPath === PUSH_PATH_DEVICE_2 ? 410 : 201),
         );
         bag.add(() => push.close());
         const relay = createBlindRelayServer({ hostSecret: HOST_SECRET, ticketSecret: TICKET_SECRET });
@@ -1712,6 +1720,25 @@ describe('S6 Wave 2D live WebPush delivery & live approval tracker E2E (AC-S6-01
         expect(bundle2Result.ok).toBe(true);
         if (!bundle2Result.ok) throw new Error(bundle2Result.error);
 
+        const device3Keys = await generateX25519KeyPair();
+        const pairRes3 = await runBridgeCliCommand([
+          'pair',
+          '--device-id', LIVE_DEVICE_3,
+          '--client-pubkey', device3Keys.publicKey,
+          '--role', 'owner',
+          '--device-token', 'tok-s6-live-3',
+          '--relay-ws-url', bound.wsUrl,
+          '--pwa-base-url', PWA_BASE_URL,
+          '--state-dir', stateDir,
+          '--host-id', LIVE_HOST,
+        ], env);
+        expect(pairRes3.exitCode, pairRes3.stderr).toBe(0);
+        const pair3 = JSON.parse(pairRes3.stdout) as PairCliOutput;
+        expect(pair3.ok).toBe(true);
+        const bundle3Result = parsePairingInput(pair3.pairing_fragment);
+        expect(bundle3Result.ok).toBe(true);
+        if (!bundle3Result.ok) throw new Error(bundle3Result.error);
+
         const store = await HostBridgeStore.openExisting(stateDir, LIVE_HOST);
         const readAuthState = () => readAuthoritativeHostState(
           store.stateFilePath,
@@ -1721,17 +1748,18 @@ describe('S6 Wave 2D live WebPush delivery & live approval tracker E2E (AC-S6-01
         const coordinator = new WebPushSubscriptionCoordinator(stateDir);
         const vapidKeys = generateVapidKeyPair();
         const subject = 'mailto:ops@example.com';
-        const notifier = buildNotifierFromEnv({
-          env: {},
-          webPush: {
+        const notifier = new NotificationDispatcher([
+          new WebPushNotifier({
             vapidKeys,
             subject,
-            coordinator,
-            readAuthState,
+            getSubscriptions: () => coordinator.listActiveSubscriptions(readAuthState),
+            onSubscriptionExpired: async (info) => { await coordinator.removeIfMatching(info); },
             allowLoopbackEndpoint: true,
-          },
-        });
-        expect(notifier).toBeDefined();
+            // REV-006: keep delivery TTL (120s) independent from JWT lifetime (3600s).
+            deliveryTtlSec: 120,
+            jwtTtlSec: 3600,
+          }),
+        ]);
         const bridge = new HostOutboundBridge({
           relayWsUrl: bound.wsUrl,
           relayHostSecret: HOST_SECRET,
@@ -1785,6 +1813,35 @@ describe('S6 Wave 2D live WebPush delivery & live approval tracker E2E (AC-S6-01
         await transport2.ready();
         await waitForAsyncCondition(() => device2Connected, 5000, 's6_live_device2_connected_timeout');
 
+        // Device 3 is a second healthy device: it survives Device 1 revocation and
+        // witnesses the post-revocation notification dispatch.
+        const storage3 = createMemoryStorage();
+        const transport3 = new E2eeWssTransport({
+          mode: 'relay_e2ee',
+          hostId: LIVE_HOST,
+          deviceId: LIVE_DEVICE_3,
+          relayWsUrl: bound.wsUrl,
+          relayTicket: bundle3Result.bundle.relay_ticket,
+          hostPublicKey: bundle3Result.bundle.host_pubkey,
+          clientPrivateKeyPkcs8: device3Keys.privateKeyPkcs8,
+          clientPublicKey: device3Keys.publicKey,
+          keyEpoch: bundle3Result.bundle.key_epoch,
+          directBaseUrl: PWA_BASE_URL,
+          directToken: 'tok-s6-live-3',
+        }, {
+          storage: storage3,
+          locks: createSerialLockManager(),
+          wsFactory: createNodeWsAdapter(NodeWebSocket as never),
+          reconnectDelayMs: 50,
+        });
+        bag.add(() => transport3.close());
+        let device3Connected = false;
+        transport3.onStatus((state) => {
+          if (state.connected && state.hostOnline) device3Connected = true;
+        });
+        await transport3.ready();
+        await waitForAsyncCondition(() => device3Connected, 5000, 's6_live_device3_connected_timeout');
+
         // Mount production App for Device 1 over the real relay + bridge.
         if (originalNavigator) Object.defineProperty(globalThis, 'navigator', {
           value: { userAgent: 'node' }, configurable: true, writable: true,
@@ -1807,10 +1864,12 @@ describe('S6 Wave 2D live WebPush delivery & live approval tracker E2E (AC-S6-01
         const fixture = installMiniWindow({ hash: pair1.pairing_fragment, storage });
         bag.add(() => fixture.dispose());
 
-        const endpoint1 = `${push.url}/push/ok`;
-        const endpoint2 = `${push.url}/push/gone`;
+        const endpoint1 = `${push.url}${PUSH_PATH_DEVICE_1}`;
+        const endpoint2 = `${push.url}${PUSH_PATH_DEVICE_2}`;
+        const endpoint3 = `${push.url}${PUSH_PATH_DEVICE_3}`;
         const ua1 = makeUaKeys();
         const ua2 = makeUaKeys();
+        const ua3 = makeUaKeys();
         const subscribeOptions: Array<{ userVisibleOnly: boolean; applicationServerKey: Uint8Array }> = [];
         let currentSubscription: PushSubscriptionLike | null = null;
         const pushRegistration: PushRegistrationLike = {
@@ -1909,6 +1968,23 @@ describe('S6 Wave 2D live WebPush delivery & live approval tracker E2E (AC-S6-01
           (await coordinator.listActiveSubscriptions(readAuthState)).length === 2,
         5000, 's6_live_device2_subscribe_timeout');
 
+        // Device 3 real E2EE vapid-key lookup + subscribe to the surviving healthy endpoint.
+        const vapidRes3 = await transport3.request<{ enabled: boolean; public_key: string }>(
+          'GET',
+          WEBPUSH_VAPID_KEY_PATH,
+        );
+        expect(vapidRes3).toMatchObject({
+          status: 200,
+          body: { enabled: true, public_key: vapidKeys.publicKey },
+        });
+        const subRes3 = await transport3.request('POST', WEBPUSH_SUBSCRIBE_PATH, {
+          body: { endpoint: endpoint3, keys: { p256dh: ua3.p256dh, auth: ua3.auth } },
+        });
+        expect(subRes3.status).toBe(200);
+        await waitForAsyncCondition(async () =>
+          (await coordinator.listActiveSubscriptions(readAuthState)).length === 3,
+        5000, 's6_live_device3_subscribe_timeout');
+
         // Live SSE help_request_opened -> NotificationDispatcher -> WebPushNotifier -> endpoints.
         core.pushSse(
           `id: ep-s6-live:1\nevent: delta\ndata: ${JSON.stringify({
@@ -1925,38 +2001,83 @@ describe('S6 Wave 2D live WebPush delivery & live approval tracker E2E (AC-S6-01
             },
           })}\n\n`,
         );
-        await waitForAsyncCondition(() => push.requests.length >= 2, 5000, 's6_live_webpush_delivery_timeout');
-        expect(push.requests).toHaveLength(2);
-        const healthy = push.requests.find((entry) => entry.path === '/push/ok');
-        const gone = push.requests.find((entry) => entry.path === '/push/gone');
-        expect(healthy).toBeDefined();
-        expect(gone).toBeDefined();
-        expect(healthy!.status).toBe(201);
-        expect(gone!.status).toBe(410);
-        for (const entry of [healthy!, gone!]) {
+        await waitForAsyncCondition(() => push.requests.length >= 3, 5000, 's6_live_webpush_delivery_timeout');
+        expect(push.requests).toHaveLength(3);
+        const device1Push = push.requests.find((entry) => entry.path === PUSH_PATH_DEVICE_1);
+        const device2Push = push.requests.find((entry) => entry.path === PUSH_PATH_DEVICE_2);
+        const device3Push = push.requests.find((entry) => entry.path === PUSH_PATH_DEVICE_3);
+        expect(device1Push).toBeDefined();
+        expect(device2Push).toBeDefined();
+        expect(device3Push).toBeDefined();
+        expect(device1Push!.status).toBe(201);
+        expect(device2Push!.status).toBe(410);
+        expect(device3Push!.status).toBe(201);
+        for (const entry of [device1Push!, device3Push!, device2Push!]) {
           const authorization = String(entry.headers.authorization ?? '');
           expect(authorization).toMatch(/^vapid t=/);
           expect(entry.headers['content-encoding']).toBe('aes128gcm');
-          const ttlHeader = entry.headers.ttl;
-          expect(ttlHeader).toBeDefined();
+          expect(String(entry.headers.ttl)).toBe('120');
           const jwtMatch = /^vapid t=([A-Za-z0-9_.-]+), k=([A-Za-z0-9_-]+)$/.exec(authorization);
           expect(jwtMatch).not.toBeNull();
-          const claims = JSON.parse(
-            Buffer.from(fromBase64Url(jwtMatch![1]!.split('.')[1]!)).toString('utf8'),
-          ) as { exp: number; aud: string; sub: string };
-          expect(claims.aud).toBe(push.url);
-          expect(claims.sub).toBe(subject);
-          expect(String(ttlHeader)).not.toBe(String(claims.exp));
-          expect(Number(ttlHeader)).toBeGreaterThan(0);
           expect(jwtMatch![2]).toBe(vapidKeys.publicKey);
         }
-        const plainHealthy = Buffer.from(decryptWebPushPayload(
-          healthy!.body,
+
+        // REV-006: Device 1's push request carries a real ES256 VAPID JWT whose lifetime
+        // is independent from the 120s delivery TTL.
+        const device1Authorization = String(device1Push!.headers.authorization ?? '');
+        const device1VapidMatch = /^vapid t=([A-Za-z0-9_.-]+), k=([A-Za-z0-9_-]+)$/.exec(device1Authorization);
+        expect(device1VapidMatch).not.toBeNull();
+        expect(device1VapidMatch![2]).toBe(vapidKeys.publicKey);
+        const jwtSegments = device1VapidMatch![1]!.split('.');
+        expect(jwtSegments).toHaveLength(3);
+        const [jwtHeaderSegment, jwtPayloadSegment, jwtSignatureSegment] = jwtSegments as [string, string, string];
+        const jwtHeader = JSON.parse(
+          Buffer.from(fromBase64Url(jwtHeaderSegment)).toString('utf8'),
+        ) as { alg?: string; typ?: string };
+        expect(jwtHeader.alg).toBe('ES256');
+        expect(jwtHeader.typ).toBe('JWT');
+        const jwtClaims = JSON.parse(
+          Buffer.from(fromBase64Url(jwtPayloadSegment)).toString('utf8'),
+        ) as { aud?: string; sub?: string; exp?: number };
+        expect(jwtClaims.aud).toBe(push.url);
+        expect(jwtClaims.sub).toBe(subject);
+        expect(typeof jwtClaims.exp).toBe('number');
+        expect(Number.isFinite(jwtClaims.exp)).toBe(true);
+        expect(Number.isInteger(jwtClaims.exp)).toBe(true);
+        const vapidPublicKeyRaw = Buffer.from(fromBase64Url(vapidKeys.publicKey));
+        expect(vapidPublicKeyRaw).toHaveLength(65);
+        expect(vapidPublicKeyRaw[0]).toBe(0x04);
+        const vapidPublicKey = createPublicKey({
+          key: {
+            kty: 'EC',
+            crv: 'P-256',
+            x: vapidPublicKeyRaw.subarray(1, 33).toString('base64url'),
+            y: vapidPublicKeyRaw.subarray(33, 65).toString('base64url'),
+          },
+          format: 'jwk',
+        });
+        const jwtSignatureValid = verify(
+          'sha256',
+          Buffer.from(`${jwtHeaderSegment}.${jwtPayloadSegment}`, 'ascii'),
+          { key: vapidPublicKey, dsaEncoding: 'ieee-p1363' },
+          Buffer.from(fromBase64Url(jwtSignatureSegment)),
+        );
+        expect(jwtSignatureValid).toBe(true);
+        const device1TtlHeader = device1Push!.headers.ttl;
+        expect(device1TtlHeader).toBe('120');
+        expect(Number(device1TtlHeader)).toBe(120);
+        const nowSec = Math.floor(Date.now() / 1000);
+        const jwtLifetimeRemainingSec = (jwtClaims.exp as number) - nowSec;
+        expect(jwtLifetimeRemainingSec).toBeGreaterThanOrEqual(3540);
+        expect(jwtLifetimeRemainingSec).toBeLessThanOrEqual(3660);
+
+        const plainDevice1 = Buffer.from(decryptWebPushPayload(
+          device1Push!.body,
           ua1.privateKey,
           ua1.rawPublic,
           fromBase64Url(ua1.auth),
         )).toString('utf8');
-        expect(JSON.parse(plainHealthy)).toMatchObject({
+        expect(JSON.parse(plainDevice1)).toMatchObject({
           schema: 'synodx-webpush-msg/1',
           severity: 'action_required',
           action_kind: 'help_request',
@@ -1966,25 +2087,44 @@ describe('S6 Wave 2D live WebPush delivery & live approval tracker E2E (AC-S6-01
           summary: '有一项协助请求待处理，请打开控制台查看',
           deep_link_fragment: '#/approvals',
         });
-        expect(plainHealthy).not.toContain(SECRET_PROMPT);
+        expect(plainDevice1).not.toContain(SECRET_PROMPT);
+        const plainDevice3 = Buffer.from(decryptWebPushPayload(
+          device3Push!.body,
+          ua3.privateKey,
+          ua3.rawPublic,
+          fromBase64Url(ua3.auth),
+        )).toString('utf8');
+        expect(JSON.parse(plainDevice3)).toMatchObject({
+          schema: 'synodx-webpush-msg/1',
+          target_id: 'help:601',
+        });
+        expect(plainDevice3).not.toContain(SECRET_PROMPT);
         const plainGone = Buffer.from(decryptWebPushPayload(
-          gone!.body,
+          device2Push!.body,
           ua2.privateKey,
           ua2.rawPublic,
           fromBase64Url(ua2.auth),
         )).toString('utf8');
         expect(plainGone).not.toContain(SECRET_PROMPT);
 
-        // 410 conditionally purges only Device 2's endpoint; Device 1 remains intact.
+        // 410 conditionally purges only Device 2's endpoint; Device 1 and Device 3 remain intact.
         await waitForAsyncCondition(async () => {
           const active = await coordinator.listActiveSubscriptions(readAuthState);
-          return active.length === 1 && active[0]?.endpoint === endpoint1;
+          return active.length === 2
+            && active.some((sub) => sub.endpoint === endpoint1 && sub.deviceId === LIVE_DEVICE_1)
+            && active.some((sub) => sub.endpoint === endpoint3 && sub.deviceId === LIVE_DEVICE_3);
         }, 5000, 's6_live_410_purge_timeout');
-        const persisted = JSON.parse(
+        const persistedAfter410 = JSON.parse(
           readFileSync(path.join(stateDir, 'webpush-subscriptions.json'), 'utf-8'),
         ) as { subscriptions: Array<{ endpoint: string; deviceId: string }> };
-        expect(persisted.subscriptions.map((sub) => sub.endpoint)).toEqual([endpoint1]);
-        expect(persisted.subscriptions[0]!.deviceId).toBe(LIVE_DEVICE_1);
+        expect(persistedAfter410.subscriptions).toHaveLength(2);
+        expect(persistedAfter410.subscriptions.some(
+          (sub) => sub.endpoint === endpoint2 || sub.deviceId === LIVE_DEVICE_2,
+        )).toBe(false);
+        expect(persistedAfter410.subscriptions.find((sub) => sub.endpoint === endpoint1)?.deviceId)
+          .toBe(LIVE_DEVICE_1);
+        expect(persistedAfter410.subscriptions.find((sub) => sub.endpoint === endpoint3)?.deviceId)
+          .toBe(LIVE_DEVICE_3);
 
         // Live approval tracker over Device 2 E2EE transport: positive resolved_help_ids releases to idle.
         const feedRes2 = await transport2.request<MobileFeedSnapshot>(
@@ -2068,8 +2208,11 @@ describe('S6 Wave 2D live WebPush delivery & live approval tracker E2E (AC-S6-01
           call.method === 'GET' && call.path === '/api/v1/inbox' && call.status === 200)).toBe(true);
         expect(firstAttr('data-write-frozen')).toBe('false');
 
-        // Revoke Device 1 via SSE device_revoked, purge its subscription, and emit another event.
+        // Revoke Device 1 via SSE device_revoked; Device 3's healthy binding must survive.
         const pushCountBeforeRevoke = push.requests.length;
+        const device1PushCountBeforeRevoke = push.requests
+          .filter((entry) => entry.path === PUSH_PATH_DEVICE_1).length;
+        expect(device1PushCountBeforeRevoke).toBe(1);
         core.pushSse(
           `id: ep-s6-live:2\nevent: delta\ndata: ${JSON.stringify({
             event_type: 'device_revoked',
@@ -2079,9 +2222,28 @@ describe('S6 Wave 2D live WebPush delivery & live approval tracker E2E (AC-S6-01
         );
         await waitForAsyncCondition(() => store.getDevice(LIVE_DEVICE_1)?.revoked === true,
           5000, 's6_live_device_revoked_timeout');
-        await waitForAsyncCondition(async () =>
-          (await coordinator.listActiveSubscriptions(readAuthState)).length === 0,
-        5000, 's6_live_revoke_subscription_purge_timeout');
+        const readPersistedSubscriptions = () => (JSON.parse(
+          readFileSync(path.join(stateDir, 'webpush-subscriptions.json'), 'utf-8'),
+        ) as { subscriptions: Array<{ endpoint: string; deviceId: string }> }).subscriptions;
+        await waitForAsyncCondition(() => {
+          const subscriptions = readPersistedSubscriptions();
+          return subscriptions.length === 1
+            && subscriptions[0]?.endpoint === endpoint3
+            && subscriptions[0]?.deviceId === LIVE_DEVICE_3;
+        }, 5000, 's6_live_revoke_subscription_purge_timeout');
+        // REV-004: directly inspect persisted webpush-subscriptions.json to prove Device 1's
+        // binding was removed while Device 3's surviving binding remains persisted.
+        const persistedAfterRevoke = JSON.parse(
+          readFileSync(path.join(stateDir, 'webpush-subscriptions.json'), 'utf-8'),
+        ) as { subscriptions: Array<{ endpoint: string; deviceId: string }> };
+        expect(persistedAfterRevoke.subscriptions.some(
+          (sub) => sub.endpoint === endpoint1 || sub.deviceId === LIVE_DEVICE_1,
+        )).toBe(false);
+        expect(persistedAfterRevoke.subscriptions).toHaveLength(1);
+        expect(persistedAfterRevoke.subscriptions[0]!.endpoint).toBe(endpoint3);
+        expect(persistedAfterRevoke.subscriptions[0]!.deviceId).toBe(LIVE_DEVICE_3);
+        expect((await coordinator.listActiveSubscriptions(readAuthState)).map((sub) => sub.endpoint))
+          .toEqual([endpoint3]);
         core.pushSse(
           `id: ep-s6-live:3\nevent: delta\ndata: ${JSON.stringify({
             event_type: 'help_request_opened',
@@ -2096,11 +2258,26 @@ describe('S6 Wave 2D live WebPush delivery & live approval tracker E2E (AC-S6-01
             },
           })}\n\n`,
         );
-        await waitForAsyncCondition(() => device2EventCursors.includes('ep-s6-live:3'),
-          5000, 's6_live_second_sse_processed_timeout');
-        await tick(120);
-        expect(push.requests.length).toBe(pushCountBeforeRevoke);
-        expect(push.requests.filter((entry) => entry.path === '/push/ok')).toHaveLength(1);
+        // REV-004: deterministic positive dispatch witness — Device 3 receives its 2nd 201
+        // delivery while revoked Device 1 receives zero post-revocation deliveries.
+        await waitForAsyncCondition(
+          () => device2EventCursors.includes('ep-s6-live:3')
+            && push.requests.filter((entry) =>
+              entry.path === PUSH_PATH_DEVICE_3 && entry.status === 201).length >= 2,
+          5000,
+          's6_live_device3_second_push_timeout',
+        );
+        const device3DeliveriesAfterRevoke = push.requests
+          .filter((entry) => entry.path === PUSH_PATH_DEVICE_3);
+        expect(device3DeliveriesAfterRevoke).toHaveLength(2);
+        expect(device3DeliveriesAfterRevoke[1]!.status).toBe(201);
+        expect(device3DeliveriesAfterRevoke.every((entry) => entry.status === 201)).toBe(true);
+        const device1DeliveriesAfterRevoke = push.requests
+          .filter((entry) => entry.path === PUSH_PATH_DEVICE_1);
+        expect(device1DeliveriesAfterRevoke).toHaveLength(device1PushCountBeforeRevoke);
+        expect(device1DeliveriesAfterRevoke).toHaveLength(1);
+        expect(push.requests.filter((entry) => entry.path === PUSH_PATH_DEVICE_2)).toHaveLength(1);
+        expect(push.requests).toHaveLength(pushCountBeforeRevoke + 1);
       } catch (err) {
         originalFailure = err;
         throw err;

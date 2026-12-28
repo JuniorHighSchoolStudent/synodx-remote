@@ -70,7 +70,7 @@
         "当前与后续受管产品切片矩阵",
         "历史交付入口"
       ],
-      "doc_sha256": "346769b0c6c09254fab1e96bf17666ab63930bd33c24075f1ae8d426f35677f5",
+      "doc_sha256": "e7725ba8533ba2469329532719e77eaadc1007f7dd3e83253b4e7b3505fd08ba",
       "bound_code_paths": [
         "scripts/check-governance.mjs",
         "scripts/test-affected.mjs"

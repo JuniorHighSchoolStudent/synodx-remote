@@ -877,7 +877,7 @@ describe('AC-S5-03 deploy templates', () => {
         RELAY_WECOM_CALLBACK_TIMEOUT_MS: '2500',
         RELAY_WECOM_EGRESS_TIMEOUT_MS: '9000',
         RELAY_CALLBACK_RATE_PER_SEC: '12',
-        RELAY_CALLBACK_BURST: '36',
+        RELAY_CALLBACK_BURST: '45',
       });
       expect(enabled.enableWeComCallback).toBe(true);
       expect(enabled.wecomCallbackHostId).toBe('pc-home');
@@ -885,7 +885,61 @@ describe('AC-S5-03 deploy templates', () => {
       expect(enabled.wecomAllowedPwaOrigins).toEqual(['https://your-domain.example.com']);
       expect(enabled.wecomEgressTimeoutMs).toBe(9000);
       expect(enabled.callbackRatePerSec).toBe(12);
-      expect(enabled.callbackBurst).toBe(36);
+      expect(enabled.callbackBurst).toBe(45);
+    });
+
+    it('matches exact Compose fallbacks for all 7 S6 Relay vars to deploy/.env.example', () => {
+      for (const key of S6_RELAY_ENV_KEYS) {
+        const pattern = new RegExp(`^\\s*${key}:\\s*\\$\\{${key}:-(.*)\\}\\s*$`, 'm');
+        const match = pattern.exec(compose);
+        expect(match, key).not.toBeNull();
+        expect(match![1], key).toBe(env[key] ?? '');
+      }
+    });
+
+    it('resolves each S6 Relay var for absent, empty, and explicit values and rejects burst 0', () => {
+      const absentEnv: NodeJS.ProcessEnv = { ...env };
+      for (const key of S6_RELAY_ENV_KEYS) delete absentEnv[key];
+      const absent = resolveRelayCliConfig(absentEnv);
+      expect(absent.enableWeComCallback).toBe(false);
+      expect(absent.wecomCallbackHostId).toBeUndefined();
+      expect(absent.wecomCallbackTimeoutMs).toBe(3000);
+      expect(absent.wecomAllowedPwaOrigins).toEqual([]);
+      expect(absent.wecomEgressTimeoutMs).toBe(8000);
+      expect(absent.callbackRatePerSec).toBe(10);
+      expect(absent.callbackBurst).toBe(30);
+
+      const emptyEnv: NodeJS.ProcessEnv = { ...env };
+      for (const key of S6_RELAY_ENV_KEYS) emptyEnv[key] = '';
+      const empty = resolveRelayCliConfig(emptyEnv);
+      expect(empty.enableWeComCallback).toBe(false);
+      expect(empty.wecomCallbackHostId).toBeUndefined();
+      expect(empty.wecomCallbackTimeoutMs).toBe(3000);
+      expect(empty.wecomAllowedPwaOrigins).toEqual([]);
+      expect(empty.wecomEgressTimeoutMs).toBe(8000);
+      expect(empty.callbackRatePerSec).toBe(10);
+      expect(empty.callbackBurst).toBe(30);
+
+      const explicit = resolveRelayCliConfig({
+        ...env,
+        ENABLE_WECOM_CALLBACK: 'true',
+        RELAY_WECOM_CALLBACK_HOST_ID: 'pc-home',
+        RELAY_WECOM_CALLBACK_TIMEOUT_MS: '2500',
+        RELAY_WECOM_ALLOWED_PWA_ORIGINS: 'https://your-domain.example.com',
+        RELAY_WECOM_EGRESS_TIMEOUT_MS: '9000',
+        RELAY_CALLBACK_RATE_PER_SEC: '12',
+        RELAY_CALLBACK_BURST: '45',
+      });
+      expect(explicit.enableWeComCallback).toBe(true);
+      expect(explicit.wecomCallbackHostId).toBe('pc-home');
+      expect(explicit.wecomCallbackTimeoutMs).toBe(2500);
+      expect(explicit.wecomAllowedPwaOrigins).toEqual(['https://your-domain.example.com']);
+      expect(explicit.wecomEgressTimeoutMs).toBe(9000);
+      expect(explicit.callbackRatePerSec).toBe(12);
+      expect(explicit.callbackBurst).toBe(45);
+
+      expect(() => resolveRelayCliConfig({ ...env, RELAY_CALLBACK_BURST: '0' }))
+        .toThrow('invalid_relay_callback_burst');
     });
 
     it('keeps all 10 Bridge-only S6 env vars strictly out of docker-compose.relay.yml', () => {

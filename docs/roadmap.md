@@ -49,5 +49,5 @@ doc_type: explanation
 
 | 切片 | 核心交付范围 | 退出验收判据（可重跑门禁） |
 |---|---|---|
-| **S6** | WebPush VAPID 推送（仅发 `NotifySummary`）、PWA 断连只读冻结/7 态审批追踪/Service Worker、企微盲隧道回调与仅 `owner` RBAC、`/egress/wecom` 出口加固 | 通知通道单元/集成回归 + PWA 离线/重连测试 + 全栈/Playwright E2E + 零明文泄露断言全绿；外部推送云与企微 SaaS 以 hermetic loopback fixture 验证 |
+| **S6** | WebPush VAPID 推送（仅发 `NotifySummary`）、PWA 断连只读冻结/7 态审批追踪/Service Worker、企微盲隧道回调与仅 `owner` RBAC、`/egress/wecom` 出口加固 | 通知通道单元/集成回归 + PWA 离线/重连测试 + 全栈/Playwright E2E + 零明文泄露断言全绿；本地 loopback fixture 验证协议、密码学与跨包集成行为；真实第三方推送云（FCM/APNs/Mozilla）与在线企微 SaaS 投递在 hermetic CI 中明确标记为 `external_vendor_not_executed` |
 | **S7** | `bridge rotate-host-key`、E2EE 内票据续期、成员 `4003` 吊销与降级清屏、版本兼容矩阵与发版检查单 | 密钥轮换/重放/跨标签降级清屏 E2E 全绿，完成 `CHANGELOG` 封板与受审发布 |

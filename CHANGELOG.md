@@ -18,7 +18,7 @@
   - `@synodx/relay`：`/callback/wecom` 盲隧道（`GET` challenge / `POST` `template_card_event`，fail-closed `404`/`503`/`405`/`429`/`400`/`413`/`504`，零明文/零密钥）与 `/egress/wecom` 有界 LRU token 缓存及 `40014`/`42001` 同 `task_id` 幂等重试。
   - `@synodx/bridge`：`bridge vapid-keygen` CLI（`vapid-keys.json` `0o600`）、`WebPushSubscriptionCoordinator`（配对三元组绑定、跨设备 `409`、世代围栏吊销与 `404`/`410` 条件清理）、`HostOutboundBridge` 集成 `WebPushNotifier`/`WeComNotifier`/`WeComCallbackHandler`。
   - `@synodx/pwa`：`offlineState.ts` `(profileGen, connGen, refreshSeq)` 只读冻结与 7 态 `ApprovalSubmissionTracker`、正向 `resolved_help_ids` 确认、`sw.js` 敏感路由 `no-store` 与 `synodx-sw-nav/1` 校验、`webpushClient.ts` 单所有者推送协调（`synodx_remote_webpush_owner_v1`）。
-  - 验证与部署：扩展全栈/实时与 Playwright 移动端 E2E、`deploy/.env.example` 与守护进程模板三端变量对齐；真实第三方推送云（FCM/APNs/Mozilla）及在线企微 SaaS 以 hermetic loopback fixture 验证（`external_vendor_not_executed`）。
+  - 验证与部署：扩展全栈/实时与 Playwright 移动端 E2E、`deploy/.env.example` 与守护进程模板三端变量对齐；本地 loopback fixture 验证协议、密码学与跨包集成行为；真实第三方推送云（FCM/APNs/Mozilla）与在线企微 SaaS 投递在 hermetic CI 中明确标记为 `external_vendor_not_executed`。
 
 ### Changed
 
