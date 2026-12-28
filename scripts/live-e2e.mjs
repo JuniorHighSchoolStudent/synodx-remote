@@ -312,10 +312,7 @@ async function runWithManagedCleanup(runFn, cleanupTasks) {
   }
   const cleanupErrors = await disposeCleanups(cleanupTasks);
   if (hasPrimaryError) {
-    if (cleanupErrors.length > 0 && canAttachProperties(primaryError)) {
-      const existing = Array.isArray(primaryError.cleanupErrors) ? primaryError.cleanupErrors : [];
-      primaryError.cleanupErrors = [...existing, ...cleanupErrors];
-    }
+    appendCleanupErrors(primaryError, cleanupErrors);
     throw primaryError;
   }
   if (cleanupErrors.length > 0) {
@@ -328,12 +325,31 @@ function canAttachProperties(value) {
   return value !== null && (typeof value === 'object' || typeof value === 'function');
 }
 
-function attachCleanupError(err, cleanupErr) {
-  if (canAttachProperties(err)) {
-    if (!Array.isArray(err.cleanupErrors)) err.cleanupErrors = [];
-    err.cleanupErrors.push(cleanupErr);
+function safeSetErrorProperty(err, key, value) {
+  try {
+    if (canAttachProperties(err)) err[key] = value;
+  } catch {
+    // Non-extensible / frozen errors must never mask the primary error.
   }
-  return err;
+}
+
+function appendCleanupErrors(target, errors) {
+  if (!canAttachProperties(target) || !Array.isArray(errors)) return target;
+  try {
+    const safe = errors.filter((e) => e !== target);
+    if (safe.length === 0) return target;
+    if (!Array.isArray(target.cleanupErrors)) target.cleanupErrors = [];
+    target.cleanupErrors.push(...safe);
+  } catch {
+    // Non-extensible / frozen errors must never mask the primary error.
+  }
+  return target;
+}
+
+function assertNoSelfCleanupError(err) {
+  if (!canAttachProperties(err) || !Array.isArray(err.cleanupErrors)) return;
+  assert(!err.cleanupErrors.includes(err), 'error_contains_itself_in_cleanupErrors');
+  for (const item of err.cleanupErrors) assertNoSelfCleanupError(item);
 }
 
 function createSanitizedChildEnv(overrides = {}, options = {}) {
@@ -1447,18 +1463,35 @@ async function awaitSupervisorReady(proc, channel, timeoutMs = 15000) {
     return ready;
   } catch (handshakeErr) {
     const cleanupErrors = await terminateStalledSupervisor(proc);
-    if (cleanupErrors.length > 0 && canAttachProperties(handshakeErr)) {
-      handshakeErr.cleanupErrors = cleanupErrors;
-    }
+    appendCleanupErrors(handshakeErr, cleanupErrors);
     throw handshakeErr;
   }
+}
+
+async function terminateSupervisorViaChannel(channel, proc) {
+  let response = null;
+  let channelFailure = null;
+  try {
+    response = await channel.send('TERMINATE', 10000);
+  } catch (err) {
+    channelFailure = err;
+  }
+  const valid = !!response && response.terminated === true && !response.error
+    && Array.isArray(response.remaining_pids) && response.remaining_pids.length === 0;
+  if (valid) return response;
+  const fallbackErrors = await terminateStalledSupervisor(proc);
+  const err = new Error(`supervisor_terminate_channel_failed:${channelFailure?.message ?? 'invalid_response'}`);
+  safeSetErrorProperty(err, 'channelError', channelFailure);
+  appendCleanupErrors(err, fallbackErrors);
+  throw err;
 }
 
 async function spawnWindowsSupervisedTree(pythonExe, commandArgs, options) {
   const logFile = options.logFile;
   assert(typeof logFile === 'string' && logFile.length > 0, 'supervised_tree_log_file_required');
   const args = ['-B', '-u', '-c', WINDOWS_JOB_SUPERVISOR_PY, logFile, ...commandArgs];
-  const proc = spawn(pythonExe, args, {
+  const spawnProc = options.spawnProc ?? spawn;
+  const proc = spawnProc(pythonExe, args, {
     windowsHide: true,
     cwd: options.cwd,
     env: options.env ?? process.env,
@@ -1476,7 +1509,9 @@ async function spawnWindowsSupervisedTree(pythonExe, commandArgs, options) {
     },
     async terminate() {
       if (terminated) return { terminated: true, remaining_pids: [] };
-      return channel.send('TERMINATE', 10000);
+      const result = await terminateSupervisorViaChannel(channel, proc);
+      terminated = true;
+      return result;
     },
   };
 }
@@ -1503,6 +1538,14 @@ async function terminateProcessTree(tree) {
   return result;
 }
 
+function readStartupOutputSafely(tree) {
+  try {
+    return { output: tree.getOutput(), error: null };
+  } catch (diagErr) {
+    return { output: '', error: diagErr };
+  }
+}
+
 async function spawnRealCoreChild(pythonBin, childEnv, expectedProjectId, tmpProject, logFile, deps = {}) {
   const findPort = deps.findFreeLoopbackPort ?? findFreeLoopbackPort;
   const spawnTree = deps.spawnSupervisedTree ?? spawnSupervisedTree;
@@ -1521,16 +1564,17 @@ async function spawnRealCoreChild(pythonBin, childEnv, expectedProjectId, tmpPro
       return { tree, url: ready.url, body: ready.body, port: ready.port };
     } catch (err) {
       lastError = err;
-      const output = tree.getOutput();
-      if (canAttachProperties(err)) err.startupDiagnostics = output.slice(-800);
-      let teardownErr = null;
+      const { output, error: diagErr } = readStartupOutputSafely(tree);
+      safeSetErrorProperty(err, 'startupDiagnostics', output.slice(-800));
+      if (diagErr) appendCleanupErrors(err, [diagErr]);
+      let teardownFailed = false;
       try {
         await terminateTree(tree);
-      } catch (cleanupErr) {
-        teardownErr = cleanupErr;
-        attachCleanupError(err, cleanupErr);
+      } catch (teardownErr) {
+        teardownFailed = true;
+        appendCleanupErrors(err, [teardownErr]);
       }
-      if (teardownErr) throw err;
+      if (teardownFailed) throw err;
       const bindConflict = /EADDRINUSE|address already in use|WinError 10048|bind|port/i.test(output);
       const retryable = String(err?.message).startsWith('synodx_core_early_exit') && bindConflict;
       if (!retryable || attempt === maxAttempts - 1) throw err;
@@ -1813,6 +1857,53 @@ async function checkReadinessErrorPreservedNegative() {
   return true;
 }
 
+async function checkDiagnosticsFailurePreservesReadinessError() {
+  const originalErr = new Error('startup_readiness_original_failure');
+  const diagErr = new Error('getOutput_exploded');
+  let teardownCalls = 0;
+  const fakeTree = { getOutput: () => { throw diagErr; } };
+  let caught = null;
+  try {
+    await spawnRealCoreChild('python', {}, 'proj', '/tmp', '/tmp/log', {
+      findFreeLoopbackPort: async () => 45123,
+      spawnSupervisedTree: async () => fakeTree,
+      waitForCoreReady: async () => { throw originalErr; },
+      terminateProcessTree: async () => {
+        teardownCalls += 1;
+        return { terminated: true, remaining_pids: [] };
+      },
+    });
+  } catch (err) {
+    caught = err;
+  }
+  assert(teardownCalls === 1, 'diagnostics_failure_skipped_teardown');
+  assert(caught === originalErr, 'diagnostics_failure_masked_original_error');
+  assert(String(caught.stack).includes('startup_readiness_original_failure'), 'diagnostics_failure_lost_stack');
+  assert(Array.isArray(caught.cleanupErrors) && caught.cleanupErrors.includes(diagErr),
+    'diagnostics_failure_diag_err_not_captured');
+  assertNoSelfCleanupError(caught);
+  const frozenErr = Object.freeze(new Error('frozen_readiness_failure'));
+  let frozenTeardownCalls = 0;
+  const frozenDiagErr = new Error('frozen_getOutput_exploded');
+  const frozenTree = { getOutput: () => { throw frozenDiagErr; } };
+  let frozenCaught = null;
+  try {
+    await spawnRealCoreChild('python', {}, 'proj', '/tmp', '/tmp/log', {
+      findFreeLoopbackPort: async () => 45123,
+      spawnSupervisedTree: async () => frozenTree,
+      waitForCoreReady: async () => { throw frozenErr; },
+      terminateProcessTree: async () => {
+        frozenTeardownCalls += 1;
+        return { terminated: true, remaining_pids: [] };
+      },
+    });
+  } catch (err) {
+    frozenCaught = err;
+  }
+  assert(frozenTeardownCalls === 1 && frozenCaught === frozenErr, 'frozen_error_annotation_broke_teardown');
+  return true;
+}
+
 async function checkStalledHandshakeNegative(pythonBin) {
   if (spawnSync(pythonBin, ['-B', '-c', 'pass'], { stdio: 'ignore' }).status !== 0) return false;
   const proc = spawn(pythonBin, ['-B', '-u', '-c', 'import time; time.sleep(60)'], {
@@ -1964,22 +2055,27 @@ async function checkFreshPostProbeOwnershipNegative(cleanups) {
     getOutput: () => `http://127.0.0.1:${port}/?project=${projectId}\n`,
     async getTreeState() { return { pids: [421], leader_alive: true, leader_exit_code: null }; },
   };
-  let enumerations = 0;
+  let enumerateCalls = 0;
   const getListeners = () => {
-    enumerations += 1;
-    const pid = enumerations === 1 ? 421 : 999;
+    enumerateCalls += 1;
+    const pid = enumerateCalls === 1 ? 421 : 999;
     return [{ address: '127.0.0.1', family: 'ipv4', port, pid }];
   };
+  let probeCalls = 0;
   let caught = null;
   try {
     await waitForCoreReady(tree, registryPath, projectId, tmpRoot, 2000, {
       getListeningEndpointsForPort: getListeners,
-      probeCoreFeed: async () => ({ status: 200, body: { project_id: projectId } }),
+      probeCoreFeed: async () => {
+        probeCalls += 1;
+        return { status: 503, body: null };
+      },
     });
   } catch (err) {
     caught = err;
   }
-  assert(enumerations >= 2, 'post_probe_listener_not_reenumerated');
+  assert(probeCalls === 1, 'post_probe_expected_single_probe');
+  assert(enumerateCalls === 2, 'post_probe_expected_two_enumerations');
   assert(String(caught?.message ?? '').includes('core_listener_not_owned'), 'post_probe_ownership_change_failed_open');
   return true;
 }
@@ -2059,6 +2155,83 @@ async function checkSupervisorChannelMalformedJson() {
   return true;
 }
 
+const SUPERVISOR_CHANNEL_FAILURE_STUB = [
+  "process.stdout.write(JSON.stringify({event:'ready',leader_pid:process.pid})+'\\n');",
+  "process.stdin.setEncoding('utf8');",
+  "let buf='';",
+  "process.stdin.on('data', (c) => {",
+  "  buf += c; let i;",
+  "  while ((i = buf.indexOf('\\n')) >= 0) {",
+  "    const cmd = buf.slice(0, i).trim(); buf = buf.slice(i + 1);",
+  "    if (cmd === 'PIDS') process.stdout.write('corrupt-pids\\n');",
+  "  }",
+  "});",
+  "setInterval(() => {}, 1000);",
+].join('\n');
+
+async function checkSupervisorChannelTeardownFallback(logFile) {
+  let supervisorProc = null;
+  const tree = await spawnWindowsSupervisedTree(process.execPath, [], {
+    logFile,
+    spawnProc: () => {
+      supervisorProc = spawn(process.execPath, ['-e', SUPERVISOR_CHANNEL_FAILURE_STUB], {
+        windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'],
+      });
+      supervisorProc.on('error', () => {});
+      return supervisorProc;
+    },
+  });
+  let channelErr = null;
+  try {
+    await tree.getTreeState();
+  } catch (err) {
+    channelErr = err;
+  }
+  assert(String(channelErr?.message ?? '').includes('supervisor_malformed_json'),
+    'post_handshake_channel_error_not_detected');
+  let teardownErr = null;
+  try {
+    await terminateProcessTree(tree);
+  } catch (err) {
+    teardownErr = err;
+  }
+  assert(teardownErr instanceof Error, 'post_handshake_teardown_failure_missing');
+  assert(teardownErr !== channelErr, 'post_handshake_channel_error_returned_as_teardown_result');
+  assert(supervisorProc.exitCode !== null || supervisorProc.killed === true,
+    'post_handshake_supervisor_survived_teardown');
+  assert(supervisorProc.stdin.writableEnded === true, 'post_handshake_supervisor_stdin_not_closed');
+  assertNoSelfCleanupError(channelErr);
+  assertNoSelfCleanupError(teardownErr);
+  return true;
+}
+
+async function checkFalsyTeardownRejections() {
+  for (const falsy of [false, null, undefined, 0, '']) {
+    const originalError = new Error('synodx_core_early_exit:1');
+    let spawns = 0;
+    let teardowns = 0;
+    let caught = null;
+    try {
+      await spawnRealCoreChild('python', {}, 'proj', '/tmp', '/tmp/log', {
+        findFreeLoopbackPort: async () => 45123,
+        spawnSupervisedTree: async () => {
+          spawns += 1;
+          return { getOutput: () => 'EADDRINUSE address already in use' };
+        },
+        waitForCoreReady: async () => { throw originalError; },
+        terminateProcessTree: async () => { teardowns += 1; throw falsy; },
+      });
+    } catch (err) {
+      caught = err;
+    }
+    assert(caught === originalError, `falsy_teardown_original_error_lost:${String(falsy)}`);
+    assert(spawns === 1 && teardowns === 1, `falsy_teardown_retry_abort_failed:${String(falsy)}`);
+    assert(Array.isArray(caught.cleanupErrors) && caught.cleanupErrors.includes(falsy),
+      `falsy_teardown_value_missing:${String(falsy)}`);
+  }
+  return true;
+}
+
 async function checkSpawnRetryDiagnostics() {
   const teardownError = new Error('supervisor_teardown_failed');
   const readinessError = new Error('synodx_core_early_exit:1');
@@ -2080,25 +2253,34 @@ async function checkSpawnRetryDiagnostics() {
   assert(Array.isArray(caught.cleanupErrors) && caught.cleanupErrors.includes(teardownError),
     'teardown_failure_cleanup_error_missing');
   assert(typeof caught.startupDiagnostics === 'string', 'teardown_failure_diagnostics_missing');
-  let attempts = 0;
-  const finalError = new Error('synodx_core_spawn_exhausted_final');
+  const attemptErrors = [
+    new Error('synodx_core_early_exit:1'),
+    new Error('synodx_core_early_exit:2'),
+    new Error('synodx_core_early_exit:3'),
+  ];
+  const thirdOriginalError = attemptErrors[2];
+  let spawns = 0;
+  let teardowns = 0;
   let exhausted = null;
   try {
     await spawnRealCoreChild('python', {}, 'proj', '/tmp', '/tmp/log', {
       findFreeLoopbackPort: async () => 45123,
-      spawnSupervisedTree: async () => ({ getOutput: () => 'EADDRINUSE address already in use' }),
-      waitForCoreReady: async () => {
-        attempts += 1;
-        if (attempts === 3) throw finalError;
-        throw new Error(`synodx_core_early_exit:${attempts}`);
+      spawnSupervisedTree: async () => {
+        spawns += 1;
+        return { getOutput: () => 'EADDRINUSE address already in use' };
       },
-      terminateProcessTree: async () => ({ terminated: true, remaining_pids: [] }),
+      waitForCoreReady: async () => { throw attemptErrors[spawns - 1]; },
+      terminateProcessTree: async () => {
+        teardowns += 1;
+        return { terminated: true, remaining_pids: [] };
+      },
     });
   } catch (err) {
     exhausted = err;
   }
-  assert(attempts === 3 && exhausted === finalError, 'retry_exhaustion_final_error_lost');
-  assert(String(exhausted.stack).includes('synodx_core_spawn_exhausted_final'), 'retry_exhaustion_stack_lost');
+  assert(spawns === 3 && teardowns === 3, 'retry_exhaustion_attempt_count_mismatch');
+  assert(exhausted === thirdOriginalError, 'retry_exhaustion_final_error_lost');
+  assert(String(exhausted.stack).includes('synodx_core_early_exit:3'), 'retry_exhaustion_stack_lost');
   assert(typeof exhausted.startupDiagnostics === 'string', 'retry_exhaustion_diagnostics_lost');
   return true;
 }
@@ -2144,9 +2326,12 @@ async function runNegativeSelfChecks(options = {}) {
   await checkManagedCleanupFalsyRejections();
   await checkNestedCleanupErrorsAppended();
   await checkReadinessErrorPreservedNegative();
+  await checkDiagnosticsFailurePreservesReadinessError();
   await checkTerminateProcessTreeStrict();
   await checkSpawnRetryDiagnostics();
+  await checkFalsyTeardownRejections();
   await checkSupervisorChannelMalformedJson();
+  await checkSupervisorChannelTeardownFallback(path.join(tempDir, 'supervisor-channel-failure.log'));
   const pythonBin = options.pythonBin ?? process.env.SYNODX_PYTHON ?? 'python';
   await checkStalledHandshakeNegative(pythonBin);
   if (options.pythonBin) {

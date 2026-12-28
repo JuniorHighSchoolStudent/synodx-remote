@@ -980,20 +980,28 @@ def _verify_windows_job_pid_array(
                 teardown_errors.append(f"log_handle_release_failed:{exc}")
             if inject_close_error:
                 teardown_errors.append("injected_handle_close_error")
+            cleanup_errors = list(teardown_errors)
+            detail = "job_pid_check_teardown_errors: " + "; ".join(cleanup_errors)
             if primary_exc is not None:
-                if teardown_errors:
-                    detail = "job_pid_check_teardown_errors: " + "; ".join(teardown_errors)
-                    if hasattr(primary_exc, "add_note"):
-                        primary_exc.add_note(detail)
-            elif teardown_errors:
-                raise RuntimeError(
-                    f"Windows job PID array self-check cleanup failed: {teardown_errors}")
+                setattr(primary_exc, "cleanup_errors", cleanup_errors)
+                if cleanup_errors and hasattr(primary_exc, "add_note"):
+                    primary_exc.add_note(detail)
+            elif cleanup_errors:
+                err = RuntimeError(
+                    f"Windows job PID array self-check cleanup failed: {cleanup_errors}")
+                setattr(err, "cleanup_errors", cleanup_errors)
+                if hasattr(err, "add_note"):
+                    err.add_note(detail)
+                raise err
 
 
 def _verify_windows_job_pid_array_cleanup_propagation() -> None:
     """Regression check (S5-WP2-R4-REV-009): post-finally cleanup errors propagate."""
     if sys.platform != "win32":
         return
+    expected_cleanup_errors = ["injected_handle_close_error"]
+    expected_note = "job_pid_check_teardown_errors: injected_handle_close_error"
+
     success_raised = False
     try:
         _verify_windows_job_pid_array(inject_close_error=True)
@@ -1001,6 +1009,13 @@ def _verify_windows_job_pid_array_cleanup_propagation() -> None:
         success_raised = "Windows job PID array self-check cleanup failed" in str(exc)
         assert_true("injected_handle_close_error" in str(exc),
                     "job_pid_cleanup_propagation_missing_close_error_detail")
+        observed = getattr(exc, "cleanup_errors", None)
+        assert_true(observed == expected_cleanup_errors,
+                    f"job_pid_cleanup_propagation_unexpected_cleanup_errors:{observed}")
+        if hasattr(exc, "add_note"):
+            notes = getattr(exc, "__notes__", [])
+            assert_true(notes == [expected_note],
+                        f"job_pid_cleanup_propagation_unexpected_notes:{notes}")
     assert_true(success_raised, "job_pid_cleanup_propagation_success_path_not_raised")
 
     primary_raised = False
@@ -1008,9 +1023,13 @@ def _verify_windows_job_pid_array_cleanup_propagation() -> None:
         _verify_windows_job_pid_array(inject_close_error=True, inject_primary_error=True)
     except RuntimeError as exc:
         primary_raised = str(exc) == "injected_job_pid_primary"
-        notes = getattr(exc, "__notes__", [])
-        assert_true(any("injected_handle_close_error" in note for note in notes),
-                    "job_pid_cleanup_propagation_primary_missing_close_error_note")
+        observed = getattr(exc, "cleanup_errors", None)
+        assert_true(observed == expected_cleanup_errors,
+                    f"job_pid_cleanup_propagation_primary_unexpected_cleanup_errors:{observed}")
+        if hasattr(exc, "add_note"):
+            notes = getattr(exc, "__notes__", [])
+            assert_true(notes == [expected_note],
+                        f"job_pid_cleanup_propagation_primary_unexpected_notes:{notes}")
     assert_true(primary_raised, "job_pid_cleanup_propagation_primary_not_propagated")
 
 
