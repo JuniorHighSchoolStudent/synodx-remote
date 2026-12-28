@@ -1,9 +1,11 @@
 import {
   assertValidRelayWsUrl,
   channelWatermarkKey,
+  decodeRelayTicketPayloadUnsafe,
   deriveE2eeSession,
   isValidE2eeWireFrame,
   RPC_SCHEMA,
+  type DeviceRole,
   type E2eeChannelSession,
   type RpcEventEnvelope,
   type RpcRequestEnvelope,
@@ -28,16 +30,33 @@ export interface ConnectionProfile {
   clientPrivateKeyPkcs8: string;
   clientPublicKey?: string;
   keyEpoch?: number;
+  hostKeyEpoch?: number;
+  issuedTtlSec?: number;
+  role?: DeviceRole;
+  allowedProjects?: string[] | null;
+  accessRevision?: number;
   directBaseUrl: string;
   directToken: string;
 }
 
+export interface TransportIdentityKey {
+  hostId: string;
+  deviceId: string;
+  hostPublicKey: string;
+  keyEpoch: number;
+}
+
 export interface RemoteTransport {
   readonly mode: ConnectionProfile['mode'];
-  readonly capabilities?: { webPushManagement: boolean };
-  request<T = unknown>(method: 'GET' | 'POST', path: string, options?: { query?: Record<string, string>; body?: Record<string, unknown> }): Promise<{ status: number; body: T }>;
+  readonly capabilities?: { webPushManagement: boolean; remoteSession?: boolean };
+  request<T = unknown>(
+    method: 'GET' | 'POST',
+    path: string,
+    options?: { query?: Record<string, string>; body?: Record<string, unknown> },
+  ): Promise<{ status: number; body: T }>;
   onEvent(handler: (evt: RpcEventEnvelope) => void): () => void;
   onStatus(handler: (state: ConnectionStatus) => void): () => void;
+  updateRelayTicket?(nextTicket: string, expectedIdentity: TransportIdentityKey): boolean;
   close(): void;
 }
 
@@ -62,6 +81,7 @@ export interface E2eeWssTransportOptions {
   beforeSealHook?: () => Promise<void>;
   reconnectDelayMs?: number;
   rpcTimeoutMs?: number;
+  nowMs?: () => number;
 }
 
 interface PendingRequest {
@@ -71,7 +91,16 @@ interface PendingRequest {
 
 const WATERMARK_STORAGE_UNAVAILABLE_NOTE = '本地序列号存储不可用，无法安全续接会话';
 const REVOKED_STATUS: ConnectionStatus = {
-  connected: false, hostOnline: false, note: '设备已被吊销', phase: 'revoked',
+  connected: false, hostOnline: false, note: '设备已被吊销', phase: 'revoked', closeCode: 4003,
+};
+const KEY_ROTATION_STATUS: ConnectionStatus = {
+  connected: false, hostOnline: false, note: '宿主机密钥已轮换，请重新配对', phase: 'key_rotation_required', closeCode: 4004,
+};
+const REPLACED_STATUS: ConnectionStatus = {
+  connected: false, hostOnline: false, note: '连接已被其他标签页接管', phase: 'replaced', closeCode: 4001,
+};
+const TICKET_EXPIRED_STATUS: ConnectionStatus = {
+  connected: false, hostOnline: false, note: '中继凭证已过期，请重新配对', phase: 'ticket_expired',
 };
 const inProcessChannelLocks = new Map<string, Promise<void>>();
 
@@ -94,7 +123,7 @@ async function withInProcessChannelLock<T>(key: string, fn: () => Promise<T>): P
 
 export class DirectHttpTransport implements RemoteTransport {
   readonly mode = 'direct_http' as const;
-  readonly capabilities = { webPushManagement: false } as const;
+  readonly capabilities = { webPushManagement: false, remoteSession: false } as const;
   private readonly baseUrl: string;
   private readonly token: string;
 
@@ -154,20 +183,24 @@ export class DirectHttpTransport implements RemoteTransport {
   }
 }
 
+type TerminalState = null | 'revoked' | 'key_rotation_required' | 'replaced' | 'ticket_expired';
+
 export class E2eeWssTransport implements RemoteTransport {
   readonly mode = 'relay_e2ee' as const;
-  readonly capabilities = { webPushManagement: true } as const;
+  readonly capabilities = { webPushManagement: true, remoteSession: true } as const;
   private readonly profile: ConnectionProfile;
   private readonly options: E2eeWssTransportOptions;
   private readonly storage?: StorageLike;
   private readonly channelKey: string;
   private readonly lockName: string;
   private readonly wsFactory?: (url: string) => WebSocketLike;
+  private readonly nowMs: () => number;
+  private currentRelayTicket: string;
   private session: E2eeChannelSession | null = null;
   private ws: WebSocketLike | null = null;
   private relayUrl = '';
   private closed = false;
-  private revoked = false;
+  private terminalState: TerminalState = null;
   private initPromise: Promise<void> | null = null;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private reqCounter = 0;
@@ -180,6 +213,8 @@ export class E2eeWssTransport implements RemoteTransport {
     this.options = options;
     this.storage = options.storage;
     this.wsFactory = options.wsFactory;
+    this.nowMs = options.nowMs ?? (() => Date.now());
+    this.currentRelayTicket = profile.relayTicket;
     this.channelKey = channelWatermarkKey({
       hostId: profile.hostId,
       hostPublicKey: profile.hostPublicKey,
@@ -195,13 +230,38 @@ export class E2eeWssTransport implements RemoteTransport {
     return this.initAndConnect();
   }
 
+  updateRelayTicket(nextTicket: string, expectedIdentity: TransportIdentityKey): boolean {
+    if (this.closed || this.terminalState !== null || typeof nextTicket !== 'string' || !nextTicket) {
+      return false;
+    }
+    const epoch = this.profile.keyEpoch ?? 1;
+    if (
+      expectedIdentity.hostId !== this.profile.hostId
+      || expectedIdentity.deviceId !== this.profile.deviceId
+      || expectedIdentity.hostPublicKey !== this.profile.hostPublicKey
+      || expectedIdentity.keyEpoch !== epoch
+    ) {
+      return false;
+    }
+    this.currentRelayTicket = nextTicket;
+    return true;
+  }
+
+  private statusForTerminal(kind: Exclude<TerminalState, null>): ConnectionStatus {
+    if (kind === 'revoked') return REVOKED_STATUS;
+    if (kind === 'key_rotation_required') return KEY_ROTATION_STATUS;
+    if (kind === 'replaced') return REPLACED_STATUS;
+    return TICKET_EXPIRED_STATUS;
+  }
+
   private emitStatus(state: ConnectionStatus): void {
-    const next = this.revoked ? REVOKED_STATUS : state;
+    const next = this.terminalState ? this.statusForTerminal(this.terminalState) : state;
     for (const fn of this.statusListeners) fn(next);
   }
 
-  private markRevoked(): void {
-    this.revoked = true;
+  private enterTerminalState(kind: Exclude<TerminalState, null>): void {
+    if (this.terminalState === 'revoked') return;
+    this.terminalState = kind;
     if (this.reconnectTimer !== null) {
       globalThis.clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
@@ -219,23 +279,28 @@ export class E2eeWssTransport implements RemoteTransport {
         // Ignore close errors.
       }
     }
-    this.emitStatus(REVOKED_STATUS);
+    const errCode = kind === 'revoked' ? 'relay_revoked'
+      : kind === 'key_rotation_required' ? 'key_rotation_required'
+        : kind === 'replaced' ? 'relay_replaced' : 'ticket_expired';
+    for (const [reqId, waiter] of this.pending) {
+      this.pending.delete(reqId);
+      waiter.reject(new Error(errCode));
+    }
+    this.emitStatus(this.statusForTerminal(kind));
   }
 
   private safeErrorLabel(err: unknown): string {
     let label = 'unknown_error';
     if (err && typeof err === 'object') {
       const code = (err as { code?: unknown }).code;
-      if (typeof code === 'string' && code.length > 0) {
-        label = code;
-      } else if (err instanceof Error && err.message) {
-        label = err.message;
-      }
+      if (typeof code === 'string' && code.length > 0) label = code;
+      else if (err instanceof Error && err.message) label = err.message;
     } else if (typeof err === 'string' && err.length > 0) {
       label = err;
     }
-    const ticket = this.profile.relayTicket;
-    if (ticket) label = label.split(ticket).join('[redacted]');
+    for (const secret of [this.profile.relayTicket, this.currentRelayTicket]) {
+      if (secret) label = label.split(secret).join('[redacted]');
+    }
     return label;
   }
 
@@ -254,7 +319,7 @@ export class E2eeWssTransport implements RemoteTransport {
   }
 
   private async doInitAndConnect(): Promise<void> {
-    if (this.closed || this.revoked) return;
+    if (this.closed || this.terminalState !== null) return;
     this.emitStatus({ connected: false, hostOnline: false, note: '正在建立 E2EE 连接…', phase: 'connecting' });
     const relayUrl = assertValidRelayWsUrl(this.profile.relayWsUrl);
     this.relayUrl = relayUrl;
@@ -269,7 +334,7 @@ export class E2eeWssTransport implements RemoteTransport {
       initialSendSeq: sendSeq,
       initialLastRecvSeq: lastRecvSeq,
     });
-    if (this.closed || this.revoked) return;
+    if (this.closed || this.terminalState !== null) return;
     this.session = session;
     this.connectSocket();
   }
@@ -285,11 +350,11 @@ export class E2eeWssTransport implements RemoteTransport {
   }
 
   private scheduleReconnect(): void {
-    if (this.closed || this.revoked || this.reconnectTimer !== null) return;
+    if (this.closed || this.terminalState !== null || this.reconnectTimer !== null) return;
     const delay = this.options.reconnectDelayMs ?? 2000;
     this.reconnectTimer = globalThis.setTimeout(() => {
       this.reconnectTimer = null;
-      if (this.closed || this.revoked || !this.session) return;
+      if (this.closed || this.terminalState !== null || !this.session) return;
       try {
         this.connectSocket();
       } catch (err) {
@@ -300,8 +365,48 @@ export class E2eeWssTransport implements RemoteTransport {
     }, delay);
   }
 
+  private isCurrentTicketExpired(): boolean {
+    const decoded = decodeRelayTicketPayloadUnsafe(this.currentRelayTicket);
+    if (!decoded) return false;
+    return decoded.exp <= Math.floor(this.nowMs() / 1000);
+  }
+
+  private handleSocketClose(ws: WebSocketLike, ev: { code?: number; reason?: string } | undefined): void {
+    if (this.ws === ws) this.ws = null;
+    const code = typeof ev?.code === 'number' ? ev.code : undefined;
+    const reason = typeof ev?.reason === 'string' ? ev.reason : '';
+    if (code === 4003 || this.terminalState === 'revoked') {
+      this.enterTerminalState('revoked');
+      return;
+    }
+    if (code === 4004 || this.terminalState === 'key_rotation_required') {
+      this.enterTerminalState('key_rotation_required');
+      return;
+    }
+    if (code === 4001) {
+      this.enterTerminalState('replaced');
+      return;
+    }
+    if (reason.includes('ticket_expired') || this.isCurrentTicketExpired()) {
+      this.enterTerminalState('ticket_expired');
+      return;
+    }
+    this.emitStatus({
+      connected: false,
+      hostOnline: false,
+      note: '连接中断，正在重连…',
+      phase: 'disconnected',
+      ...(code !== undefined ? { closeCode: code } : {}),
+    });
+    if (!this.closed) this.scheduleReconnect();
+  }
+
   private connectSocket(): void {
-    if (this.closed || this.revoked || !this.session) return;
+    if (this.closed || this.terminalState !== null || !this.session) return;
+    if (this.isCurrentTicketExpired()) {
+      this.enterTerminalState('ticket_expired');
+      return;
+    }
     this.emitStatus({ connected: false, hostOnline: false, note: '正在连接中继…', phase: 'connecting' });
     const stored = loadChannelWatermarks(this.channelKey, this.storage);
     this.session.syncWatermarks(stored.sendSeq, stored.lastRecvSeq);
@@ -310,7 +415,7 @@ export class E2eeWssTransport implements RemoteTransport {
     url.searchParams.set('host_id', this.profile.hostId);
     url.searchParams.set('device_id', this.profile.deviceId);
     url.searchParams.set('after_seq', String(this.session.currentLastRecvSeq));
-    url.searchParams.set('ticket', this.profile.relayTicket);
+    url.searchParams.set('ticket', this.currentRelayTicket);
     let ws: WebSocketLike;
     try {
       ws = this.wsFactory
@@ -326,51 +431,24 @@ export class E2eeWssTransport implements RemoteTransport {
       return;
     }
     this.ws = ws;
-    ws.onmessage = (ev) => {
-      void this.handleMessage(String(ev.data)).catch(() => undefined);
-    };
-    ws.onclose = (ev) => {
-      if (this.ws === ws) this.ws = null;
-      const code = typeof ev?.code === 'number' ? ev.code : undefined;
-      if (code === 4003 || this.revoked) {
-        this.markRevoked();
-        return;
-      }
-      this.emitStatus({
-        connected: false,
-        hostOnline: false,
-        note: '连接中断，正在重连…',
-        phase: 'disconnected',
-      });
-      if (!this.closed) this.scheduleReconnect();
-    };
+    ws.onmessage = (ev) => { void this.handleMessage(String(ev.data)).catch(() => undefined); };
+    ws.onclose = (ev) => this.handleSocketClose(ws, ev);
     ws.onerror = () => {
-      // Keep error handling generic so relay tickets can never leak into status notes.
-      if (this.revoked) return;
+      if (this.terminalState !== null) return;
       this.emitStatus({ connected: false, hostOnline: false, note: '连接异常，正在重连…', phase: 'disconnected' });
     };
-    ws.onopen = () => {
-      // Relay sends a welcome control frame once the socket is open.
-    };
+    ws.onopen = () => undefined;
   }
 
-  private async handleMessage(raw: string): Promise<void> {
-    if (this.closed || this.revoked) return;
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(raw);
-    } catch {
-      return;
-    }
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return;
-    const record = parsed as Record<string, unknown>;
+  private handleControlFrame(record: Record<string, unknown>): boolean {
     if (record.type === 'revoke_channel') {
-      this.markRevoked();
-      return;
+      const nextKind = record.reason === 'key_rotation_required' ? 'key_rotation_required' : 'revoked';
+      this.enterTerminalState(nextKind);
+      return true;
     }
     if (record.type === 'welcome') {
       this.emitStatus({ connected: true, hostOnline: Boolean(record.host_online), note: 'E2EE WSS 已连接', phase: 'connected' });
-      return;
+      return true;
     }
     if (record.type === 'presence') {
       this.emitStatus({
@@ -379,8 +457,21 @@ export class E2eeWssTransport implements RemoteTransport {
         note: record.online ? '宿主机在线' : '宿主机离线',
         phase: 'connected',
       });
+      return true;
+    }
+    return false;
+  }
+
+  private async handleMessage(raw: string): Promise<void> {
+    if (this.closed || this.terminalState !== null) return;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
       return;
     }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return;
+    if (this.handleControlFrame(parsed as Record<string, unknown>)) return;
     if (!this.session || !isValidE2eeWireFrame(parsed)) return;
     const frame = parsed;
     let plain: RpcResponseEnvelope | RpcEventEnvelope | null = null;
@@ -398,7 +489,6 @@ export class E2eeWssTransport implements RemoteTransport {
       if (err instanceof WatermarkStorageError) {
         this.emitStatus({ connected: false, hostOnline: false, note: WATERMARK_STORAGE_UNAVAILABLE_NOTE });
       }
-      // Replayed, tampered, or stale frames are ignored without crashing the transport.
       return;
     }
     if (!plain) return;
@@ -438,8 +528,8 @@ export class E2eeWssTransport implements RemoteTransport {
     });
     try {
       await this.withChannelLock(async () => {
-        if (this.closed || this.revoked || !this.session || !this.ws || this.ws.readyState !== 1) {
-          throw new Error(this.revoked ? 'relay_revoked' : 'relay_not_connected');
+        if (this.closed || this.terminalState !== null || !this.session || !this.ws || this.ws.readyState !== 1) {
+          throw new Error(this.terminalState === 'revoked' ? 'relay_revoked' : 'relay_not_connected');
         }
         const session = this.session;
         const ws = this.ws;
@@ -447,8 +537,8 @@ export class E2eeWssTransport implements RemoteTransport {
         session.syncWatermarks(nextSeq - 1);
         if (this.options.beforeSealHook) await this.options.beforeSealHook();
         const sealed = await session.seal(rpc);
-        if (this.closed || this.revoked || this.ws !== ws || ws.readyState !== 1) {
-          throw new Error(this.revoked ? 'relay_revoked' : 'relay_not_connected');
+        if (this.closed || this.terminalState !== null || this.ws !== ws || ws.readyState !== 1) {
+          throw new Error(this.terminalState === 'revoked' ? 'relay_revoked' : 'relay_not_connected');
         }
         const timeoutMs = this.options.rpcTimeoutMs ?? 15_000;
         const timer = globalThis.setTimeout(() => {
@@ -490,7 +580,7 @@ export class E2eeWssTransport implements RemoteTransport {
 
   onStatus(handler: (state: ConnectionStatus) => void): () => void {
     this.statusListeners.add(handler);
-    if (this.revoked) handler(REVOKED_STATUS);
+    if (this.terminalState !== null) handler(this.statusForTerminal(this.terminalState));
     return () => this.statusListeners.delete(handler);
   }
 

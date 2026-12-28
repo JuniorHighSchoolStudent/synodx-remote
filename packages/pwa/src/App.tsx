@@ -1,10 +1,16 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   parsePairingInput,
+  REMOTE_SESSION_PATH,
+  REMOTE_TICKET_RENEW_PATH,
   WEBPUSH_UNSUBSCRIBE_PATH,
+  type AccessUpdatedEventPayload,
+  type DeviceRole,
   type ExportedX25519KeyPair,
   type MobileApprovalItem,
   type MobileFeedSnapshot,
+  type RemoteSessionInfoResponse,
+  type RemoteTicketRenewResponse,
 } from '@synodx/protocol';
 import { VoiceBar } from './components/VoiceBar.js';
 import {
@@ -29,11 +35,15 @@ import {
   HOST_BOOK_STORAGE_KEY,
   HostBookStorageError,
   clearHostProfileBookLocked,
+  importPairingBundleWithContinuity,
   loadHostProfileBook,
+  mergeRenewedTicketLocked,
   removeHostProfileLocked,
   switchActiveHostLocked,
+  transportIdentityOf,
   upsertHostProfileLocked,
   type HostProfileBook,
+  type ImportPairingContinuityResult,
   type SavedHostEntry,
 } from './lib/hostProfiles.js';
 import {
@@ -43,14 +53,17 @@ import {
 } from './lib/deepLink.js';
 import {
   consumePairingHash,
-  importPairingBundle,
   type ConsumePairingHashResult,
 } from './lib/pairingImport.js';
 import {
   buildApprovalRequest,
+  computeEffectiveVisibleProjects,
   createAutoRefreshTracker,
   createProfileGenerationGuard,
+  extractVisibleProjectIds,
+  isAccessUpdatedEvent,
   runGuardedFeedRefresh,
+  selectRestrictedActiveProject,
   type ConnectionStatus,
   type ProfileGenerationGuard,
 } from './lib/feedState.js';
@@ -87,6 +100,27 @@ import {
   type LockManagerLike,
   type RemoteTransport,
 } from './lib/transport.js';
+import {
+  createTabLeadershipController,
+  leaderLockNameForProfile,
+  resolveNavigatorWebLocks,
+  type TabLeadershipController,
+  type TabLeadershipState,
+  type WebLockManagerLike,
+} from './lib/tabLeadership.js';
+import {
+  accessFenceKey,
+  createAccessFenceCoordinator,
+  isTerminalAccessFence,
+  type AccessFenceCoordinator,
+  type AccessFenceEntry,
+  type BroadcastChannelFactory,
+} from './lib/accessFence.js';
+import {
+  createTicketRenewalScheduler,
+  type TicketRenewalScheduler,
+  type TicketRenewAttemptResult,
+} from './lib/ticketRenewal.js';
 
 export type Tab = 'feed' | 'approvals' | 'connect';
 
@@ -109,7 +143,12 @@ export interface WindowLike {
     origin?: string;
   };
   history?: { replaceState?: (data: unknown, title: string, url?: string) => void };
-  navigator?: { onLine?: boolean };
+  navigator?: { onLine?: boolean; locks?: unknown };
+  document?: {
+    visibilityState?: string;
+    addEventListener?: (type: string, listener: (event: WindowStorageEventLike) => void) => void;
+    removeEventListener?: (type: string, listener: (event: WindowStorageEventLike) => void) => void;
+  };
   addEventListener?: (type: string, listener: (event: WindowStorageEventLike) => void) => void;
   removeEventListener?: (type: string, listener: (event: WindowStorageEventLike) => void) => void;
 }
@@ -1033,23 +1072,31 @@ interface FreezeGuardedRefreshArgs {
   transport: RemoteTransport;
   profileGenGuard: ProfileGenerationGuard;
   profileGen: number;
+  authGenGuard?: ProfileGenerationGuard;
   refreshGen: RefreshGenerationGuard;
   profile: ConnectionProfile | null;
   activeProjectId: string | null;
   onApply: (body: MobileFeedSnapshot) => void;
   onClear: () => void;
   onNotice: (notice: string) => void;
+  onForbidden403?: (body: unknown) => void;
   onSettled: (token: RefreshGenerationToken, ok: boolean, feed: MobileFeedSnapshot | null) => void;
 }
 
 async function executeFreezeGuardedFeedRefresh(args: FreezeGuardedRefreshArgs): Promise<boolean> {
   const token = args.refreshGen.beginRefresh();
+  const capturedAuthGen = args.authGenGuard?.current() ?? 0;
   const isCurrent = () => args.refreshGen.isCurrent(token)
-    && args.profileGenGuard.isCurrent(args.profileGen);
+    && args.profileGenGuard.isCurrent(args.profileGen)
+    && (!args.authGenGuard || args.authGenGuard.isCurrent(capturedAuthGen));
   let appliedFeed: MobileFeedSnapshot | null = null;
   try {
     const res = await args.transport.request<unknown>('GET', '/api/v1/mobile/feed', projectQueryFor(args.activeProjectId));
     if (!isCurrent()) return false;
+    if (res.status === 403 && args.onForbidden403) {
+      args.onForbidden403(res.body);
+      return false;
+    }
     if (res.status !== 200 || !res.body) {
       args.onNotice('拉取进度失败');
       return false;
@@ -1202,6 +1249,7 @@ interface TrackedDecisionArgs {
   active: RemoteTransport;
   capturedGen: number;
   guard: ProfileGenerationGuard;
+  authGenGuard?: ProfileGenerationGuard;
   tracker: ApprovalSubmissionTracker;
   entryId: string | null;
   bumpTracker: () => void;
@@ -1210,10 +1258,14 @@ interface TrackedDecisionArgs {
   feed: MobileFeedSnapshot;
   activeProjectId: string | null;
   onNotice: (text: string) => void;
+  onForbidden403?: (body: unknown) => void;
   onRefresh: () => Promise<boolean>;
 }
 
 async function submitTrackedDecision(args: TrackedDecisionArgs): Promise<boolean> {
+  const capturedAuthGen = args.authGenGuard?.current() ?? 0;
+  const stillAuthorized = () => args.guard.isCurrent(args.capturedGen)
+    && (!args.authGenGuard || args.authGenGuard.isCurrent(capturedAuthGen));
   const begun = args.tracker.beginSubmit({
     entryId: args.entryId ?? '',
     hostId: args.feed.host_id,
@@ -1233,7 +1285,23 @@ async function submitTrackedDecision(args: TrackedDecisionArgs): Promise<boolean
   args.bumpTracker();
   try {
     const res = await args.active.request(req.method, req.path, decisionRequestOptions(args.activeProjectId, req.body));
-    if (!args.guard.isCurrent(args.capturedGen)) return false;
+    if (!stillAuthorized()) {
+      if (res.status >= 200 && res.status < 300) {
+        args.tracker.recordResult(begun.key, { ok: true, status: res.status, body: res.body });
+      } else if (res.status === 403) {
+        args.tracker.abandonSubmitting(begun.key);
+      } else {
+        args.tracker.recordResult(begun.key, { ok: false, error: new Error(`http_${res.status}`) });
+      }
+      args.bumpTracker();
+      return false;
+    }
+    if (res.status === 403 && args.onForbidden403) {
+      args.tracker.abandonSubmitting(begun.key);
+      args.bumpTracker();
+      args.onForbidden403(res.body);
+      return false;
+    }
     const snap = args.tracker.recordResult(begun.key, { ok: true, status: res.status, body: res.body });
     args.bumpTracker();
     if (res.status === 200) {
@@ -1242,9 +1310,9 @@ async function submitTrackedDecision(args: TrackedDecisionArgs): Promise<boolean
     if (snap.needsAutoRefresh) void args.onRefresh();
     return res.status === 200;
   } catch (err) {
-    if (args.guard.isCurrent(args.capturedGen)) {
-      const snap = args.tracker.recordResult(begun.key, { ok: false, error: err });
-      args.bumpTracker();
+    const snap = args.tracker.recordResult(begun.key, { ok: false, error: err });
+    args.bumpTracker();
+    if (stillAuthorized()) {
       args.onNotice(snap.notice ?? (err instanceof Error ? err.message : '审批失败'));
       if (snap.needsAutoRefresh) void args.onRefresh();
     }
@@ -1514,6 +1582,166 @@ function AmbiguousHostPicker({ ambiguous, onPick }: {
   );
 }
 
+function LeadershipBanners({
+  leadership,
+  onManualTakeover,
+}: {
+  leadership: TabLeadershipState | null;
+  onManualTakeover: () => void;
+}) {
+  if (!leadership) return null;
+  const showAdvisory = leadership.mode === 'lockless_single_tab_only' && Boolean(leadership.advisoryBanner);
+  const showStandby = leadership.role === 'standby_other_tab';
+  if (!showAdvisory && !showStandby) return null;
+  return (
+    <>
+      {showAdvisory && (
+        <div
+          className="card advisory-banner"
+          data-leadership-mode="lockless_single_tab_only"
+          style={{ borderColor: 'var(--warn)', padding: '8px 12px', fontSize: 12 }}
+        >
+          {leadership.advisoryBanner}
+        </div>
+      )}
+      {showStandby && (
+        <div
+          className="card standby-banner"
+          data-standby-reason={leadership.standbyReason ?? ''}
+          style={{ borderColor: 'var(--warn)', padding: '8px 12px', fontSize: 13, display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}
+        >
+          <span>
+            {leadership.standbyReason === 'ws_replaced_4001'
+              ? '连接已被其他标签页接管（4001），当前处于只读待机状态'
+              : '其他标签页正在保持连接，当前标签页处于只读待机状态'}
+          </span>
+          {leadership.standbyReason === 'ws_replaced_4001' && (
+            <button className="btn btn-primary" onClick={onManualTakeover}>接管连接</button>
+          )}
+        </div>
+      )}
+    </>
+  );
+}
+
+interface AccessGuidanceProps {
+  fenceStorageError: boolean;
+  activeFence: AccessFenceEntry | null;
+  connState: ConnectionStatus;
+  allowedProjects: string[] | null;
+  effectiveVisibleProjects: string[];
+  projectsReconciling: boolean;
+  emptyIntersection: boolean;
+  pendingManualProjectSwitch: boolean;
+  pendingRetirementEntries: SavedHostEntry[];
+  onGoConnect: () => void;
+  onRetryProjects: () => void;
+  onSelectProject: (projectId: string) => void;
+  onConfirmRetireHost: (entryId: string) => void;
+  onDismissRetireHost: () => void;
+  onBeforeVoiceWrite?: (kind: 'voice_intake' | 'voice_transcribe', projectId: string) => Promise<boolean>;
+}
+
+function AccessGuidanceBanners(props: AccessGuidanceProps) {
+  const showRotation4004 = props.activeFence?.kind === 'key_rotation_required'
+    || props.connState.phase === 'key_rotation_required';
+  const showProjectsReconciling = props.allowedProjects !== null && props.projectsReconciling;
+  const showEmptyIntersection = props.allowedProjects !== null && !props.projectsReconciling && props.emptyIntersection;
+  const showManualSwitch = props.allowedProjects !== null
+    && !props.projectsReconciling
+    && !props.emptyIntersection
+    && props.pendingManualProjectSwitch
+    && props.effectiveVisibleProjects.length > 0;
+  return (
+    <>
+      {props.fenceStorageError && (
+        <div className="card fence-warning" data-fence-storage-error="true" style={{ borderColor: 'var(--danger)', padding: '8px 12px', fontSize: 12 }}>
+          本地权限隔离存储不可用，已启用内存只读保护
+        </div>
+      )}
+      {showRotation4004 && (
+        <div className="card rotation-banner" data-rotation-required="true" style={{ borderColor: 'var(--warn)', padding: '8px 12px', fontSize: 13, display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+          <span>宿主机密钥已轮换（4004），当前会话已终止，请重新导入配对链接</span>
+          <button className="btn btn-primary" onClick={props.onGoConnect}>前往重新配对</button>
+        </div>
+      )}
+      {showProjectsReconciling && (
+        <div className="card project-reconciling-banner" data-projects-reconciling="true" style={{ borderColor: 'var(--accent)', padding: '8px 12px', fontSize: 13 }}>
+          正在同步授权项目列表…
+        </div>
+      )}
+      {showEmptyIntersection && (
+        <div className="card project-recovery-banner" data-empty-intersection="true" style={{ borderColor: 'var(--warn)', padding: '8px 12px', fontSize: 13, display: 'flex', flexDirection: 'column', gap: 8 }}>
+          <div>当前无可用授权项目（宿主机未注册或无可见项目），请检查宿主机项目配置或联系管理员</div>
+          <div>
+            <button className="btn" onClick={props.onRetryProjects}>重新拉取项目列表</button>
+          </div>
+        </div>
+      )}
+      {showManualSwitch && (
+        <div className="card project-switch-banner" data-project-removed="true" style={{ borderColor: 'var(--warn)', padding: '8px 12px', fontSize: 13, display: 'flex', flexDirection: 'column', gap: 8 }}>
+          <div>当前项目权限已移除，已清空屏幕并冻结写操作，请手动切换至其他授权项目：</div>
+          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+            {props.effectiveVisibleProjects.map((pid) => (
+              <button key={pid} className="btn" onClick={() => props.onSelectProject(pid)}>{pid}</button>
+            ))}
+          </div>
+        </div>
+      )}
+      {props.pendingRetirementEntries.length > 0 && (
+        <div className="card retirement-banner" data-pending-retirement="true" style={{ borderColor: 'var(--warn)', padding: '8px 12px', fontSize: 13, display: 'flex', flexDirection: 'column', gap: 8 }}>
+          <div>检测到无轮换证明的新主机配对（全新恢复），已保留旧主机记录与权限隔离，请确认是否替换/移除旧主机：</div>
+          {props.pendingRetirementEntries.map((entry) => (
+            <div key={entry.id} style={{ display: 'flex', gap: 8, alignItems: 'center', justifyContent: 'space-between' }}>
+              <span style={{ fontSize: 12 }}>
+                {entry.label} ({entry.profile.hostId} · {(entry.profile.hostPublicKey || '').slice(0, 8)})
+              </span>
+              <button className="btn btn-danger" onClick={() => props.onConfirmRetireHost(entry.id)}>
+                确认替换/移除旧主机
+              </button>
+            </div>
+          ))}
+          <div>
+            <button className="btn" onClick={props.onDismissRetireHost}>暂不移除</button>
+          </div>
+        </div>
+      )}
+    </>
+  );
+}
+
+function RestrictedProjectSwitcher({
+  allowedProjects,
+  effectiveVisibleProjects,
+  projectsReconciling,
+  activeProjectId,
+  onSelectProject,
+}: {
+  allowedProjects: string[] | null;
+  effectiveVisibleProjects: string[];
+  projectsReconciling: boolean;
+  activeProjectId: string | null;
+  onSelectProject: (projectId: string) => void;
+}) {
+  if (allowedProjects === null || projectsReconciling || effectiveVisibleProjects.length === 0) return null;
+  return (
+    <select
+      className="input"
+      aria-label="切换项目"
+      value={activeProjectId ?? ''}
+      style={{ maxWidth: 140, fontSize: 12 }}
+      onChange={(e) => {
+        if (e.target.value) onSelectProject(e.target.value);
+      }}
+    >
+      {!activeProjectId && <option value="">选择授权项目</option>}
+      {effectiveVisibleProjects.map((pid) => (
+        <option key={pid} value={pid}>{pid}</option>
+      ))}
+    </select>
+  );
+}
+
 interface AppViewProps {
   tab: Tab;
   setTab: (tab: Tab) => void;
@@ -1548,10 +1776,139 @@ interface AppViewProps {
   webPushDisabled: boolean;
   webPushHint: string | null;
   onToggleWebPush: () => void;
+  sessionRole: DeviceRole | null;
+  leadershipState: TabLeadershipState | null;
+  onManualTakeover: () => void;
+  fenceStorageError: boolean;
+  activeFence: AccessFenceEntry | null;
+  allowedProjects: string[] | null;
+  effectiveVisibleProjects: string[];
+  projectsReconciling: boolean;
+  activeProjectId: string | null;
+  emptyIntersection: boolean;
+  pendingManualProjectSwitch: boolean;
+  pendingRetirementEntries: SavedHostEntry[];
+  authResetKey: number;
+  onRetryProjects: () => void;
+  onSelectProject: (projectId: string) => void;
+  onConfirmRetireHost: (entryId: string) => void;
+  onDismissRetireHost: () => void;
+  onBeforeVoiceWrite?: (kind: 'voice_intake' | 'voice_transcribe', projectId: string) => Promise<boolean>;
+}
+
+function TopbarHeader(props: {
+  title: string;
+  hostBook: HostProfileBook;
+  onSwitchHost: (entryId: string) => void;
+  allowedProjects: string[] | null;
+  effectiveVisibleProjects: string[];
+  projectsReconciling: boolean;
+  activeProjectId: string | null;
+  onSelectProject: (projectId: string) => void;
+  sessionRole: DeviceRole | null;
+  connState: ConnectionStatus;
+}) {
+  return (
+    <header className="topbar">
+      <div>
+        <strong style={{ fontSize: 16 }}>SynodX Remote</strong>
+        <div style={{ fontSize: 11, color: 'var(--muted)' }}>{props.title}</div>
+      </div>
+      <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+        <TopbarHostSwitcher hosts={props.hostBook.hosts} activeId={props.hostBook.activeId} onSwitch={props.onSwitchHost} />
+        <RestrictedProjectSwitcher
+          allowedProjects={props.allowedProjects}
+          effectiveVisibleProjects={props.effectiveVisibleProjects}
+          projectsReconciling={props.projectsReconciling}
+          activeProjectId={props.activeProjectId}
+          onSelectProject={props.onSelectProject}
+        />
+        {props.sessionRole === 'viewer' && (
+          <span className="badge" data-role="viewer">访客只读 (viewer)</span>
+        )}
+        <span className="badge">
+          <span style={{ color: props.connState.connected && props.connState.hostOnline ? 'var(--success)' : 'var(--warn)' }}>●</span>
+          {props.connState.note}
+        </span>
+      </div>
+    </header>
+  );
+}
+
+function AppMainContent(props: AppViewProps) {
+  const { tab, setTab, connState, notice, feed, approvalsCount } = props;
+  return (
+    <main style={{ padding: 14, display: 'flex', flexDirection: 'column', gap: 12 }}>
+      {notice && (
+        <div className="card" style={{ borderColor: 'var(--accent)', padding: '8px 12px', fontSize: 13 }}>
+          {notice}
+        </div>
+      )}
+      <LeadershipBanners leadership={props.leadershipState} onManualTakeover={props.onManualTakeover} />
+      <AccessGuidanceBanners
+        fenceStorageError={props.fenceStorageError}
+        activeFence={props.activeFence}
+        connState={connState}
+        allowedProjects={props.allowedProjects}
+        effectiveVisibleProjects={props.effectiveVisibleProjects}
+        projectsReconciling={props.projectsReconciling}
+        emptyIntersection={props.emptyIntersection}
+        pendingManualProjectSwitch={props.pendingManualProjectSwitch}
+        pendingRetirementEntries={props.pendingRetirementEntries}
+        onGoConnect={() => setTab('connect')}
+        onRetryProjects={props.onRetryProjects}
+        onSelectProject={props.onSelectProject}
+        onConfirmRetireHost={props.onConfirmRetireHost}
+        onDismissRetireHost={props.onDismissRetireHost}
+      />
+      {props.writeFreeze.banner && (
+        <div role="status" className="freeze-banner" data-freeze-reason={props.writeFreeze.reason}>
+          {props.writeFreeze.banner}
+        </div>
+      )}
+      {props.ambiguousDeepLink && (
+        <AmbiguousHostPicker ambiguous={props.ambiguousDeepLink} onPick={props.onPickAmbiguousHost} />
+      )}
+      {tab === 'feed' && (
+        <FeedPanel feed={feed} approvalsCount={approvalsCount} onRefresh={props.onRefresh} />
+      )}
+      {tab === 'approvals' && !props.ambiguousDeepLink && (
+        <ApprovalsPanel
+          approvals={feed?.pending_approvals ?? []}
+          highlightedApprovalId={props.highlightedApprovalId}
+          onDecision={props.onDecision}
+          isDecisionDisabled={props.isDecisionDisabled}
+        />
+      )}
+      {tab === 'connect' && (
+        <ConnectPanel
+          draft={props.draft}
+          deviceKey={props.deviceKey}
+          savedHosts={props.hostBook.hosts}
+          activeHostId={props.localActiveEntryId}
+          onDraftChange={props.onDraftChange}
+          onApply={props.onApply}
+          onImportPairing={props.onImportPairing}
+          onCopyPublicKey={props.onCopyPublicKey}
+          onResetKeys={props.onResetKeys}
+          onSwitchHost={props.onSwitchHost}
+          onRemoveHost={props.onRemoveHost}
+          onAddHost={props.onAddHost}
+          webPushEnabled={props.webPushEnabled}
+          webPushDisabled={props.webPushDisabled}
+          webPushHint={props.webPushHint}
+          onToggleWebPush={props.onToggleWebPush}
+        />
+      )}
+    </main>
+  );
 }
 
 function AppView(props: AppViewProps) {
-  const { tab, setTab, title, connState, notice, feed, approvalsCount } = props;
+  const { tab, setTab, title, connState, feed, approvalsCount } = props;
+  const voiceProjectId = props.allowedProjects !== null
+    ? (props.activeProjectId ?? '')
+    : (feed?.project_id ?? props.activeProjectId ?? 'default');
   return (
     <div
       className="app-shell"
@@ -1559,71 +1916,31 @@ function AppView(props: AppViewProps) {
       data-missing-host-id={props.missingHostId ?? ''}
       data-write-frozen={props.writeFreeze.frozen ? 'true' : 'false'}
       data-feed-stale={props.writeFreeze.stale ? 'true' : 'false'}
+      data-session-role={props.sessionRole ?? ''}
+      data-leadership-role={props.leadershipState?.role ?? ''}
     >
-      <header className="topbar">
-        <div>
-          <strong style={{ fontSize: 16 }}>SynodX Remote</strong>
-          <div style={{ fontSize: 11, color: 'var(--muted)' }}>{title}</div>
-        </div>
-        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-          <TopbarHostSwitcher hosts={props.hostBook.hosts} activeId={props.hostBook.activeId} onSwitch={props.onSwitchHost} />
-          <span className="badge">
-            <span style={{ color: connState.connected && connState.hostOnline ? 'var(--success)' : 'var(--warn)' }}>●</span>
-            {connState.note}
-          </span>
-        </div>
-      </header>
-      <main style={{ padding: 14, display: 'flex', flexDirection: 'column', gap: 12 }}>
-        {notice && (
-          <div className="card" style={{ borderColor: 'var(--accent)', padding: '8px 12px', fontSize: 13 }}>
-            {notice}
-          </div>
-        )}
-        {props.writeFreeze.banner && (
-          <div role="status" className="freeze-banner" data-freeze-reason={props.writeFreeze.reason}>
-            {props.writeFreeze.banner}
-          </div>
-        )}
-        {props.ambiguousDeepLink && (
-          <AmbiguousHostPicker ambiguous={props.ambiguousDeepLink} onPick={props.onPickAmbiguousHost} />
-        )}
-        {tab === 'feed' && (
-          <FeedPanel feed={feed} approvalsCount={approvalsCount} onRefresh={props.onRefresh} />
-        )}
-        {tab === 'approvals' && !props.ambiguousDeepLink && (
-          <ApprovalsPanel
-            approvals={feed?.pending_approvals ?? []}
-            highlightedApprovalId={props.highlightedApprovalId}
-            onDecision={props.onDecision}
-            isDecisionDisabled={props.isDecisionDisabled}
-          />
-        )}
-        {tab === 'connect' && (
-          <ConnectPanel
-            draft={props.draft}
-            deviceKey={props.deviceKey}
-            savedHosts={props.hostBook.hosts}
-            activeHostId={props.localActiveEntryId}
-            onDraftChange={props.onDraftChange}
-            onApply={props.onApply}
-            onImportPairing={props.onImportPairing}
-            onCopyPublicKey={props.onCopyPublicKey}
-            onResetKeys={props.onResetKeys}
-            onSwitchHost={props.onSwitchHost}
-            onRemoveHost={props.onRemoveHost}
-            onAddHost={props.onAddHost}
-            webPushEnabled={props.webPushEnabled}
-            webPushDisabled={props.webPushDisabled}
-            webPushHint={props.webPushHint}
-            onToggleWebPush={props.onToggleWebPush}
-          />
-        )}
-      </main>
+      <TopbarHeader
+        title={title}
+        hostBook={props.hostBook}
+        onSwitchHost={props.onSwitchHost}
+        allowedProjects={props.allowedProjects}
+        effectiveVisibleProjects={props.effectiveVisibleProjects}
+        projectsReconciling={props.projectsReconciling}
+        activeProjectId={props.activeProjectId}
+        onSelectProject={props.onSelectProject}
+        sessionRole={props.sessionRole}
+        connState={connState}
+      />
+      <AppMainContent {...props} />
       <VoiceBar
         transport={props.transport}
-        projectId={feed?.project_id ?? 'default'}
+        projectId={voiceProjectId}
         onDispatched={props.onNotice}
         frozen={props.writeFreeze.frozen}
+        readOnly={props.sessionRole === 'viewer'}
+        projectLocked={props.allowedProjects !== null && (props.projectsReconciling || props.emptyIntersection || props.pendingManualProjectSwitch || !props.activeProjectId)}
+        authResetKey={props.authResetKey}
+        beforeWrite={props.onBeforeVoiceWrite}
       />
       <nav className="bottom-nav">
         <div className="bottom-nav-inner">
@@ -1636,6 +1953,136 @@ function AppView(props: AppViewProps) {
       </nav>
     </div>
   );
+}
+
+const VALID_SESSION_ROLES = new Set<DeviceRole>(['viewer', 'operator', 'owner']);
+
+function parseRemoteSessionInfo(body: unknown): RemoteSessionInfoResponse | null {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) return null;
+  const r = body as Record<string, unknown>;
+  if (r.ok !== true || typeof r.host_id !== 'string' || typeof r.device_id !== 'string') return null;
+  if (!VALID_SESSION_ROLES.has(r.role as DeviceRole)) return null;
+  if (r.allowed_projects !== null && !Array.isArray(r.allowed_projects)) return null;
+  if (!Number.isSafeInteger(r.key_epoch) || !Number.isSafeInteger(r.host_key_epoch) || !Number.isSafeInteger(r.access_revision)) {
+    return null;
+  }
+  return {
+    ok: true,
+    host_id: r.host_id,
+    device_id: r.device_id,
+    role: r.role as DeviceRole,
+    allowed_projects: r.allowed_projects === null
+      ? null
+      : (r.allowed_projects as unknown[]).filter((v): v is string => typeof v === 'string'),
+    key_epoch: r.key_epoch as number,
+    host_key_epoch: r.host_key_epoch as number,
+    access_revision: r.access_revision as number,
+    ticket_renewal_enabled: Boolean(r.ticket_renewal_enabled),
+  };
+}
+
+function parseRenewResponse(body: unknown): RemoteTicketRenewResponse | null {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) return null;
+  const r = body as Record<string, unknown>;
+  if (r.ok !== true || typeof r.relay_ticket !== 'string' || !r.relay_ticket) return null;
+  if (typeof r.host_id !== 'string' || typeof r.device_id !== 'string') return null;
+  if (!VALID_SESSION_ROLES.has(r.role as DeviceRole)) return null;
+  if (r.allowed_projects !== null && !Array.isArray(r.allowed_projects)) return null;
+  if (
+    !Number.isSafeInteger(r.key_epoch)
+    || !Number.isSafeInteger(r.access_revision)
+    || !Number.isSafeInteger(r.expires_at)
+    || !Number.isSafeInteger(r.issued_ttl_sec)
+  ) return null;
+  return {
+    ok: true,
+    relay_ticket: r.relay_ticket,
+    host_id: r.host_id,
+    device_id: r.device_id,
+    role: r.role as DeviceRole,
+    allowed_projects: r.allowed_projects === null
+      ? null
+      : (r.allowed_projects as unknown[]).filter((v): v is string => typeof v === 'string'),
+    key_epoch: r.key_epoch as number,
+    access_revision: r.access_revision as number,
+    expires_at: r.expires_at as number,
+    issued_ttl_sec: r.issued_ttl_sec as number,
+  };
+}
+
+function extract403ErrorCode(body: unknown): string {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) return '';
+  const rec = body as Record<string, unknown>;
+  if (typeof rec.error === 'string') return rec.error;
+  if (typeof rec.code === 'string') return rec.code;
+  return '';
+}
+
+function isRemoteSessionTransport(transport: RemoteTransport | null | undefined): boolean {
+  return transport?.capabilities?.remoteSession === true;
+}
+
+interface S7SessionBridge {
+  authGenRef: React.RefObject<ProfileGenerationGuard>;
+  authResetKey: number;
+  bumpAuthGen: () => number;
+  fenceCoordinator: AccessFenceCoordinator;
+  activeFence: AccessFenceEntry | null;
+  activeFenceRef: React.RefObject<AccessFenceEntry | null>;
+  fenceStorageError: boolean;
+  leadershipState: TabLeadershipState | null;
+  leadershipStateRef: React.RefObject<TabLeadershipState | null>;
+  leadershipCtrlRef: React.RefObject<TabLeadershipController | null>;
+  canOpenTransport: boolean;
+  takeoverEpoch: number;
+  manualTakeover: () => void;
+  sessionRole: DeviceRole | null;
+  sessionRoleRef: React.RefObject<DeviceRole | null>;
+  allowedProjects: string[] | null;
+  allowedProjectsRef: React.RefObject<string[] | null>;
+  effectiveVisibleProjects: string[];
+  effectiveVisibleProjectsRef: React.RefObject<string[]>;
+  projectsReconciling: boolean;
+  projectsReconcilingRef: React.RefObject<boolean>;
+  emptyIntersection: boolean;
+  emptyIntersectionRef: React.RefObject<boolean>;
+  pendingManualProjectSwitch: boolean;
+  pendingManualProjectSwitchRef: React.RefObject<boolean>;
+  accessRevisionRef: React.RefObject<number | null>;
+  ticketRenewalEnabled: boolean;
+  pendingRetirementEntries: SavedHostEntry[];
+  setPendingRetirementEntries: (entries: SavedHostEntry[]) => void;
+  isProjectScopeAllowed: (projectId: string | null) => boolean;
+  applyTerminalFence: (kind: 'revoked' | 'key_rotation_required', reason?: string) => void;
+  applyNonTerminalFence: (args: {
+    kind: 'role_downgraded' | 'project_forbidden';
+    projectId?: string | null;
+    role?: DeviceRole;
+    allowedProjects?: string[] | null;
+    accessRevision?: number;
+    pendingReconcile?: boolean;
+    reason?: string;
+  }) => void;
+  onOnlineSessionReady: (transport: RemoteTransport, gen: number, triggerFeed: (projectId?: string | null) => void) => Promise<void>;
+  onAccessUpdated: (transport: RemoteTransport, gen: number, payload: AccessUpdatedEventPayload, triggerFeed: (projectId?: string | null) => void) => Promise<void>;
+  onForbidden403: (transport: RemoteTransport, gen: number, body: unknown, projectId: string | null, triggerFeed: (projectId?: string | null) => void) => void;
+  retryProjects: (transport: RemoteTransport | null, gen: number, triggerFeed: (projectId?: string | null) => void) => Promise<void>;
+  selectRestrictedProject: (projectId: string, triggerFeed: (projectId: string) => void) => void;
+  checkPreWriteAllowed: (profile: ConnectionProfile | null, projectId: string | null) => boolean;
+  verifyPreWriteAuthorization: (args: {
+    transport: RemoteTransport | null;
+    profile: ConnectionProfile | null;
+    projectId: string | null;
+    writeKind: 'approval' | 'voice_intake' | 'voice_transcribe' | 'webpush_manage';
+  }) => Promise<{ ok: true } | { ok: false; notice: string }>;
+  resetForProfile: (profile: ConnectionProfile | null) => void;
+  onTransportReset: () => void;
+  applyRenewedMetadata: (
+    res: RemoteTicketRenewResponse,
+    profile: ConnectionProfile,
+    transport: RemoteTransport,
+    guards: { capturedGen: number; capturedAuthGen: number },
+  ) => Promise<boolean>;
 }
 
 interface RemoteSessionOptions {
@@ -1658,6 +2105,7 @@ interface RemoteSessionOptions {
   identityResetBarrierRef?: React.RefObject<boolean>;
   onSessionEstablished?: () => void;
   onDecisionHandlerChange?: (handler: ((item: MobileApprovalItem, decision: 'approve' | 'reject') => Promise<void>) | null) => void;
+  s7?: S7SessionBridge;
 }
 
 function createSessionTransportForProfile(
@@ -1740,13 +2188,33 @@ function startSessionTransportBinding(args: {
   setDraft: (profile: ConnectionProfile | null) => void;
   setConnState: (state: ConnectionStatus) => void;
   setSessionBinding: (binding: { transport: RemoteTransport; gen: number } | null) => void;
-  refresh: (active: RemoteTransport, gen: number) => void;
+  refresh: (active: RemoteTransport, gen: number, projectId?: string | null) => void;
 }): () => void {
   if (!args.profile) {
     args.setTab('connect');
     return () => undefined;
   }
   if (args.options.identityResetBarrierRef?.current) return () => undefined;
+  const s7 = args.options.s7;
+  if (s7 && s7.activeFenceRef.current && isTerminalAccessFence(s7.activeFenceRef.current.kind)) {
+    const kind = s7.activeFenceRef.current.kind;
+    args.setConnState(
+      kind === 'key_rotation_required'
+        ? { connected: false, hostOnline: false, note: '宿主机密钥已轮换，请重新配对', phase: 'key_rotation_required', closeCode: 4004 }
+        : { connected: false, hostOnline: false, note: '设备已被吊销', phase: 'revoked', closeCode: 4003 },
+    );
+    return () => undefined;
+  }
+  if (s7 && args.profile.mode === 'relay_e2ee' && !s7.canOpenTransport) {
+    args.setDraft(args.profile);
+    args.setConnState({
+      connected: false,
+      hostOnline: false,
+      note: '其他标签页正在保持连接（待机中）',
+      phase: 'standby_other_tab',
+    });
+    return () => undefined;
+  }
   args.setDraft(args.profile);
   const next = createSessionTransport(args.profile, args.options);
   const unsub = subscribeSessionTransport({
@@ -1754,7 +2222,8 @@ function startSessionTransportBinding(args: {
     gen: args.gen,
     guard: args.options.generationRef.current,
     setConnState: args.setConnState,
-    refresh: () => { args.refresh(next, args.gen); },
+    s7,
+    refresh: (projectId) => { args.refresh(next, args.gen, projectId); },
   });
   let disposed = false;
   const dispose = () => {
@@ -1774,21 +2243,47 @@ function subscribeSessionTransport(args: {
   transport: RemoteTransport;
   gen: number;
   guard: ProfileGenerationGuard;
-  refresh: () => void;
+  refresh: (projectId?: string | null) => void;
   setConnState: (state: ConnectionStatus) => void;
+  s7?: S7SessionBridge;
 }): () => void {
   const tracker = createAutoRefreshTracker();
   let disposed = false;
-  const triggerRefresh = () => {
-    if (!disposed && args.guard.isCurrent(args.gen)) args.refresh();
+  const triggerRefresh = (projectId?: string | null) => {
+    if (!disposed && args.guard.isCurrent(args.gen)) args.refresh(projectId);
   };
   const unStatus = args.transport.onStatus((st) => {
     if (!args.guard.isCurrent(args.gen)) return;
     args.setConnState(st);
-    if (tracker.onStatus(st)) triggerRefresh();
+    if (args.s7) {
+      if (st.phase === 'revoked' && isRemoteSessionTransport(args.transport)) {
+        args.s7.applyTerminalFence('revoked', 'ws_4003');
+        return;
+      }
+      if (st.phase === 'key_rotation_required') {
+        args.s7.applyTerminalFence('key_rotation_required', 'ws_4004');
+        return;
+      }
+      if (st.phase === 'replaced') {
+        args.s7.leadershipCtrlRef.current?.onWsReplaced4001();
+        return;
+      }
+    }
+    if (tracker.onStatus(st)) {
+      if (args.s7 && isRemoteSessionTransport(args.transport)) {
+        void args.s7.onOnlineSessionReady(args.transport, args.gen, triggerRefresh);
+      } else {
+        triggerRefresh();
+      }
+    }
   });
-  const unEvent = args.transport.onEvent(() => {
-    if (args.guard.isCurrent(args.gen)) triggerRefresh();
+  const unEvent = args.transport.onEvent((evt) => {
+    if (!args.guard.isCurrent(args.gen)) return;
+    if (args.s7 && isAccessUpdatedEvent(evt)) {
+      void args.s7.onAccessUpdated(args.transport, args.gen, evt.payload, triggerRefresh);
+      return;
+    }
+    triggerRefresh();
   });
   return () => {
     disposed = true;
@@ -1797,10 +2292,11 @@ function subscribeSessionTransport(args: {
   };
 }
 
-function dispatchSessionDecision(args: {
+async function dispatchSessionDecision(args: {
   active: RemoteTransport;
   capturedGen: number;
   guard: ProfileGenerationGuard;
+  s7?: S7SessionBridge;
   item: MobileApprovalItem;
   decision: 'approve' | 'reject';
   feedState: BoundFeedState | null;
@@ -1823,6 +2319,7 @@ function dispatchSessionDecision(args: {
   const bound = args.feedState;
   const localEntryId = args.localActiveEntryIdRef.current;
   const activeProjectId = args.activeProjectIdRef.current;
+  if (args.s7 && !args.s7.checkPreWriteAllowed(args.profile, activeProjectId)) return false;
   if (
     args.writeFreezeRef.current.frozen
     || args.decisionAuthRef.current.blocked
@@ -1835,7 +2332,7 @@ function dispatchSessionDecision(args: {
     || bound.projectId !== activeProjectId
     || args.routeAgreement === false
     || !(args.currentRouteAgreement?.() ?? true)
-  ) return Promise.resolve(false);
+  ) return false;
   const decisionArgs: GuardedApprovalDecisionArgs = {
     transport: args.active,
     guard: args.guard,
@@ -1859,12 +2356,35 @@ function dispatchSessionDecision(args: {
     onNotice: args.onNotice,
     onRefresh: args.onRefresh,
   };
-  if (!canDispatchGuardedDecision(decisionArgs)) return Promise.resolve(false);
+  if (!canDispatchGuardedDecision(decisionArgs)) return false;
+  if (args.s7) {
+    const preAuthGen = args.s7.authGenRef.current.current();
+    const verified = await args.s7.verifyPreWriteAuthorization({
+      transport: args.active,
+      profile: args.profile,
+      projectId: activeProjectId ?? bound.feed.project_id,
+      writeKind: 'approval',
+    });
+    if (!verified.ok) {
+      args.onNotice(verified.notice);
+      return false;
+    }
+    if (!args.guard.isCurrent(args.capturedGen) || !args.s7.authGenRef.current.isCurrent(preAuthGen)) {
+      return false;
+    }
+  }
   return submitTrackedDecision({
     active: args.active, capturedGen: args.capturedGen, guard: args.guard,
+    authGenGuard: args.s7?.authGenRef.current,
     tracker: args.tracker, entryId: localEntryId, bumpTracker: args.bumpTracker,
     item: args.item, decision: args.decision, feed: bound.feed,
-    activeProjectId: args.activeProjectId, onNotice: args.onNotice, onRefresh: args.onRefresh,
+    activeProjectId: args.activeProjectId, onNotice: args.onNotice,
+    onForbidden403: args.s7 && isRemoteSessionTransport(args.active)
+      ? (body) => args.s7!.onForbidden403(
+        args.active, args.capturedGen, body, args.activeProjectId, () => { void args.onRefresh(); },
+      )
+      : undefined,
+    onRefresh: args.onRefresh,
   });
 }
 
@@ -1886,7 +2406,8 @@ function createSessionDecisionHandler(args: {
     const routeAgreement = args.options.routeAgreement?.() ?? true;
     if (!routeAgreement) return;
     await dispatchSessionDecision({
-      active, capturedGen, guard: args.generationRef.current, item, decision, feedState: args.feedState,
+      active, capturedGen, guard: args.generationRef.current, s7: args.options.s7,
+      item, decision, feedState: args.feedState,
       profile: args.profile, activeProjectId: args.activeProjectId, ambiguousDeepLink: args.ambiguousDeepLink,
       routeAgreement, currentRouteAgreement: args.options.routeAgreement,
       decisionAuthRef: args.options.decisionAuthRef, liveFeedRef: args.options.liveFeedRef,
@@ -2041,10 +2562,14 @@ function settleSessionFeedRefresh(
 
 async function runSessionFeedRefresh(args: SessionRefreshArgs): Promise<boolean> {
   if (!args.transport) return false;
+  const s7 = args.options.s7;
+  if (s7 && !s7.isProjectScopeAllowed(args.projectId)) return false;
+  if (s7 && s7.activeFenceRef.current && isTerminalAccessFence(s7.activeFenceRef.current.kind)) return false;
   return executeFreezeGuardedFeedRefresh({
     transport: args.transport,
     profileGenGuard: args.generationRef.current,
     profileGen: args.gen,
+    authGenGuard: s7?.authGenRef.current,
     refreshGen: args.options.freeze.refreshGenRef.current,
     profile: args.profile,
     activeProjectId: args.projectId,
@@ -2057,8 +2582,80 @@ async function runSessionFeedRefresh(args: SessionRefreshArgs): Promise<boolean>
     }),
     onClear: () => clearBoundFeed(args.options.decisionAuthRef, args.options.liveFeedRef, args.setFeedState),
     onNotice: (text) => { if (args.generationRef.current.isCurrent(args.gen)) args.setNotice(text); },
+    onForbidden403: s7 && isRemoteSessionTransport(args.transport)
+      ? (body) => s7.onForbidden403(
+        args.transport!, args.gen, body, args.projectId,
+        (nextProj) => { void runSessionFeedRefresh({ ...args, projectId: nextProj ?? args.projectId }); },
+      )
+      : undefined,
     onSettled: (token, ok, feed) => settleSessionFeedRefresh(args, token, ok, feed),
   });
+}
+
+function deriveSessionWriteFreeze(
+  freeze: FreezeCoordinator,
+  connState: ConnectionStatus,
+  profile: ConnectionProfile | null,
+  s7?: S7SessionBridge,
+  activeProjectId?: string | null,
+): WriteFreezeState {
+  const restrictedBlocked = s7
+    ? !s7.isProjectScopeAllowed(activeProjectId ?? null) || s7.emptyIntersectionRef.current || s7.pendingManualProjectSwitchRef.current
+    : false;
+  const standby = s7?.leadershipStateRef.current?.role === 'standby_other_tab';
+  return deriveWriteFreezeState({
+    isBrowserOnline: freeze.isBrowserOnlineRef.current,
+    connState,
+    feedIsStale: freeze.feedIsStaleRef.current,
+    authBlocked: freeze.primaryAuthBlockedRef.current || Boolean(s7?.fenceStorageError),
+    hasProfile: profile !== null,
+    role: s7?.sessionRoleRef.current ?? null,
+    accessFenceKind: s7?.activeFenceRef.current?.kind ?? null,
+    activeProjectId: activeProjectId ?? null,
+    forbiddenProjects: s7?.activeFenceRef.current?.forbiddenProjects ?? null,
+    projectScopeBlocked: restrictedBlocked,
+    standbyOtherTab: standby,
+  });
+}
+
+function useSessionProjectRebindEffect(args: {
+  activeProjectId: string | null;
+  transport: RemoteTransport | null;
+  profile: ConnectionProfile | null;
+  generationRef: React.RefObject<ProfileGenerationGuard>;
+  connStateRef: React.RefObject<ConnectionStatus>;
+  options: RemoteSessionOptions;
+  setFeedState: (state: BoundFeedState | null) => void;
+  setSessionBinding: (binding: { transport: RemoteTransport; gen: number } | null) => void;
+  syncFreezeState: () => void;
+  refreshFeed: (active: RemoteTransport | null, gen?: number, projectId?: string | null) => Promise<boolean>;
+}): void {
+  const prevProfileRef = useRef<ConnectionProfile | null>(args.profile);
+  const prevProjectRef = useRef<string | null>(args.activeProjectId);
+  useEffect(() => {
+    const profileChanged = prevProfileRef.current !== args.profile;
+    const projectChanged = prevProjectRef.current !== args.activeProjectId;
+    prevProfileRef.current = args.profile;
+    prevProjectRef.current = args.activeProjectId;
+    if (profileChanged || !projectChanged) return;
+    if (!args.transport) {
+      args.options.onSessionEstablished?.();
+      return;
+    }
+    const gen = args.generationRef.current.current();
+    args.options.s7?.bumpAuthGen();
+    args.options.freeze.onProfileScopeChange();
+    syncSessionDecisionAuth(args.options.decisionAuthRef, args.profile, args.activeProjectId, gen);
+    args.options.liveFeedRef.current = null;
+    args.setFeedState(null);
+    args.setSessionBinding({ transport: args.transport, gen });
+    args.options.onSessionEstablished?.();
+    args.syncFreezeState();
+    if (args.connStateRef.current.connected && args.connStateRef.current.hostOnline) {
+      void args.refreshFeed(args.transport, gen, args.activeProjectId);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [args.profile, args.activeProjectId]);
 }
 
 function useRemoteSession(
@@ -2080,14 +2677,11 @@ function useRemoteSession(
   const generationRef = options.generationRef;
   const transport = sessionBinding?.transport ?? null;
   const sessionGen = sessionBinding?.gen ?? 0;
+  const s7 = options.s7;
   const syncFreezeState = (nextConn: ConnectionStatus = connStateRef.current) => {
-    options.writeFreezeRef.current = deriveWriteFreezeState({
-      isBrowserOnline: options.freeze.isBrowserOnlineRef.current,
-      connState: nextConn,
-      feedIsStale: options.freeze.feedIsStaleRef.current,
-      authBlocked: options.freeze.primaryAuthBlockedRef.current,
-      hasProfile: profile !== null,
-    });
+    options.writeFreezeRef.current = deriveSessionWriteFreeze(
+      options.freeze, nextConn, profile, s7, options.activeProjectIdRef?.current ?? activeProjectId,
+    );
     options.syncDerivedDecisionBlock?.();
   };
   const applyConnStatus = (next: ConnectionStatus) => applySessionConnStatus({
@@ -2098,7 +2692,7 @@ function useRemoteSession(
   const refreshFeed = (
     active: RemoteTransport | null = transport,
     gen = generationRef.current.current(),
-    projectId: string | null = activeProjectId,
+    projectId: string | null = options.activeProjectIdRef?.current ?? activeProjectId,
     manual = false,
   ): Promise<boolean> => runSessionFeedRefresh({
     transport: active, gen, projectId, manual, profile, generationRef, options,
@@ -2112,10 +2706,12 @@ function useRemoteSession(
     onOnline: () => { syncFreezeState(); void refreshFeed(); },
     onOffline: () => { syncFreezeState(); },
   });
+  const canOpen = s7 ? s7.canOpenTransport : true;
+  const takeoverEpoch = s7 ? s7.takeoverEpoch : 0;
   useEffect(() => {
     const gen = generationRef.current.advance();
     options.freeze.onProfileScopeChange();
-    syncSessionDecisionAuth(options.decisionAuthRef, profile, activeProjectId, gen);
+    syncSessionDecisionAuth(options.decisionAuthRef, profile, options.activeProjectIdRef?.current ?? activeProjectId, gen);
     setConnState(INITIAL_CONN_STATE);
     connStateRef.current = INITIAL_CONN_STATE;
     syncFreezeState(INITIAL_CONN_STATE);
@@ -2124,20 +2720,25 @@ function useRemoteSession(
     setSessionBinding(null);
     const dispose = startSessionTransportBinding({
       profile, gen, options, setTab, setDraft, setConnState: applyConnStatus, setSessionBinding,
-      refresh: (active, activeGen) => { void refreshFeed(active, activeGen); },
+      refresh: (active, activeGen, proj) => {
+        void refreshFeed(active, activeGen, proj !== undefined ? proj : (options.activeProjectIdRef?.current ?? activeProjectId));
+      },
     });
     options.onSessionEstablished?.();
     return () => {
       generationRef.current.advance();
+      options.s7?.onTransportReset();
       dispose();
       options.liveFeedRef.current = null;
       setSessionBinding(null);
-      if (options.decisionAuthRef.current.generation === gen) {
-        options.decisionAuthRef.current.liveFeedNonce = null;
-      }
+      if (options.decisionAuthRef.current.generation === gen) options.decisionAuthRef.current.liveFeedNonce = null;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [profile, activeProjectId, sessionEpoch]);
+  }, [profile, sessionEpoch, canOpen, takeoverEpoch]);
+  useSessionProjectRebindEffect({
+    activeProjectId, transport, profile, generationRef, connStateRef,
+    options, setFeedState, setSessionBinding, syncFreezeState, refreshFeed,
+  });
   if (options.navSettledHandlerRef) {
     options.navSettledHandlerRef.current = () => rebindSessionGeneration({
       sessionBinding, profile, activeProjectId, generationRef, options, setSessionBinding, refreshFeed,
@@ -2163,6 +2764,7 @@ interface DeviceBootstrapArgs {
   windowTarget?: WindowLike;
   identityEpochRef?: React.RefObject<number>;
   mutationGuard: AppMutationGuard;
+  s7?: S7SessionBridge;
   setHostBook: (book: HostProfileBook) => void;
   setProfile: (profile: ConnectionProfile | null) => void;
   syncDerivedDecisionBlock: () => void;
@@ -2273,12 +2875,39 @@ async function reconcileBootstrapActiveProfile(args: {
   }
 }
 
+function continuityErrorNotice(error: Extract<ImportPairingContinuityResult, { ok: false }>['error']): string {
+  if (error === 'invalid_rotation_proof') return '配对导入失败：密钥轮换证明验证失败，已拒绝替换旧主机';
+  if (error === 'rotation_destination_collision') return '配对导入失败：目标主机冲突，已拒绝自动替换';
+  if (error === 'host_book_capacity_full') return '已保存主机数量已达上限（20），请先确认替换/移除旧主机后再导入';
+  return '配对导入已取消';
+}
+
+function handleContinuityPostImport(
+  result: Extract<ImportPairingContinuityResult, { ok: true }>,
+  s7: S7SessionBridge | undefined,
+): string {
+  if (result.mode === 'verified_rotation_replaced') {
+    if (s7) {
+      void s7.fenceCoordinator.removeFence(accessFenceKey(result.replacedProfile));
+      s7.setPendingRetirementEntries([]);
+    }
+    return '已验证密钥轮换证明并自动替换旧主机';
+  }
+  if (result.mode === 'fresh_recovery_pending_retirement') {
+    s7?.setPendingRetirementEntries(result.unresolvedPredecessors);
+    return '已导入新主机配置（无轮换证明），请确认是否替换/移除旧主机';
+  }
+  s7?.setPendingRetirementEntries([]);
+  return '已通过配对链接导入配置';
+}
+
 async function importBootstrapPendingBundle(args: {
   bundle: NonNullable<Extract<ConsumePairingHashResult, { found: true; ok: true }>['bundle']>;
   keys: ExportedX25519KeyPair;
   storage?: StorageLike;
   locks?: LockManagerLike;
   commit: BootstrapCommitGuard;
+  s7?: S7SessionBridge;
   setHostBook: (book: HostProfileBook) => void;
   setProfile: (profile: ConnectionProfile | null) => void;
   setDraft: (profile: ConnectionProfile | null) => void;
@@ -2293,14 +2922,9 @@ async function importBootstrapPendingBundle(args: {
   if (!args.commit.shouldCommit()) return;
   const start = beginGuardedWriter(guard, { incrementNav: false, block: false });
   try {
-    const imported = await importPairingBundle(
-      args.bundle,
-      args.keys,
-      getActiveHostProfile(loadHostProfileBook(args.storage)),
-    );
-    if (args.commit.isStale() || !args.commit.shouldCommit()
-      || isMutationStale(guard, start.startIdentityEpoch, start.navEpoch)) return;
-    const nextBook = await upsertHostProfileLocked(loadHostProfileBook(args.storage), imported, {
+    const result = await importPairingBundleWithContinuity({
+      bundle: args.bundle,
+      deviceKeys: args.keys,
       storage: args.storage,
       locks: args.locks,
       shouldCommit: () => args.commit.shouldCommit()
@@ -2308,15 +2932,23 @@ async function importBootstrapPendingBundle(args: {
     });
     if (args.commit.isStale() || !args.commit.shouldCommit()
       || isMutationStale(guard, start.startIdentityEpoch, start.navEpoch)) return;
-    args.setHostBook(nextBook);
-    args.setProfile(imported);
-    args.setDraft(imported);
+    if (!result.ok) {
+      restoreFailedWriterBlock(guard);
+      if (result.error === 'host_book_capacity_full' && result.unresolvedPredecessors?.length) {
+        args.s7?.setPendingRetirementEntries(result.unresolvedPredecessors);
+      }
+      args.setNotice(continuityErrorNotice(result.error));
+      return;
+    }
+    args.setHostBook(result.book);
+    args.setProfile(result.profile);
+    args.setDraft(result.profile);
     args.setActiveProjectId(null);
     args.setHighlightedApprovalId(null);
     args.setAmbiguousDeepLink(null);
     args.setMissingHostId?.(null);
     args.setTab('feed');
-    args.setNotice('已通过配对链接导入配置');
+    args.setNotice(handleContinuityPostImport(result, args.s7));
     guard.syncDerivedDecisionBlock();
   } catch (err) {
     if (args.commit.isStale() || isMutationStale(guard, start.startIdentityEpoch, start.navEpoch)) return;
@@ -2411,6 +3043,7 @@ interface ProfileActionsArgs {
   generationRef: { current: ProfileGenerationGuard };
   hostBook: HostProfileBook;
   mutationGuard: AppMutationGuard;
+  s7?: S7SessionBridge;
   disposeLiveTransportRef: React.RefObject<(() => void) | null>;
   retiredPublicKeyRef: React.RefObject<string | null>;
   setDeviceKeys: (keys: ExportedX25519KeyPair) => void;
@@ -2450,8 +3083,9 @@ async function importPairingIntoBook(args: {
   deviceKeys: ExportedX25519KeyPair | null;
   generationRef: { current: ProfileGenerationGuard };
   mutationGuard: AppMutationGuard;
+  s7?: S7SessionBridge;
   onNotice: (notice: string) => void;
-  onApplied: (profile: ConnectionProfile, book: HostProfileBook) => void;
+  onApplied: (profile: ConnectionProfile, book: HostProfileBook, notice: string) => void;
 }): Promise<void> {
   if (args.mutationGuard.identityResetBarrierRef.current
     || args.mutationGuard.deviceKeysRef.current === null || !args.deviceKeys) {
@@ -2466,19 +3100,24 @@ async function importPairingIntoBook(args: {
   const gen = args.generationRef.current.current();
   const start = beginGuardedWriter(args.mutationGuard);
   try {
-    const existing = getActiveHostProfile(loadHostProfileBook(args.storage));
-    const next = await importPairingBundle(parsed.bundle, args.deviceKeys, existing);
+    const result = await importPairingBundleWithContinuity({
+      bundle: parsed.bundle,
+      deviceKeys: args.deviceKeys,
+      storage: args.storage,
+      locks: args.locks,
+      shouldCommit: makeShouldCommit(args.mutationGuard, start.startIdentityEpoch, start.navEpoch),
+    });
     if (!args.generationRef.current.isCurrent(gen)
       || isMutationStale(args.mutationGuard, start.startIdentityEpoch, start.navEpoch)) return;
-    const nextBook = await upsertHostProfileLocked(
-      loadHostProfileBook(args.storage), next, {
-        storage: args.storage,
-        locks: args.locks,
-        shouldCommit: makeShouldCommit(args.mutationGuard, start.startIdentityEpoch, start.navEpoch),
-      },
-    );
-    if (isMutationStale(args.mutationGuard, start.startIdentityEpoch, start.navEpoch)) return;
-    args.onApplied(next, nextBook);
+    if (!result.ok) {
+      restoreFailedWriterBlock(args.mutationGuard);
+      if (result.error === 'host_book_capacity_full' && result.unresolvedPredecessors?.length) {
+        args.s7?.setPendingRetirementEntries(result.unresolvedPredecessors);
+      }
+      args.onNotice(continuityErrorNotice(result.error));
+      return;
+    }
+    args.onApplied(result.profile, result.book, handleContinuityPostImport(result, args.s7));
   } catch (err) {
     if (isMutationStale(args.mutationGuard, start.startIdentityEpoch, start.navEpoch)) return;
     restoreFailedWriterBlock(args.mutationGuard);
@@ -2604,14 +3243,14 @@ function useProfileActions(args: ProfileActionsArgs) {
     }
   };
   const importPairingInput = (raw: string) => importPairingIntoBook({
-    raw, storage, locks, deviceKeys, generationRef, mutationGuard, onNotice: setNotice,
-    onApplied: (next, nextBook) => {
+    raw, storage, locks, deviceKeys, generationRef, mutationGuard, s7: args.s7, onNotice: setNotice,
+    onApplied: (next, nextBook, appliedNotice) => {
       setHostBook(nextBook);
       setProfile(next);
       setDraft(next);
       clearDeepLinkScope();
       setTab('feed');
-      setNotice('已通过配对链接导入配置');
+      setNotice(appliedNotice);
       syncDerivedDecisionBlock();
     },
   });
@@ -2650,6 +3289,7 @@ interface OldHostCleanupContext {
   storage?: StorageLike;
   locks?: LockManagerLike;
   oldHostCleanupTimeoutMs?: number;
+  isStandby?: boolean;
 }
 
 async function runAppBounded<T>(promise: Promise<T>, timeoutMs: number): Promise<T | undefined> {
@@ -2726,7 +3366,7 @@ async function postRemoteUnsubscribeForEntry(
   entry: SavedHostEntry | undefined,
   endpoint: string,
 ): Promise<void> {
-  if (!entry) return;
+  if (!entry || ctx.isStandby) return;
   if (canReuseActiveTransport(ctx, entry)) {
     await runAppBounded(
       Promise.resolve().then(() => ctx.activeTransport!.request(
@@ -2791,6 +3431,7 @@ interface HostControlsArgs {
   activeTransport?: RemoteTransport | null;
   activeProfile?: ConnectionProfile | null;
   connStateRef?: React.RefObject<ConnectionStatus>;
+  isStandby?: boolean;
   pendingRemovalCleanupsRef?: React.RefObject<PendingRemovalCleanup[]>;
   syncWebPushOwner?: () => void;
   pushRegistration?: PushRegistrationLike | null;
@@ -2995,6 +3636,7 @@ function useHostBookControls(args: HostControlsArgs) {
       connStateRef: args.connStateRef ?? { current: INITIAL_CONN_STATE },
       transportFactory: args.transportFactory, storage, locks,
       oldHostCleanupTimeoutMs: args.oldHostCleanupTimeoutMs,
+      isStandby: args.isStandby,
     };
     try {
       await removeHostProfileLocked(hostBook, entryId, {
@@ -3227,6 +3869,7 @@ interface AppControllerArgs {
   deferredStorageSyncRef: React.RefObject<boolean>;
   mutationGuard: AppMutationGuard;
   onDecisionHandlerChange?: AppProps['onDecisionHandlerChange'];
+  s7?: S7SessionBridge;
   hostBook: HostProfileBook;
   hostBookRef: React.RefObject<HostProfileBook>;
   profile: ConnectionProfile | null;
@@ -3372,6 +4015,7 @@ function buildRemoteSessionOptions(args: AppControllerArgs): RemoteSessionOption
       args.mutationGuard.completePendingNav(pending.epoch);
     },
     onDecisionHandlerChange: args.onDecisionHandlerChange,
+    s7: args.s7,
   };
 }
 
@@ -3396,7 +4040,7 @@ function useAppController(args: AppControllerArgs) {
   useDeviceBootstrap({
     ...common, storage: args.storage, locks: args.locks, windowTarget: args.windowTarget,
     setNotice: session.setNotice, identityEpochRef: args.identityEpochRef,
-    mutationGuard: args.mutationGuard, setDeviceKeys: args.setDeviceKeys,
+    mutationGuard: args.mutationGuard, s7: args.s7, setDeviceKeys: args.setDeviceKeys,
   });
   const blockIdentityReset = () => blockAppIdentityReset(args);
   const clearFeedState = () => {
@@ -3409,16 +4053,23 @@ function useAppController(args: AppControllerArgs) {
     ...common, storage: args.storage, locks: args.locks,
     draft: args.draft, profile: args.profile, deviceKeys: args.deviceKeys,
     generationRef: args.generationRef, hostBook: args.hostBook,
-    mutationGuard: args.mutationGuard, disposeLiveTransportRef: args.disposeLiveTransportRef,
+    mutationGuard: args.mutationGuard, s7: args.s7, disposeLiveTransportRef: args.disposeLiveTransportRef,
     retiredPublicKeyRef: args.retiredPublicKeyRef, setDeviceKeys: args.setDeviceKeys,
     blockIdentityReset, clearFeedState, setSessionEpoch: args.setSessionEpoch,
     setNotice: session.setNotice,
   });
   const appActions = makeAppActions(args, common, session.setNotice, clearFeedState);
+  const isStandby = Boolean(
+    args.s7 && (
+      args.s7.leadershipStateRef.current?.role === 'standby_other_tab'
+      || (args.profile?.mode === 'relay_e2ee' && !args.s7.canOpenTransport)
+    ),
+  );
   const controls = useHostBookControls({
     ...common, storage: args.storage, locks: args.locks, windowTarget: args.windowTarget,
     transportFactory: args.transportFactory, activeTransport: session.transport,
     activeProfile: args.profile, connStateRef: args.connStateRef ?? session.connStateRef,
+    isStandby,
     pendingRemovalCleanupsRef: args.pendingRemovalCleanupsRef,
     syncWebPushOwner: args.syncWebPushOwner,
     pushRegistration: args.pushRegistration, webPushOpQueue: args.webPushOpQueue,
@@ -3454,6 +4105,10 @@ export interface AppProps {
   transportFactory?: (profile: ConnectionProfile) => RemoteTransport;
   storage?: StorageLike;
   locks?: LockManagerLike;
+  leaderLocks?: WebLockManagerLike | null;
+  broadcastChannelFactory?: BroadcastChannelFactory;
+  nowMs?: () => number;
+  renewWindowSec?: number;
   windowTarget?: WindowLike;
   serviceWorkerTarget?: ServiceWorkerMessageTargetLike | null;
   pushRegistration?: PushRegistrationLike | null;
@@ -3684,6 +4339,12 @@ function useAppLocalState(storage?: StorageLike, windowTarget?: WindowLike) {
   const liveFeedRef = useRef<BoundFeedState | null>(null);
   const deferredStorageSyncRef = useRef(false);
   const clearFeedUiRef = useRef<(() => void) | null>(null);
+  const triggerFeedRef = useRef<((transport: RemoteTransport, gen: number, projectId?: string | null) => void) | null>(null);
+  const activeSessionRef = useRef<{
+    transport: RemoteTransport | null;
+    gen: number;
+    connStateRef: React.RefObject<ConnectionStatus> | null;
+  }>({ transport: null, gen: 0, connStateRef: null });
   const [activeProjectId, setActiveProjectIdState] = useState<string | null>(initialDeepLink.activeProjectId);
   const activeProjectIdRef = useRef<string | null>(initialDeepLink.activeProjectId);
   const [highlightedApprovalId, setHighlightedApprovalId] = useState<string | null>(initialDeepLink.highlightedApprovalId);
@@ -3699,7 +4360,7 @@ function useAppLocalState(storage?: StorageLike, windowTarget?: WindowLike) {
     commitHostBook, hostBookRef, disambiguatedChoiceRef,
     profile, profileRef, setProfileState, localActiveEntryId, setLocalActiveEntryIdState,
     localActiveEntryIdRef, draft, setDraft, deviceKeys, setDeviceKeysState, deviceKeysRef,
-    liveFeedRef, deferredStorageSyncRef, clearFeedUiRef, activeProjectId, setActiveProjectIdState,
+    liveFeedRef, deferredStorageSyncRef, clearFeedUiRef, triggerFeedRef, activeSessionRef, activeProjectId, setActiveProjectIdState,
     activeProjectIdRef, highlightedApprovalId, setHighlightedApprovalId,
     ambiguousDeepLink, setAmbiguousDeepLinkState, ambiguousDeepLinkRef,
     missingHostId, setMissingHostIdState, missingHostIdRef, sessionEpoch, setSessionEpoch,
@@ -3977,6 +4638,8 @@ interface WebPushToggleArgs extends OldHostCleanupContext {
   pendingRemovalCleanupsRef: React.RefObject<PendingRemovalCleanup[]>;
   profile: ConnectionProfile | null;
   entryId: string | null;
+  activeProjectId?: string | null;
+  s7?: S7SessionBridge;
   webPushOpQueue: WebPushOpQueue;
   webPushOwner: WebPushOwnerRecord | null;
   webPushBusy: boolean;
@@ -3996,6 +4659,20 @@ async function runWebPushToggle(args: WebPushToggleArgs, intent: 'disable' | 'en
   const startGen = args.generationRef.current.current();
   const isCurrent = () => !args.writeFreezeRef.current.frozen
     && args.generationRef.current.current() === startGen;
+  if (args.s7) {
+    const preAuthGen = args.s7.authGenRef.current.current();
+    const verified = await args.s7.verifyPreWriteAuthorization({
+      transport,
+      profile: args.profile,
+      projectId: args.activeProjectId ?? null,
+      writeKind: 'webpush_manage',
+    });
+    if (!verified.ok) {
+      args.setNotice(verified.notice);
+      return;
+    }
+    if (!isCurrent() || !args.s7.authGenRef.current.isCurrent(preAuthGen)) return;
+  }
   if (intent === 'disable') {
     const res = await disableWebPushForProfile({
       transport, registration: args.registration, storage: args.storage,
@@ -4087,6 +4764,1137 @@ function makeDecisionDisabled(
   });
 }
 
+interface S7CoreRefs {
+  authGenRef: React.RefObject<ProfileGenerationGuard>;
+  authResetKey: number;
+  setAuthResetKey: React.Dispatch<React.SetStateAction<number>>;
+  fenceCoordinator: AccessFenceCoordinator;
+  activeFence: AccessFenceEntry | null;
+  activeFenceRef: React.RefObject<AccessFenceEntry | null>;
+  setActiveFence: (entry: AccessFenceEntry | null) => void;
+  fenceStorageError: boolean;
+  setFenceStorageError: (err: boolean) => void;
+  leadershipState: TabLeadershipState | null;
+  leadershipStateRef: React.RefObject<TabLeadershipState | null>;
+  setLeadershipState: (state: TabLeadershipState | null) => void;
+  leadershipCtrlRef: React.RefObject<TabLeadershipController | null>;
+  takeoverEpoch: number;
+  setTakeoverEpoch: React.Dispatch<React.SetStateAction<number>>;
+  sessionRole: DeviceRole | null;
+  sessionRoleRef: React.RefObject<DeviceRole | null>;
+  setSessionRole: (role: DeviceRole | null) => void;
+  allowedProjects: string[] | null;
+  allowedProjectsRef: React.RefObject<string[] | null>;
+  setAllowedProjects: (projects: string[] | null) => void;
+  effectiveVisibleProjects: string[];
+  effectiveVisibleProjectsRef: React.RefObject<string[]>;
+  setEffectiveVisibleProjects: (projects: string[]) => void;
+  projectsReconciling: boolean;
+  projectsReconcilingRef: React.RefObject<boolean>;
+  setProjectsReconciling: (reconciling: boolean) => void;
+  emptyIntersection: boolean;
+  emptyIntersectionRef: React.RefObject<boolean>;
+  setEmptyIntersection: (empty: boolean) => void;
+  pendingManualProjectSwitch: boolean;
+  pendingManualProjectSwitchRef: React.RefObject<boolean>;
+  setPendingManualProjectSwitch: (pending: boolean) => void;
+  accessRevisionRef: React.RefObject<number | null>;
+  ticketRenewalEnabled: boolean;
+  setTicketRenewalEnabled: (enabled: boolean) => void;
+  pendingRetirementEntries: SavedHostEntry[];
+  setPendingRetirementEntries: (entries: SavedHostEntry[]) => void;
+  inFlightReconcileRef: React.RefObject<Promise<void> | null>;
+  projectReconcileGenRef: React.RefObject<ProfileGenerationGuard>;
+}
+
+function useS7CoreState(props: AppProps): S7CoreRefs {
+  const authGenRef = useRef(createProfileGenerationGuard());
+  const projectReconcileGenRef = useRef(createProfileGenerationGuard());
+  const [authResetKey, setAuthResetKey] = useState(0);
+  const fenceRef = useRef<AccessFenceCoordinator | null>(null);
+  if (fenceRef.current === null) {
+    fenceRef.current = createAccessFenceCoordinator({
+      storage: props.storage,
+      locks: props.locks ?? undefined,
+      broadcastChannelFactory: props.broadcastChannelFactory,
+      nowMs: props.nowMs,
+    });
+  }
+  useEffect(() => () => { fenceRef.current?.dispose(); }, []);
+  const [activeFence, setActiveFenceState] = useState<AccessFenceEntry | null>(null);
+  const activeFenceRef = useRef<AccessFenceEntry | null>(null);
+  const setActiveFence = (entry: AccessFenceEntry | null) => {
+    activeFenceRef.current = entry;
+    setActiveFenceState(entry);
+  };
+  const [fenceStorageError, setFenceStorageError] = useState(false);
+  const [leadershipState, setLeadershipStateRaw] = useState<TabLeadershipState | null>(null);
+  const leadershipStateRef = useRef<TabLeadershipState | null>(null);
+  const setLeadershipState = (st: TabLeadershipState | null) => {
+    leadershipStateRef.current = st;
+    setLeadershipStateRaw(st);
+  };
+  const leadershipCtrlRef = useRef<TabLeadershipController | null>(null);
+  const [takeoverEpoch, setTakeoverEpoch] = useState(0);
+  const [sessionRole, setSessionRoleRaw] = useState<DeviceRole | null>(null);
+  const sessionRoleRef = useRef<DeviceRole | null>(null);
+  const setSessionRole = (role: DeviceRole | null) => {
+    sessionRoleRef.current = role;
+    setSessionRoleRaw(role);
+  };
+  const [allowedProjects, setAllowedProjectsRaw] = useState<string[] | null>(null);
+  const allowedProjectsRef = useRef<string[] | null>(null);
+  const setAllowedProjects = (projects: string[] | null) => {
+    allowedProjectsRef.current = projects;
+    setAllowedProjectsRaw(projects);
+  };
+  const [effectiveVisibleProjects, setEffectiveVisibleRaw] = useState<string[]>([]);
+  const effectiveVisibleProjectsRef = useRef<string[]>([]);
+  const setEffectiveVisibleProjects = (projects: string[]) => {
+    effectiveVisibleProjectsRef.current = projects;
+    setEffectiveVisibleRaw(projects);
+  };
+  const [projectsReconciling, setProjectsReconcilingRaw] = useState(false);
+  const projectsReconcilingRef = useRef(false);
+  const setProjectsReconciling = (reconciling: boolean) => {
+    projectsReconcilingRef.current = reconciling;
+    setProjectsReconcilingRaw(reconciling);
+  };
+  const [emptyIntersection, setEmptyIntersectionRaw] = useState(false);
+  const emptyIntersectionRef = useRef(false);
+  const setEmptyIntersection = (empty: boolean) => {
+    emptyIntersectionRef.current = empty;
+    setEmptyIntersectionRaw(empty);
+  };
+  const [pendingManualProjectSwitch, setPendingSwitchRaw] = useState(false);
+  const pendingManualProjectSwitchRef = useRef(false);
+  const setPendingManualProjectSwitch = (pending: boolean) => {
+    pendingManualProjectSwitchRef.current = pending;
+    setPendingSwitchRaw(pending);
+  };
+  const accessRevisionRef = useRef<number | null>(null);
+  const [ticketRenewalEnabled, setTicketRenewalEnabled] = useState(false);
+  const [pendingRetirementEntries, setPendingRetirementEntries] = useState<SavedHostEntry[]>([]);
+  const inFlightReconcileRef = useRef<Promise<void> | null>(null);
+  return {
+    authGenRef, authResetKey, setAuthResetKey, fenceCoordinator: fenceRef.current,
+    activeFence, activeFenceRef, setActiveFence, fenceStorageError, setFenceStorageError,
+    leadershipState, leadershipStateRef, setLeadershipState, leadershipCtrlRef,
+    takeoverEpoch, setTakeoverEpoch, sessionRole, sessionRoleRef, setSessionRole,
+    allowedProjects, allowedProjectsRef, setAllowedProjects,
+    effectiveVisibleProjects, effectiveVisibleProjectsRef, setEffectiveVisibleProjects,
+    projectsReconciling, projectsReconcilingRef, setProjectsReconciling,
+    emptyIntersection, emptyIntersectionRef, setEmptyIntersection,
+    pendingManualProjectSwitch, pendingManualProjectSwitchRef, setPendingManualProjectSwitch,
+    accessRevisionRef, ticketRenewalEnabled, setTicketRenewalEnabled,
+    pendingRetirementEntries, setPendingRetirementEntries, inFlightReconcileRef, projectReconcileGenRef,
+  };
+}
+
+interface S7BridgeEnv {
+  props: AppProps;
+  windowTarget: WindowLike | undefined;
+  freeze: FreezeCoordinator;
+  local: ReturnType<typeof useAppLocalState>;
+  guardHandlers: ReturnType<typeof useAppGuardAndHandlers>;
+  runtime: ReturnType<typeof useWebPushRuntime>;
+  core: S7CoreRefs;
+}
+
+function enqueueTerminalWebPushCleanup(env: S7BridgeEnv, profile: ConnectionProfile | null): void {
+  if (!profile) return;
+  const entryId = deriveHostEntryId(profile);
+  const owner = readWebPushOwner(env.props.storage);
+  if (!owner || owner.entryId !== entryId) return;
+  const pending: PendingRemovalCleanup = { owner, endpoint: owner.endpoint };
+  void env.runtime.queue.enqueueWebPushOp(async () => {
+    if (env.runtime.pushRegistrationState.registration) {
+      await flushPendingRemovalCleanup(env.runtime.pushRegistrationState.registration, env.props.storage, pending);
+    } else {
+      env.runtime.pendingRemovalCleanupsRef.current.push(pending);
+    }
+    env.runtime.syncWebPushOwner();
+  });
+}
+
+function clearLiveScreenForFence(env: S7BridgeEnv): void {
+  env.local.liveFeedRef.current = null;
+  env.guardHandlers.guard.decisionAuthRef.current.liveFeedNonce = null;
+  env.guardHandlers.guard.decisionAuthRef.current.feedGeneration = null;
+  env.local.clearFeedUiRef.current?.();
+}
+
+async function reconcileS7RestrictedProjects(
+  env: S7BridgeEnv,
+  transport: RemoteTransport,
+  gen: number,
+  allowed: string[],
+  triggerFeed: (projectId?: string | null) => void,
+  recordNonTerminal: S7SessionBridge['applyNonTerminalFence'],
+): Promise<void> {
+  const { core, local, guardHandlers } = env;
+  const capturedReconcileGen = core.projectReconcileGenRef.current.advance();
+  core.setEffectiveVisibleProjects([]);
+  core.setEmptyIntersection(false);
+  core.setProjectsReconciling(true);
+  const stillValid = () =>
+    guardHandlers.guard.generationRef.current.isCurrent(gen)
+    && core.projectReconcileGenRef.current.isCurrent(capturedReconcileGen);
+  let res: { status: number; body: unknown };
+  try {
+    res = await transport.request<unknown>('GET', '/api/v1/projects');
+  } catch {
+    if (!stillValid()) {
+      settleAbandonedRestrictedLatch(core, capturedReconcileGen);
+      return;
+    }
+    core.setProjectsReconciling(false);
+    clearLiveScreenForFence(env);
+    core.setEffectiveVisibleProjects([]);
+    core.setEmptyIntersection(true);
+    guardHandlers.guard.syncDerivedDecisionBlock();
+    return;
+  }
+  if (!stillValid()) {
+    settleAbandonedRestrictedLatch(core, capturedReconcileGen);
+    return;
+  }
+  core.setProjectsReconciling(false);
+  if (res.status !== 200) {
+    clearLiveScreenForFence(env);
+    core.setEffectiveVisibleProjects([]);
+    core.setEmptyIntersection(true);
+    guardHandlers.guard.syncDerivedDecisionBlock();
+    return;
+  }
+  const parsed = extractVisibleProjectIds(res.body);
+  const visibleCore = parsed.ok ? parsed.projectIds : [];
+  const effective = computeEffectiveVisibleProjects(visibleCore, allowed);
+  core.setEffectiveVisibleProjects(effective);
+  const selection = selectRestrictedActiveProject({
+    currentActiveProjectId: local.activeProjectIdRef.current,
+    coreActiveProjectId: parsed.ok ? parsed.activeProjectId : null,
+    effectiveVisibleProjects: effective,
+  });
+  if (selection.emptyIntersection) {
+    clearLiveScreenForFence(env);
+    if (local.activeProjectIdRef.current !== null) guardHandlers.setActiveProjectId(null);
+    core.setEmptyIntersection(true);
+    core.setPendingManualProjectSwitch(false);
+    guardHandlers.guard.syncDerivedDecisionBlock();
+    return;
+  }
+  core.setEmptyIntersection(false);
+  if (selection.activeRemoved) {
+    const removed = local.activeProjectIdRef.current;
+    recordNonTerminal({
+      kind: 'project_forbidden',
+      projectId: removed,
+      allowedProjects: allowed,
+      accessRevision: core.accessRevisionRef.current ?? undefined,
+      reason: 'active_project_removed',
+    });
+    guardHandlers.setActiveProjectId(null);
+    core.setPendingManualProjectSwitch(true);
+    guardHandlers.guard.syncDerivedDecisionBlock();
+    return;
+  }
+  if (core.pendingManualProjectSwitchRef.current && local.activeProjectIdRef.current === null) {
+    return;
+  }
+  if (selection.nextProjectId && selection.nextProjectId !== local.activeProjectIdRef.current) {
+    guardHandlers.setActiveProjectId(selection.nextProjectId);
+    return;
+  }
+  if (selection.nextProjectId) {
+    triggerFeed(selection.nextProjectId);
+  }
+}
+
+function beginRestrictedReconcileLatch(core: S7CoreRefs, allowed: string[] | null): number {
+  const gen = core.projectReconcileGenRef.current.advance();
+  if (allowed !== null) {
+    core.setEffectiveVisibleProjects([]);
+    core.setEmptyIntersection(false);
+    core.setProjectsReconciling(true);
+  } else {
+    core.setProjectsReconciling(false);
+    core.setEmptyIntersection(false);
+    core.setPendingManualProjectSwitch(false);
+  }
+  return gen;
+}
+
+function settleAbandonedRestrictedLatch(core: S7CoreRefs, capturedGen: number): void {
+  if (!core.projectReconcileGenRef.current.isCurrent(capturedGen)) return;
+  if (core.allowedProjectsRef.current !== null && core.effectiveVisibleProjectsRef.current.length === 0) {
+    core.setEmptyIntersection(true);
+    core.setPendingManualProjectSwitch(false);
+  }
+  core.setProjectsReconciling(false);
+}
+
+function handleNonOkRemoteSessionResponse(
+  env: S7BridgeEnv,
+  res: { status: number; body: unknown },
+  capturedPreFetchReconcileGen: number,
+  triggerFeed: (projectId?: string | null) => void,
+  recordNonTerminal: S7SessionBridge['applyNonTerminalFence'],
+): RemoteSessionInfoResponse | null {
+  const { core, local } = env;
+  const ownsReconcile = () => core.projectReconcileGenRef.current.isCurrent(capturedPreFetchReconcileGen);
+  if (res.status === 404) {
+    if (!ownsReconcile() || core.projectsReconcilingRef.current) return null;
+    beginRestrictedReconcileLatch(core, null);
+    core.setTicketRenewalEnabled(false);
+    core.setSessionRole(null);
+    core.setAllowedProjects(null);
+    core.setEffectiveVisibleProjects([]);
+    triggerFeed();
+    return null;
+  }
+  if (res.status === 403) {
+    recordNonTerminal({
+      kind: extract403ErrorCode(res.body) === 'project_scope_forbidden' ? 'project_forbidden' : 'role_downgraded',
+      projectId: local.activeProjectIdRef.current,
+      pendingReconcile: false,
+      reason: extract403ErrorCode(res.body) || 'session_forbidden',
+    });
+    return null;
+  }
+  const info = res.status === 200 ? parseRemoteSessionInfo(res.body) : null;
+  if (!info && ownsReconcile() && !core.projectsReconcilingRef.current) {
+    triggerFeed();
+  }
+  return info;
+}
+
+async function runSingleFlightRemoteSession(
+  env: S7BridgeEnv,
+  transport: RemoteTransport,
+  gen: number,
+  triggerFeed: (projectId?: string | null) => void,
+  recordNonTerminal: S7SessionBridge['applyNonTerminalFence'],
+): Promise<void> {
+  const { core, local, guardHandlers } = env;
+  const profile = local.profileRef.current;
+  if (!profile) return;
+  const capturedPreFetchReconcileGen = core.projectReconcileGenRef.current.current();
+  let res: { status: number; body: unknown };
+  try {
+    res = await transport.request<unknown>('GET', REMOTE_SESSION_PATH);
+  } catch {
+    return;
+  }
+  if (!guardHandlers.guard.generationRef.current.isCurrent(gen)) return;
+  const info = handleNonOkRemoteSessionResponse(env, res, capturedPreFetchReconcileGen, triggerFeed, recordNonTerminal);
+  if (!info) return;
+  if (core.accessRevisionRef.current !== null && info.access_revision < core.accessRevisionRef.current) {
+    return;
+  }
+  const capturedSessionReconcileGen = beginRestrictedReconcileLatch(core, info.allowed_projects);
+  core.accessRevisionRef.current = info.access_revision;
+  core.setSessionRole(info.role);
+  core.setAllowedProjects(info.allowed_projects);
+  core.setTicketRenewalEnabled(info.ticket_renewal_enabled);
+  const fenceKey = accessFenceKey(profile);
+  const reconciled = await core.fenceCoordinator.reconcileAuthoritativeSession(
+    fenceKey,
+    { role: info.role, allowedProjects: info.allowed_projects, accessRevision: info.access_revision },
+    fenceKey,
+  );
+  if (!guardHandlers.guard.generationRef.current.isCurrent(gen)) {
+    settleAbandonedRestrictedLatch(core, capturedSessionReconcileGen);
+    return;
+  }
+  if (
+    !core.projectReconcileGenRef.current.isCurrent(capturedSessionReconcileGen)
+    || (core.accessRevisionRef.current !== null && info.access_revision < core.accessRevisionRef.current)
+  ) {
+    return;
+  }
+  if (reconciled.storageWriteFailed) core.setFenceStorageError(true);
+  core.setActiveFence(reconciled.fence);
+  void mergeRenewedTicketLocked(
+    {
+      identity: transportIdentityOf(profile),
+      role: info.role,
+      allowedProjects: info.allowed_projects,
+      accessRevision: info.access_revision,
+      hostKeyEpoch: info.host_key_epoch,
+    },
+    {
+      storage: env.props.storage,
+      locks: env.props.locks,
+      shouldCommit: () => guardHandlers.guard.generationRef.current.isCurrent(gen)
+        && (core.accessRevisionRef.current === null || info.access_revision >= core.accessRevisionRef.current),
+    },
+  ).then((merged) => {
+    if (merged.updated) local.setHostBook(merged.book);
+  }).catch(() => undefined);
+  if (info.allowed_projects !== null) {
+    await reconcileS7RestrictedProjects(env, transport, gen, info.allowed_projects, triggerFeed, recordNonTerminal);
+    return;
+  }
+  core.setProjectsReconciling(false);
+  core.setEffectiveVisibleProjects([]);
+  core.setEmptyIntersection(false);
+  core.setPendingManualProjectSwitch(false);
+  triggerFeed();
+}
+
+async function handleS7AccessUpdated(
+  env: S7BridgeEnv,
+  transport: RemoteTransport,
+  gen: number,
+  payload: AccessUpdatedEventPayload,
+  triggerFeed: (projectId?: string | null) => void,
+  recordNonTerminal: S7SessionBridge['applyNonTerminalFence'],
+  targetProjectId?: string | null,
+): Promise<void> {
+  const { core, local, guardHandlers, freeze } = env;
+  const profile = local.profileRef.current;
+  if (!profile || !guardHandlers.guard.generationRef.current.isCurrent(gen)) return;
+  if (core.accessRevisionRef.current !== null && payload.access_revision < core.accessRevisionRef.current) {
+    return;
+  }
+  const capturedAccessReconcileGen = beginRestrictedReconcileLatch(core, payload.allowed_projects);
+  const prevRole = core.sessionRoleRef.current;
+  core.accessRevisionRef.current = payload.access_revision;
+  const downgradedToViewer = payload.role === 'viewer' && prevRole !== 'viewer';
+  const activeProj = local.activeProjectIdRef.current ?? targetProjectId ?? null;
+  const activeProjForbidden = payload.allowed_projects !== null
+    && activeProj !== null
+    && !payload.allowed_projects.includes(activeProj);
+  if (downgradedToViewer) {
+    recordNonTerminal({
+      kind: 'role_downgraded',
+      role: 'viewer',
+      allowedProjects: payload.allowed_projects,
+      accessRevision: payload.access_revision,
+      reason: 'access_updated_viewer',
+    });
+  } else if (activeProjForbidden) {
+    recordNonTerminal({
+      kind: 'project_forbidden',
+      projectId: activeProj,
+      role: payload.role,
+      allowedProjects: payload.allowed_projects,
+      accessRevision: payload.access_revision,
+      reason: 'access_updated_project_removed',
+    });
+    guardHandlers.setActiveProjectId(null);
+    core.setPendingManualProjectSwitch(true);
+  } else {
+    core.authGenRef.current.advance();
+    core.setAuthResetKey((k) => k + 1);
+    freeze.refreshGenRef.current.advanceProfile();
+    clearLiveScreenForFence(env);
+    const fenceKey = accessFenceKey(profile);
+    const reconciled = await core.fenceCoordinator.reconcileAuthoritativeSession(
+      fenceKey,
+      { role: payload.role, allowedProjects: payload.allowed_projects, accessRevision: payload.access_revision },
+      fenceKey,
+    );
+    if (!guardHandlers.guard.generationRef.current.isCurrent(gen)) {
+      settleAbandonedRestrictedLatch(core, capturedAccessReconcileGen);
+      return;
+    }
+    if (
+      !core.projectReconcileGenRef.current.isCurrent(capturedAccessReconcileGen)
+      || (core.accessRevisionRef.current !== null && payload.access_revision < core.accessRevisionRef.current)
+    ) {
+      return;
+    }
+    if (reconciled.storageWriteFailed) core.setFenceStorageError(true);
+    core.setActiveFence(reconciled.fence);
+  }
+  core.setSessionRole(payload.role);
+  core.setAllowedProjects(payload.allowed_projects);
+  guardHandlers.guard.syncDerivedDecisionBlock();
+  if (payload.allowed_projects !== null) {
+    await reconcileS7RestrictedProjects(
+      env, transport, gen, payload.allowed_projects, triggerFeed, recordNonTerminal,
+    );
+    return;
+  }
+  core.setEffectiveVisibleProjects([]);
+  core.setEmptyIntersection(false);
+  core.setPendingManualProjectSwitch(false);
+  triggerFeed();
+}
+
+function createS7FenceActions(env: S7BridgeEnv) {
+  const { core, local, guardHandlers, freeze } = env;
+  const bumpAuthGen = () => {
+    const next = core.authGenRef.current.advance();
+    core.setAuthResetKey((k) => k + 1);
+    return next;
+  };
+  const applyTerminalFence = (kind: 'revoked' | 'key_rotation_required', reason?: string) => {
+    const profile = local.profileRef.current;
+    guardHandlers.guard.generationRef.current.advance();
+    core.projectReconcileGenRef.current.advance();
+    core.setProjectsReconciling(false);
+    bumpAuthGen();
+    freeze.onProfileScopeChange();
+    clearLiveScreenForFence(env);
+    guardHandlers.guard.disposeLiveTransportRef.current?.();
+    core.leadershipCtrlRef.current?.stop();
+    if (profile) {
+      const key = accessFenceKey(profile);
+      const now = env.props.nowMs?.() ?? Date.now();
+      core.setActiveFence({
+        key, kind, clearScreen: true, pendingReconcile: false, forbiddenProjects: [], updatedAt: now, reason,
+      });
+      void core.fenceCoordinator.recordFence({ key, kind, reason, nowMs: now }, key).then((res) => {
+        core.setActiveFence(res.entry);
+        if (res.storageWriteFailed) core.setFenceStorageError(true);
+      });
+      enqueueTerminalWebPushCleanup(env, profile);
+    }
+    guardHandlers.guard.syncDerivedDecisionBlock();
+  };
+  const applyNonTerminalFence: S7SessionBridge['applyNonTerminalFence'] = (input) => {
+    const profile = local.profileRef.current;
+    bumpAuthGen();
+    freeze.refreshGenRef.current.advanceProfile();
+    freeze.setFeedIsStale(true);
+    clearLiveScreenForFence(env);
+    if (input.role !== undefined) core.setSessionRole(input.role);
+    if (input.allowedProjects !== undefined) core.setAllowedProjects(input.allowedProjects);
+    if (profile) {
+      const key = accessFenceKey(profile);
+      const now = env.props.nowMs?.() ?? Date.now();
+      const prevForbidden = core.activeFenceRef.current?.forbiddenProjects ?? [];
+      const nextForbidden = input.projectId
+        ? Array.from(new Set([...prevForbidden, input.projectId])).sort()
+        : prevForbidden;
+      core.setActiveFence({
+        key,
+        kind: input.kind,
+        clearScreen: true,
+        pendingReconcile: Boolean(input.pendingReconcile),
+        forbiddenProjects: nextForbidden,
+        ...(input.role !== undefined ? { role: input.role } : {}),
+        ...(input.allowedProjects !== undefined ? { allowedProjects: input.allowedProjects } : {}),
+        ...(input.accessRevision !== undefined ? { accessRevision: input.accessRevision } : {}),
+        updatedAt: now,
+        ...(input.reason ? { reason: input.reason } : {}),
+      });
+      void core.fenceCoordinator.recordFence({
+        key,
+        kind: input.kind,
+        projectId: input.projectId,
+        role: input.role,
+        allowedProjects: input.allowedProjects,
+        accessRevision: input.accessRevision,
+        pendingReconcile: input.pendingReconcile,
+        reason: input.reason,
+        nowMs: now,
+      }, key).then((res) => {
+        core.setActiveFence(res.entry);
+        if (res.storageWriteFailed) core.setFenceStorageError(true);
+      });
+    }
+    guardHandlers.guard.syncDerivedDecisionBlock();
+  };
+  return { bumpAuthGen, applyTerminalFence, applyNonTerminalFence };
+}
+
+function useS7TabLeadershipEffect(env: S7BridgeEnv): boolean {
+  const { props, windowTarget, local, core, guardHandlers } = env;
+  const profile = local.profile;
+  const terminalFenced = Boolean(core.activeFence && isTerminalAccessFence(core.activeFence.kind));
+  const identityBlocked = guardHandlers.guard.identityResetBarrierRef.current;
+  const lockIdentity = profile && profile.mode === 'relay_e2ee'
+    ? leaderLockNameForProfile(profile)
+    : null;
+  const webLocks = resolveNavigatorWebLocks(props.leaderLocks, windowTarget?.navigator);
+  useEffect(() => {
+    if (!lockIdentity || terminalFenced || identityBlocked) {
+      core.leadershipCtrlRef.current?.stop();
+      core.leadershipCtrlRef.current = null;
+      core.setLeadershipState(null);
+      return;
+    }
+    const ctrl = createTabLeadershipController({
+      lockName: lockIdentity,
+      locks: webLocks,
+      onChange: (next) => {
+        core.setLeadershipState(next);
+        if (next.role === 'standby_other_tab' && next.standbyReason === 'ws_replaced_4001') {
+          guardHandlers.guard.disposeLiveTransportRef.current?.();
+        }
+      },
+    });
+    core.leadershipCtrlRef.current = ctrl;
+    ctrl.start();
+    return () => {
+      ctrl.stop();
+      if (core.leadershipCtrlRef.current === ctrl) core.leadershipCtrlRef.current = null;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [lockIdentity, terminalFenced, identityBlocked]);
+  if (!profile) return false;
+  if (profile.mode === 'direct_http') return true;
+  if (terminalFenced || identityBlocked) return false;
+  if (core.leadershipState && core.leadershipState.lockName === lockIdentity) {
+    return core.leadershipState.role === 'leader';
+  }
+  return webLocks === null;
+}
+
+function sameProjectList(a: readonly string[] | null, b: readonly string[] | null): boolean {
+  if (a === b) return true;
+  if (a === null || b === null || a.length !== b.length) return false;
+  const sortedA = [...a].sort();
+  const sortedB = [...b].sort();
+  return sortedA.every((v, i) => v === sortedB[i]);
+}
+
+function handleExternalNonTerminalFence(
+  env: S7BridgeEnv,
+  actions: ReturnType<typeof createS7FenceActions>,
+  entry: AccessFenceEntry,
+  wasReconciling: boolean,
+): void {
+  const { core, local, guardHandlers, freeze } = env;
+  const prevAllowed = core.allowedProjectsRef.current;
+  core.projectReconcileGenRef.current.advance();
+  actions.bumpAuthGen();
+  freeze.refreshGenRef.current.advanceProfile();
+  clearLiveScreenForFence(env);
+  if (
+    entry.accessRevision !== undefined
+    && (core.accessRevisionRef.current === null || entry.accessRevision > core.accessRevisionRef.current)
+  ) {
+    core.accessRevisionRef.current = entry.accessRevision;
+  }
+  if (entry.role !== undefined) core.setSessionRole(entry.role);
+  if (entry.allowedProjects !== undefined) core.setAllowedProjects(entry.allowedProjects);
+  const nextAllowed = core.allowedProjectsRef.current;
+  const scopeChanged = !sameProjectList(prevAllowed, nextAllowed);
+  if (nextAllowed !== null) {
+    const pruned = core.effectiveVisibleProjectsRef.current.filter(
+      (id) => nextAllowed.includes(id) && !entry.forbiddenProjects.includes(id),
+    );
+    core.setEffectiveVisibleProjects(pruned);
+  } else {
+    core.setEmptyIntersection(false);
+    core.setPendingManualProjectSwitch(false);
+  }
+  const activeProj = local.activeProjectIdRef.current;
+  const activeExcluded = activeProj !== null
+    && ((nextAllowed !== null && !nextAllowed.includes(activeProj))
+      || (entry.kind === 'project_forbidden' && entry.forbiddenProjects.includes(activeProj)));
+  if (activeExcluded) {
+    guardHandlers.setActiveProjectId(null);
+    core.setPendingManualProjectSwitch(true);
+  }
+  guardHandlers.guard.syncDerivedDecisionBlock();
+  const sess = local.activeSessionRef.current;
+  const activeOpen = Boolean(
+    sess.transport
+    && sess.connStateRef?.current.connected
+    && sess.connStateRef?.current.hostOnline
+    && guardHandlers.guard.generationRef.current.isCurrent(sess.gen),
+  );
+  const needsReconcile = nextAllowed !== null && (
+    scopeChanged
+    || wasReconciling
+    || entry.kind === 'project_forbidden'
+    || local.activeProjectIdRef.current === null
+    || !nextAllowed.includes(local.activeProjectIdRef.current)
+  );
+  if (needsReconcile && activeOpen && sess.transport) {
+    const activeTransport = sess.transport;
+    const activeGen = sess.gen;
+    void reconcileS7RestrictedProjects(
+      env,
+      activeTransport,
+      activeGen,
+      nextAllowed,
+      (proj) => { local.triggerFeedRef.current?.(activeTransport, activeGen, proj); },
+      actions.applyNonTerminalFence,
+    );
+    return;
+  }
+  if (nextAllowed !== null && core.effectiveVisibleProjectsRef.current.length === 0) {
+    core.setEmptyIntersection(true);
+    core.setPendingManualProjectSwitch(false);
+  }
+  core.setProjectsReconciling(false);
+}
+
+function useS7FenceSyncEffect(
+  env: S7BridgeEnv,
+  actions: ReturnType<typeof createS7FenceActions>,
+): void {
+  const { core, local, windowTarget } = env;
+  const profile = local.profile;
+  const fenceKey = profile ? accessFenceKey(profile) : null;
+  const actionsRef = useRef(actions);
+  actionsRef.current = actions;
+  const enforceRead = useCallback((key: string) => {
+    const read = core.fenceCoordinator.readEffectiveFence(key);
+    if (read.corruptOrUnreadable || read.storageWriteFailed) core.setFenceStorageError(true);
+    if (read.corruptOrUnreadable) {
+      core.projectReconcileGenRef.current.advance();
+      core.setProjectsReconciling(false);
+      clearLiveScreenForFence(env);
+      return;
+    }
+    const entry = read.fence;
+    if (!entry) {
+      if (core.activeFenceRef.current) core.setActiveFence(null);
+      return;
+    }
+    const prev = core.activeFenceRef.current;
+    const wasReconciling = core.projectsReconcilingRef.current;
+    core.setActiveFence(entry);
+    if (isTerminalAccessFence(entry.kind)) {
+      if (!prev || prev.kind !== entry.kind) {
+        actionsRef.current.applyTerminalFence(entry.kind, entry.reason);
+      }
+      return;
+    }
+    if (!prev || prev.updatedAt < entry.updatedAt || prev.kind !== entry.kind) {
+      handleExternalNonTerminalFence(env, actionsRef.current, entry, wasReconciling);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [core]);
+
+  useEffect(() => {
+    if (!fenceKey) {
+      core.setActiveFence(null);
+      return;
+    }
+    enforceRead(fenceKey);
+    const unsub = core.fenceCoordinator.subscribe((key, entry, origin) => {
+      if (key !== fenceKey) return;
+      if (origin === 'local') {
+        core.setActiveFence(entry);
+        env.guardHandlers.guard.syncDerivedDecisionBlock();
+        return;
+      }
+      if (entry === null) {
+        core.setActiveFence(null);
+        env.guardHandlers.guard.syncDerivedDecisionBlock();
+        return;
+      }
+      enforceRead(fenceKey);
+    });
+    const onWake = () => enforceRead(fenceKey);
+    windowTarget?.addEventListener?.('pageshow', onWake);
+    windowTarget?.document?.addEventListener?.('visibilitychange', onWake);
+    return () => {
+      unsub();
+      windowTarget?.removeEventListener?.('pageshow', onWake);
+      windowTarget?.document?.removeEventListener?.('visibilitychange', onWake);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [fenceKey, windowTarget]);
+}
+
+async function applyLocklessPreWriteSession(
+  env: S7BridgeEnv,
+  actions: ReturnType<typeof createS7FenceActions>,
+  args: {
+    transport: RemoteTransport;
+    profile: ConnectionProfile | null;
+    projectId: string | null;
+    writeKind: 'approval' | 'voice_intake' | 'voice_transcribe' | 'webpush_manage';
+  },
+  capturedGen: number,
+  isStillCurrent: () => boolean,
+  info: RemoteSessionInfoResponse,
+  checkLocal: (profile: ConnectionProfile | null, projectId: string | null) => boolean,
+): Promise<{ ok: true } | { ok: false; notice: string }> {
+  const { core } = env;
+  if (core.accessRevisionRef.current !== null && info.access_revision < core.accessRevisionRef.current) {
+    return { ok: false, notice: '收到过期权限快照，已阻止写操作' };
+  }
+  const payload: AccessUpdatedEventPayload = {
+    role: info.role,
+    allowed_projects: info.allowed_projects,
+    access_revision: info.access_revision,
+    host_key_epoch: info.host_key_epoch,
+  };
+  const triggerFeed = (proj?: string | null) => {
+    env.local.triggerFeedRef.current?.(args.transport, capturedGen, proj);
+  };
+  if (info.role === 'viewer') {
+    await handleS7AccessUpdated(
+      env, args.transport, capturedGen, payload, triggerFeed, actions.applyNonTerminalFence, args.projectId,
+    );
+    return { ok: false, notice: '当前设备已降级为只读访客（viewer），已阻止写操作' };
+  }
+  if (info.allowed_projects !== null) {
+    const scopedDenied = args.writeKind === 'webpush_manage'
+      ? (info.allowed_projects.length === 0 || (args.projectId !== null && !info.allowed_projects.includes(args.projectId)))
+      : (!args.projectId || !info.allowed_projects.includes(args.projectId));
+    if (scopedDenied) {
+      await handleS7AccessUpdated(
+        env, args.transport, capturedGen, payload, triggerFeed, actions.applyNonTerminalFence, args.projectId,
+      );
+      return { ok: false, notice: '当前项目无写权限，已阻止操作' };
+    }
+  }
+  core.accessRevisionRef.current = info.access_revision;
+  core.setSessionRole(info.role);
+  core.setAllowedProjects(info.allowed_projects);
+  if (info.allowed_projects !== null && args.projectId && !core.effectiveVisibleProjectsRef.current.includes(args.projectId)) {
+    await reconcileS7RestrictedProjects(
+      env, args.transport, capturedGen, info.allowed_projects, () => undefined, actions.applyNonTerminalFence,
+    );
+    if (!isStillCurrent()) return { ok: false, notice: '权限状态已变更，已取消写操作' };
+  }
+  return checkLocal(args.profile, args.projectId)
+    ? { ok: true }
+    : { ok: false, notice: '当前权限状态禁止写操作' };
+}
+
+async function verifyLocklessPreWriteSession(
+  env: S7BridgeEnv,
+  actions: ReturnType<typeof createS7FenceActions>,
+  args: {
+    transport: RemoteTransport | null;
+    profile: ConnectionProfile | null;
+    projectId: string | null;
+    writeKind: 'approval' | 'voice_intake' | 'voice_transcribe' | 'webpush_manage';
+  },
+  checkLocal: (profile: ConnectionProfile | null, projectId: string | null) => boolean,
+): Promise<{ ok: true } | { ok: false; notice: string }> {
+  const { core, props, windowTarget, guardHandlers } = env;
+  if (!checkLocal(args.profile, args.projectId)) {
+    return { ok: false, notice: '当前权限状态禁止写操作' };
+  }
+  const hasWebLocks = resolveNavigatorWebLocks(props.leaderLocks, windowTarget?.navigator) !== null;
+  if (hasWebLocks || !isRemoteSessionTransport(args.transport) || !args.transport) {
+    return { ok: true };
+  }
+  const capturedGen = guardHandlers.guard.generationRef.current.current();
+  const capturedAuthGen = core.authGenRef.current.current();
+  const isStillCurrent = () =>
+    guardHandlers.guard.generationRef.current.isCurrent(capturedGen)
+    && core.authGenRef.current.isCurrent(capturedAuthGen);
+  let res: { status: number; body: unknown };
+  try {
+    res = await args.transport.request<unknown>('GET', REMOTE_SESSION_PATH);
+  } catch {
+    return { ok: false, notice: '无法确认最新权限状态，已阻止写操作' };
+  }
+  if (!isStillCurrent()) {
+    return { ok: false, notice: '权限状态已变更，已取消写操作' };
+  }
+  if (res.status === 404) {
+    return checkLocal(args.profile, args.projectId) ? { ok: true } : { ok: false, notice: '当前权限状态禁止写操作' };
+  }
+  if (res.status === 403) {
+    const code = extract403ErrorCode(res.body);
+    actions.applyNonTerminalFence({
+      kind: code === 'project_scope_forbidden' ? 'project_forbidden' : 'role_downgraded',
+      projectId: args.projectId,
+      reason: code || 'prewrite_session_403',
+    });
+    return { ok: false, notice: '权限已变更或受限，已阻止写操作' };
+  }
+  const info = res.status === 200 ? parseRemoteSessionInfo(res.body) : null;
+  if (!info) return { ok: false, notice: '权限校验失败，已阻止写操作' };
+  return applyLocklessPreWriteSession(
+    env,
+    actions,
+    { ...args, transport: args.transport },
+    capturedGen,
+    isStillCurrent,
+    info,
+    checkLocal,
+  );
+}
+
+async function applyS7RenewedMetadata(
+  env: S7BridgeEnv,
+  res: RemoteTicketRenewResponse,
+  profile: ConnectionProfile,
+  transport: RemoteTransport,
+  guards: { capturedGen: number; capturedAuthGen: number },
+): Promise<boolean> {
+  const { core, props, local, guardHandlers } = env;
+  const isStillFresh = () =>
+    guardHandlers.guard.generationRef.current.isCurrent(guards.capturedGen)
+    && core.authGenRef.current.isCurrent(guards.capturedAuthGen)
+    && (core.accessRevisionRef.current === null || res.access_revision >= core.accessRevisionRef.current);
+  if (!isStillFresh()) return false;
+  let merged: Awaited<ReturnType<typeof mergeRenewedTicketLocked>>;
+  try {
+    merged = await mergeRenewedTicketLocked(
+      {
+        identity: transportIdentityOf(profile),
+        relayTicket: res.relay_ticket,
+        issuedTtlSec: res.issued_ttl_sec,
+        role: res.role,
+        allowedProjects: res.allowed_projects,
+        accessRevision: res.access_revision,
+      },
+      { storage: props.storage, locks: props.locks, shouldCommit: isStillFresh },
+    );
+  } catch {
+    return false;
+  }
+  if (!merged.updated || !merged.profile || !isStillFresh()) return false;
+  transport.updateRelayTicket?.(res.relay_ticket, transportIdentityOf(profile));
+  local.profileRef.current = merged.profile;
+  local.setHostBook(merged.book);
+  core.accessRevisionRef.current = res.access_revision;
+  core.setSessionRole(res.role);
+  core.setAllowedProjects(res.allowed_projects);
+  return true;
+}
+
+function createS7BridgeMethods(
+  env: S7BridgeEnv,
+  actions: ReturnType<typeof createS7FenceActions>,
+) {
+  const { core, local, guardHandlers } = env;
+  const isProjectScopeAllowed = (projectId: string | null) => {
+    const allowed = core.allowedProjectsRef.current;
+    if (allowed === null) return true;
+    return projectId !== null
+      && allowed.includes(projectId)
+      && core.effectiveVisibleProjectsRef.current.includes(projectId);
+  };
+  const runSessionSingleFlight = (
+    transport: RemoteTransport,
+    gen: number,
+    triggerFeed: (projectId?: string | null) => void,
+  ): Promise<void> => {
+    if (core.inFlightReconcileRef.current) return core.inFlightReconcileRef.current;
+    const promise = runSingleFlightRemoteSession(
+      env, transport, gen, triggerFeed, actions.applyNonTerminalFence,
+    ).finally(() => {
+      if (core.inFlightReconcileRef.current === promise) core.inFlightReconcileRef.current = null;
+    });
+    core.inFlightReconcileRef.current = promise;
+    return promise;
+  };
+  const checkPreWriteAllowed = (profile: ConnectionProfile | null, projectId: string | null): boolean => {
+    if (!profile) return false;
+    const read = core.fenceCoordinator.readEffectiveFence(accessFenceKey(profile));
+    if (read.corruptOrUnreadable) {
+      core.setFenceStorageError(true);
+      clearLiveScreenForFence(env);
+      return false;
+    }
+    if (read.fence) {
+      core.setActiveFence(read.fence);
+      if (isTerminalAccessFence(read.fence.kind)) {
+        actions.applyTerminalFence(read.fence.kind, read.fence.reason);
+        return false;
+      }
+      if (read.fence.kind === 'role_downgraded') return false;
+      if (read.fence.kind === 'project_forbidden' && (!projectId || read.fence.forbiddenProjects.includes(projectId))) {
+        return false;
+      }
+    }
+    if (core.sessionRoleRef.current === 'viewer') return false;
+    return isProjectScopeAllowed(projectId);
+  };
+  const verifyPreWriteAuthorization: S7SessionBridge['verifyPreWriteAuthorization'] = (args) =>
+    verifyLocklessPreWriteSession(env, actions, args, checkPreWriteAllowed);
+  const applyRenewedMetadata: S7SessionBridge['applyRenewedMetadata'] = (res, profile, transport, guards) =>
+    applyS7RenewedMetadata(env, res, profile, transport, guards);
+  const selectRestrictedProject = (projectId: string, triggerFeed: (projectId: string) => void) => {
+    const allowed = core.allowedProjectsRef.current;
+    if (
+      core.projectsReconcilingRef.current
+      || !core.effectiveVisibleProjectsRef.current.includes(projectId)
+      || (allowed !== null && !allowed.includes(projectId))
+    ) return;
+    core.projectReconcileGenRef.current.advance();
+    const sameProject = local.activeProjectIdRef.current === projectId;
+    core.setPendingManualProjectSwitch(false);
+    guardHandlers.setActiveProjectId(projectId);
+    const profile = local.profileRef.current;
+    if (profile && core.activeFenceRef.current?.kind === 'project_forbidden') {
+      void core.fenceCoordinator.reconcileAuthoritativeSession(
+        accessFenceKey(profile),
+        {
+          role: core.sessionRoleRef.current ?? 'operator',
+          allowedProjects: core.allowedProjectsRef.current,
+          accessRevision: core.accessRevisionRef.current ?? 0,
+        },
+        accessFenceKey(profile),
+      ).then((r) => core.setActiveFence(r.fence));
+    }
+    if (sameProject) triggerFeed(projectId);
+  };
+  return {
+    isProjectScopeAllowed, runSessionSingleFlight, checkPreWriteAllowed,
+    verifyPreWriteAuthorization, applyRenewedMetadata, selectRestrictedProject,
+  };
+}
+
+function useS7SessionBridge(args: Omit<S7BridgeEnv, 'core'>): S7SessionBridge {
+  const core = useS7CoreState(args.props);
+  const env: S7BridgeEnv = { ...args, core };
+  const actions = createS7FenceActions(env);
+  const canOpenTransport = useS7TabLeadershipEffect(env);
+  useS7FenceSyncEffect(env, actions);
+  const methods = createS7BridgeMethods(env, actions);
+  return {
+    authGenRef: core.authGenRef,
+    authResetKey: core.authResetKey,
+    bumpAuthGen: actions.bumpAuthGen,
+    fenceCoordinator: core.fenceCoordinator,
+    activeFence: core.activeFence,
+    activeFenceRef: core.activeFenceRef,
+    fenceStorageError: core.fenceStorageError,
+    leadershipState: core.leadershipState,
+    leadershipStateRef: core.leadershipStateRef,
+    leadershipCtrlRef: core.leadershipCtrlRef,
+    canOpenTransport,
+    takeoverEpoch: core.takeoverEpoch,
+    manualTakeover: () => {
+      core.leadershipCtrlRef.current?.manualTakeover();
+      core.setTakeoverEpoch((e) => e + 1);
+    },
+    sessionRole: core.sessionRole,
+    sessionRoleRef: core.sessionRoleRef,
+    allowedProjects: core.allowedProjects,
+    allowedProjectsRef: core.allowedProjectsRef,
+    effectiveVisibleProjects: core.effectiveVisibleProjects,
+    effectiveVisibleProjectsRef: core.effectiveVisibleProjectsRef,
+    projectsReconciling: core.projectsReconciling,
+    projectsReconcilingRef: core.projectsReconcilingRef,
+    emptyIntersection: core.emptyIntersection,
+    emptyIntersectionRef: core.emptyIntersectionRef,
+    pendingManualProjectSwitch: core.pendingManualProjectSwitch,
+    pendingManualProjectSwitchRef: core.pendingManualProjectSwitchRef,
+    accessRevisionRef: core.accessRevisionRef,
+    ticketRenewalEnabled: core.ticketRenewalEnabled,
+    pendingRetirementEntries: core.pendingRetirementEntries,
+    setPendingRetirementEntries: core.setPendingRetirementEntries,
+    isProjectScopeAllowed: methods.isProjectScopeAllowed,
+    applyTerminalFence: actions.applyTerminalFence,
+    applyNonTerminalFence: actions.applyNonTerminalFence,
+    onOnlineSessionReady: methods.runSessionSingleFlight,
+    onAccessUpdated: (transport, gen, payload, triggerFeed) =>
+      handleS7AccessUpdated(env, transport, gen, payload, triggerFeed, actions.applyNonTerminalFence),
+    onForbidden403: (transport, gen, body, projectId, triggerFeed) => {
+      const code = extract403ErrorCode(body);
+      actions.applyNonTerminalFence({
+        kind: code === 'role_forbidden_write' ? 'role_downgraded' : 'project_forbidden',
+        projectId,
+        pendingReconcile: true,
+        reason: code || 'http_403',
+      });
+      void methods.runSessionSingleFlight(transport, gen, triggerFeed);
+    },
+    retryProjects: async (transport, gen, triggerFeed) => {
+      if (!transport || core.allowedProjectsRef.current === null) return;
+      await reconcileS7RestrictedProjects(
+        env, transport, gen, core.allowedProjectsRef.current, triggerFeed, actions.applyNonTerminalFence,
+      );
+    },
+    selectRestrictedProject: methods.selectRestrictedProject,
+    checkPreWriteAllowed: methods.checkPreWriteAllowed,
+    verifyPreWriteAuthorization: methods.verifyPreWriteAuthorization,
+    resetForProfile: () => {
+      core.projectReconcileGenRef.current.advance();
+      core.setProjectsReconciling(false);
+      core.setSessionRole(null);
+      core.setAllowedProjects(null);
+      core.setEffectiveVisibleProjects([]);
+      core.setEmptyIntersection(false);
+      core.setPendingManualProjectSwitch(false);
+      core.setTicketRenewalEnabled(false);
+      core.accessRevisionRef.current = null;
+      core.inFlightReconcileRef.current = null;
+    },
+    onTransportReset: () => {
+      core.projectReconcileGenRef.current.advance();
+      core.setProjectsReconciling(false);
+    },
+    applyRenewedMetadata: methods.applyRenewedMetadata,
+  };
+}
+
+function useS7TicketRenewalEffect(args: {
+  props: AppProps;
+  profile: ConnectionProfile | null;
+  profileRef: React.RefObject<ConnectionProfile | null>;
+  session: ReturnType<typeof useAppController>['session'];
+  s7: S7SessionBridge;
+  generationRef: React.RefObject<ProfileGenerationGuard>;
+}): void {
+  const { props, profile, profileRef, session, s7, generationRef } = args;
+  const transport = session.transport;
+  const active = Boolean(
+    profile
+    && profile.mode === 'relay_e2ee'
+    && transport
+    && isRemoteSessionTransport(transport)
+    && s7.ticketRenewalEnabled
+    && s7.canOpenTransport
+    && session.connState.connected
+    && session.connState.hostOnline
+    && !(s7.activeFence && isTerminalAccessFence(s7.activeFence.kind)),
+  );
+  useEffect(() => {
+    if (!active || !transport || !profile) return;
+    const capturedGen = generationRef.current.current();
+    const scheduler: TicketRenewalScheduler = createTicketRenewalScheduler({
+      initialTicket: profileRef.current?.relayTicket ?? profile.relayTicket,
+      persistedIssuedTtlSec: profileRef.current?.issuedTtlSec ?? profile.issuedTtlSec ?? null,
+      renewWindowSec: props.renewWindowSec,
+      nowMs: props.nowMs,
+      renew: async (): Promise<TicketRenewAttemptResult> => {
+        const capturedAuthGen = s7.authGenRef.current.current();
+        const res = await transport.request<unknown>('POST', REMOTE_TICKET_RENEW_PATH, { body: {} });
+        if (!generationRef.current.isCurrent(capturedGen)) {
+          return { kind: 'terminal_error', error: 'stale_transport_gen' };
+        }
+        if (!s7.authGenRef.current.isCurrent(capturedAuthGen)) {
+          return { kind: 'stale_discarded' };
+        }
+        if (res.status === 404) return { kind: 'unsupported_404' };
+        if (res.status === 401 || res.status === 403) {
+          return { kind: 'terminal_error', status: res.status, error: extract403ErrorCode(res.body) || 'renew_forbidden' };
+        }
+        if (res.status === 200) {
+          const parsed = parseRenewResponse(res.body);
+          if (parsed) {
+            const currentProfile = profileRef.current ?? profile;
+            const applied = await s7.applyRenewedMetadata(parsed, currentProfile, transport, {
+              capturedGen,
+              capturedAuthGen,
+            });
+            if (!applied) return { kind: 'stale_discarded' };
+            if (!generationRef.current.isCurrent(capturedGen) || !s7.authGenRef.current.isCurrent(capturedAuthGen)) {
+              return { kind: 'stale_discarded' };
+            }
+            return { kind: 'renewed', response: parsed };
+          }
+        }
+        return { kind: 'retryable_error', error: `http_${res.status}` };
+      },
+      onExpired: () => {
+        session.applyConnStatus({
+          connected: false,
+          hostOnline: false,
+          note: '中继凭证已过期，请重新配对',
+          phase: 'ticket_expired',
+        });
+        transport.close();
+      },
+    });
+    scheduler.start();
+    return () => { scheduler.stop(); };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [active, transport, profile]);
+}
+
 interface AppControllerWiring {
   props: AppProps;
   windowTarget: WindowLike | undefined;
@@ -4095,10 +5903,11 @@ interface AppControllerWiring {
   guardHandlers: ReturnType<typeof useAppGuardAndHandlers>;
   runtime: ReturnType<typeof useWebPushRuntime>;
   tryReleaseIdentityResetBarrier: ReturnType<typeof useAppIdentityResetRelease>;
+  s7: S7SessionBridge;
 }
 
 function useAppControllerForApp(args: AppControllerWiring) {
-  const { props, windowTarget, freeze, local, guardHandlers, runtime } = args;
+  const { props, windowTarget, freeze, local, guardHandlers, runtime, s7 } = args;
   const guard = guardHandlers.guard;
   return useAppController({
     windowTarget, storage: props.storage, locks: props.locks,
@@ -4111,7 +5920,7 @@ function useAppControllerForApp(args: AppControllerWiring) {
     disposeLiveTransportRef: guard.disposeLiveTransportRef,
     retiredPublicKeyRef: guard.retiredPublicKeyRef, pendingIdentityResetRef: guard.pendingIdentityResetRef,
     deferredStorageSyncRef: local.deferredStorageSyncRef, mutationGuard: guard.mutationGuard,
-    onDecisionHandlerChange: props.onDecisionHandlerChange,
+    onDecisionHandlerChange: props.onDecisionHandlerChange, s7,
     hostBook: local.hostBook, hostBookRef: local.hostBookRef,
     profile: local.profile, profileRef: local.profileRef, draft: local.draft, deviceKeys: local.deviceKeys,
     localActiveEntryId: local.localActiveEntryId, localActiveEntryIdRef: local.localActiveEntryIdRef,
@@ -4143,8 +5952,12 @@ interface AppWebPushExtrasWiring extends AppControllerWiring {
 }
 
 function useAppWebPushExtras(args: AppWebPushExtrasWiring) {
-  const { props, windowTarget, freeze, local, guardHandlers, runtime, session } = args;
+  const { props, windowTarget, freeze, local, guardHandlers, runtime, session, s7 } = args;
   const guard = guardHandlers.guard;
+  const isStandby = Boolean(
+    s7.leadershipStateRef.current?.role === 'standby_other_tab'
+    || (local.profile?.mode === 'relay_e2ee' && !s7.canOpenTransport),
+  );
   return usePwaExtras({
     storage: props.storage, locks: props.locks,
     oldHostCleanupTimeoutMs: props.oldHostCleanupTimeoutMs,
@@ -4154,6 +5967,7 @@ function useAppWebPushExtras(args: AppWebPushExtrasWiring) {
     activeTransport: session.transport, hostBook: local.hostBook,
     profile: local.profile, entryId: local.localActiveEntryId,
     activeEntryId: local.localActiveEntryId, activeProfile: local.profile,
+    activeProjectId: local.activeProjectId, s7, isStandby,
     connStateRef: session.connStateRef,
     pendingRemovalCleanupsRef: runtime.pendingRemovalCleanupsRef,
     syncWebPushOwner: runtime.syncWebPushOwner, onBusyChange: runtime.setWebPushBusy,
@@ -4165,6 +5979,42 @@ function useAppWebPushExtras(args: AppWebPushExtrasWiring) {
   });
 }
 
+function makeBeforeVoiceWrite(
+  s7: S7SessionBridge,
+  session: ReturnType<typeof useAppController>['session'],
+  local: ReturnType<typeof useAppLocalState>,
+  generationRef: React.RefObject<ProfileGenerationGuard>,
+) {
+  return async (kind: 'voice_intake' | 'voice_transcribe', projectId: string): Promise<boolean> => {
+    const targetProjectId = projectId.trim() || null;
+    if (local.activeProjectIdRef.current !== null && targetProjectId !== local.activeProjectIdRef.current) {
+      session.setNotice('目标项目与当前活动项目不一致，已阻止语音写操作');
+      return false;
+    }
+    const capturedGen = generationRef.current.current();
+    const capturedAuthGen = s7.authGenRef.current.current();
+    const res = await s7.verifyPreWriteAuthorization({
+      transport: session.transport,
+      profile: local.profileRef.current,
+      projectId: targetProjectId,
+      writeKind: kind,
+    });
+    if (!res.ok) {
+      session.setNotice(res.notice);
+      return false;
+    }
+    if (!generationRef.current.isCurrent(capturedGen) || !s7.authGenRef.current.isCurrent(capturedAuthGen)) {
+      session.setNotice('权限状态已变更，已取消语音写操作');
+      return false;
+    }
+    if (local.activeProjectIdRef.current !== null && targetProjectId !== local.activeProjectIdRef.current) {
+      session.setNotice('当前活动项目已变更，已取消语音写操作');
+      return false;
+    }
+    return true;
+  };
+}
+
 export function App(props: AppProps = {}) {
   const { storage, windowTarget: explicitWindowTarget } = props;
   const windowTarget = resolveWindowTarget(explicitWindowTarget);
@@ -4173,63 +6023,79 @@ export function App(props: AppProps = {}) {
   const local = useAppLocalState(storage, windowTarget);
   const guardHandlers = useAppGuardAndHandlers(local, freeze, storage, windowTarget);
   const tryReleaseIdentityResetBarrier = useAppIdentityResetRelease(local, guardHandlers, storage, windowTarget);
+  const s7 = useS7SessionBridge({ props, windowTarget, freeze, local, guardHandlers, runtime });
+  const prevProfileRef = useRef(local.profile);
+  if (prevProfileRef.current !== local.profile) {
+    prevProfileRef.current = local.profile;
+    s7.resetForProfile(local.profile);
+  }
   const wiring = {
-    props, windowTarget, freeze, local, guardHandlers, runtime, tryReleaseIdentityResetBarrier,
+    props, windowTarget, freeze, local, guardHandlers, runtime, tryReleaseIdentityResetBarrier, s7,
   };
   const { session, actions, controls, appActions } = useAppControllerForApp(wiring);
+  useS7TicketRenewalEffect({
+    props, profile: local.profile, profileRef: local.profileRef,
+    session, s7, generationRef: guardHandlers.guard.generationRef,
+  });
   const { tab, setTab, hostBook, profile, localActiveEntryId, draft, deviceKeys,
     highlightedApprovalId, ambiguousDeepLink, missingHostId } = local;
-  const writeFreeze = deriveWriteFreezeState({
-    isBrowserOnline: freeze.isBrowserOnline,
-    connState: session.connState,
-    feedIsStale: freeze.feedIsStale,
-    authBlocked: freeze.primaryAuthBlockedRef.current,
-    hasProfile: profile !== null,
-  });
+  const writeFreeze = deriveSessionWriteFreeze(freeze, session.connState, profile, s7, local.activeProjectId);
   freeze.writeFreezeRef.current = writeFreeze;
   useEffect(() => { guardHandlers.guard.syncDerivedDecisionBlock(); });
   local.clearFeedUiRef.current = () => { session.setFeedState(null); };
+  local.triggerFeedRef.current = (t, gen, proj) => {
+    void session.refreshFeed(t, gen, proj !== undefined ? proj : local.activeProjectIdRef.current);
+  };
+  local.activeSessionRef.current = {
+    transport: session.transport,
+    gen: session.sessionGen,
+    connStateRef: session.connStateRef,
+  };
   const webPush = useAppWebPushExtras({ ...wiring, session, appActions, writeFreeze });
   const effectiveDraft = draft ?? buildDefaultProfileForKeys(deviceKeys ?? { publicKey: '', privateKeyPkcs8: '' });
   const isDecisionDisabled = makeDecisionDisabled(
-    writeFreeze.frozen, freeze.approvalTrackerRef.current, localActiveEntryId,
+    writeFreeze.frozen || s7.sessionRole === 'viewer',
+    freeze.approvalTrackerRef.current, localActiveEntryId,
     session.feedState?.feed.project_id ?? effectiveDraft.hostId, session.feedState?.feed ?? null,
   );
+  const confirmRetireHost = (entryId: string) => {
+    const entry = hostBook.hosts.find((h) => h.id === entryId);
+    s7.setPendingRetirementEntries(s7.pendingRetirementEntries.filter((h) => h.id !== entryId));
+    if (entry) void s7.fenceCoordinator.removeFence(accessFenceKey(entry.profile));
+    void controls.removeHost(entryId);
+  };
   return (
     <AppView
-      tab={tab}
-      setTab={setTab}
-      localActiveEntryId={localActiveEntryId}
-      missingHostId={missingHostId}
+      tab={tab} setTab={setTab} localActiveEntryId={localActiveEntryId} missingHostId={missingHostId}
       title={session.feedState?.feed.project_id ?? profile?.hostId ?? '未连接'}
-      connState={session.connState}
-      notice={session.notice}
+      connState={session.connState} notice={session.notice}
       feed={session.feedState?.feed ?? null}
       approvalsCount={session.feedState?.feed.pending_approvals?.length ?? 0}
       onRefresh={() => void session.refreshFeedWithOptions({ manual: true })}
       onDecision={(item, decision) => void session.handleDecision(item, decision)}
-      draft={effectiveDraft}
-      onDraftChange={local.setDraft}
-      onApply={() => void actions.applyDraft()}
-      deviceKey={deviceKeys?.publicKey ?? ''}
-      onCopyPublicKey={actions.copyDevicePublicKey}
-      onImportPairing={actions.importPairingInput}
-      onResetKeys={() => void actions.resetDeviceKeys()}
-      transport={session.transport}
-      onNotice={session.setNotice}
-      hostBook={hostBook}
-      highlightedApprovalId={highlightedApprovalId}
-      ambiguousDeepLink={ambiguousDeepLink}
+      draft={effectiveDraft} onDraftChange={local.setDraft} onApply={() => void actions.applyDraft()}
+      deviceKey={deviceKeys?.publicKey ?? ''} onCopyPublicKey={actions.copyDevicePublicKey}
+      onImportPairing={actions.importPairingInput} onResetKeys={() => void actions.resetDeviceKeys()}
+      transport={session.transport} onNotice={session.setNotice} hostBook={hostBook}
+      highlightedApprovalId={highlightedApprovalId} ambiguousDeepLink={ambiguousDeepLink}
       onPickAmbiguousHost={(entryId) => void controls.pickAmbiguousHost(entryId)}
       onSwitchHost={(entryId) => void controls.switchHost(entryId)}
       onRemoveHost={(entryId) => void controls.removeHost(entryId)}
-      onAddHost={actions.addHostDraft}
-      writeFreeze={writeFreeze}
-      isDecisionDisabled={isDecisionDisabled}
-      webPushEnabled={webPush.enabled}
-      webPushDisabled={webPush.disabled}
-      webPushHint={webPush.hint}
-      onToggleWebPush={webPush.toggle}
+      onAddHost={actions.addHostDraft} writeFreeze={writeFreeze} isDecisionDisabled={isDecisionDisabled}
+      webPushEnabled={webPush.enabled} webPushDisabled={webPush.disabled}
+      webPushHint={webPush.hint} onToggleWebPush={webPush.toggle}
+      sessionRole={s7.sessionRole} leadershipState={s7.leadershipState}
+      onManualTakeover={s7.manualTakeover} fenceStorageError={s7.fenceStorageError}
+      activeFence={s7.activeFence} allowedProjects={s7.allowedProjects}
+      effectiveVisibleProjects={s7.effectiveVisibleProjects} projectsReconciling={s7.projectsReconciling}
+      activeProjectId={local.activeProjectId}
+      emptyIntersection={s7.emptyIntersection} pendingManualProjectSwitch={s7.pendingManualProjectSwitch}
+      pendingRetirementEntries={s7.pendingRetirementEntries} authResetKey={s7.authResetKey}
+      onRetryProjects={() => void s7.retryProjects(session.transport, session.sessionGen, (p) => { void session.refreshFeed(session.transport, session.sessionGen, p); })}
+      onSelectProject={(pid) => s7.selectRestrictedProject(pid, (p) => { void session.refreshFeed(session.transport, session.sessionGen, p); })}
+      onConfirmRetireHost={confirmRetireHost}
+      onDismissRetireHost={() => s7.setPendingRetirementEntries([])}
+      onBeforeVoiceWrite={makeBeforeVoiceWrite(s7, session, local, guardHandlers.guard.generationRef)}
     />
   );
 }
