@@ -1,11 +1,11 @@
 {
   "name": "@synodx/pwa",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "type": "module",
   "private": true,
   "license": "LicenseRef-MITNC-1.1",
   "dependencies": {
-    "@synodx/protocol": "0.1.0",
+    "@synodx/protocol": "0.2.0",
     "react": "^19.1.0",
     "react-dom": "^19.1.0"
   },
