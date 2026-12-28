@@ -20,13 +20,21 @@ import {
 } from './rateLimiter.js';
 import { CiphertextRingBuffer } from './ringBuffer.js';
 import { serveStaticPwa } from './staticPwa.js';
-import { handleWeComEgress } from './wecomEgress.js';
+import { WeComCallbackTunnel, type CallbackTunnelRuntime } from './wecomCallbackTunnel.js';
+import { WeComTokenCache, handleWeComEgress } from './wecomEgress.js';
 
 export interface BlindRelayOptions {
   hostSecret: string;
   ticketSecret: string;
   pwaDistDir?: string;
   enableWeComEgress?: boolean;
+  enableWeComCallback?: boolean;
+  wecomCallbackHostId?: string;
+  wecomCallbackTimeoutMs?: number;
+  wecomAllowedPwaOrigins?: string[];
+  wecomEgressTimeoutMs?: number;
+  allowLoopbackWeComUrl?: boolean;
+  callbackRateLimit?: { capacity: number; refillPerSec: number };
   maxFrameBytes?: number;
   maxBufferedFramesPerChannel?: number;
   bufferTtlMs?: number;
@@ -71,6 +79,8 @@ interface RelayRuntime {
   frameLimiter: TokenBucketRateLimiter;
   egressLimiter: TokenBucketRateLimiter;
   ring: CiphertextRingBuffer;
+  wecomTokenCache: WeComTokenCache;
+  wecomCallbackTunnel: WeComCallbackTunnel;
   hosts: Map<string, { ws: WebSocket; since: number }>;
   clients: Map<string, WebSocket>;
   routedFrames: number;
@@ -220,6 +230,11 @@ function handleEgressRequest(ctx: RelayRuntime, req: IncomingMessage, res: Serve
   tracked = handleWeComEgress(req, res, {
     fetchFn: ctx.options.fetchFn,
     signal: ctx.shutdownController.signal,
+    tokenCache: ctx.wecomTokenCache,
+    timeoutMs: ctx.options.wecomEgressTimeoutMs,
+    allowedPwaOrigins: ctx.options.wecomAllowedPwaOrigins,
+    allowLoopbackUrl: ctx.options.allowLoopbackWeComUrl,
+    nowMs: ctx.nowMs,
   })
     .then((status) => {
       ctx.metrics.inc(status === 200 ? 'wecom_egress_ok' : 'wecom_egress_err');
@@ -247,6 +262,15 @@ function createHttpHandler(ctx: RelayRuntime): (req: IncomingMessage, res: Serve
     }
     if (req.method === 'POST' && parsed.pathname === '/egress/wecom') {
       handleEgressRequest(ctx, req, res);
+      return;
+    }
+    if (parsed.pathname === '/callback/wecom') {
+      const tracked = ctx.wecomCallbackTunnel.handle(req, res)
+        .finally(() => {
+          ctx.activeHttpRequests.delete(tracked);
+          ctx.notifyDrainWaiters();
+        });
+      ctx.activeHttpRequests.add(tracked);
       return;
     }
     if (req.method === 'GET' && (parsed.pathname === '/pwa' || parsed.pathname.startsWith('/pwa/'))) {
@@ -382,6 +406,15 @@ function createMessageHandler(ctx: RelayRuntime, ws: WebSocket, meta: AuthedMeta
       sendFrame(ws, { type: 'pong', ts: typeof msg.ts === 'number' ? msg.ts : Date.now() });
       return;
     }
+    if (msg.type === 'wecom_callback_res') {
+      if (meta.role !== 'host') {
+        ctx.metrics.inc('identity_mismatches');
+        sendFrame(ws, { type: 'error', code: 'callback_identity_mismatch', message: 'Callback identity mismatch' });
+        return;
+      }
+      ctx.wecomCallbackTunnel.handleHostResponse(ws, meta.hostId, msg);
+      return;
+    }
     if (msg.type === 'revoke_channel' && meta.role === 'host' && typeof msg.channel_id === 'string') {
       const targetKey = ctx.clientKey(meta.hostId, msg.channel_id);
       const targetWs = ctx.clients.get(targetKey);
@@ -443,7 +476,10 @@ function handleConnection(ctx: RelayRuntime, ws: WebSocket, _req: IncomingMessag
   const nowSec = Math.floor(ctx.nowMs() / 1000);
   if (meta.role === 'host') {
     const prev = ctx.hosts.get(meta.hostId);
-    if (prev && prev.ws !== ws) prev.ws.close(4001, 'replaced_by_newer_host');
+    if (prev && prev.ws !== ws) {
+      ctx.wecomCallbackTunnel.abortForHostSocket(prev.ws);
+      prev.ws.close(4001, 'replaced_by_newer_host');
+    }
     ctx.hosts.set(meta.hostId, { ws, since: nowSec });
     sendFrame(ws, { type: 'welcome', role: 'host', host_id: meta.hostId, host_online: true, max_frame_bytes: ctx.maxFrameBytes, server_time: nowSec });
     broadcastPresence(ctx, meta.hostId, true, nowSec);
@@ -468,6 +504,7 @@ function handleConnection(ctx: RelayRuntime, ws: WebSocket, _req: IncomingMessag
   }
   ws.on('message', createMessageHandler(ctx, ws, meta));
   ws.on('close', () => {
+    if (meta.role === 'host') ctx.wecomCallbackTunnel.abortForHostSocket(ws);
     if (meta.role === 'host' && ctx.hosts.get(meta.hostId)?.ws === ws) {
       ctx.hosts.delete(meta.hostId);
       broadcastPresence(ctx, meta.hostId, false, Math.floor(ctx.nowMs() / 1000));
@@ -558,6 +595,21 @@ function createRelayRuntime(options: BlindRelayOptions): RelayRuntime {
       ? parseTrustedProxiesEnv(options.trustedProxies.join(','))
       : [];
   const wss = new WebSocketServer({ noServer: true, maxPayload: maxFrameBytes });
+  const wecomTokenCache = new WeComTokenCache(options.fetchFn ?? globalThis.fetch, nowMs);
+  const callbackRuntime: CallbackTunnelRuntime = {
+    get draining() { return ctx.draining; },
+    get hosts() { return ctx.hosts; },
+    get metrics() { return ctx.metrics; },
+    get shutdownController() { return ctx.shutdownController; },
+    get nowMs() { return ctx.nowMs; },
+    notifyDrainWaiters: () => ctx.notifyDrainWaiters(),
+  };
+  const wecomCallbackTunnel = new WeComCallbackTunnel({
+    enableWeComCallback: options.enableWeComCallback,
+    wecomCallbackHostId: options.wecomCallbackHostId,
+    callbackTimeoutMs: options.wecomCallbackTimeoutMs,
+    callbackRateLimit: options.callbackRateLimit,
+  }, callbackRuntime);
   const ctx: RelayRuntime = {
     options,
     nowMs,
@@ -591,6 +643,8 @@ function createRelayRuntime(options: BlindRelayOptions): RelayRuntime {
       maxTotalBytes: options.maxBufferedBytes ?? 32 * 1024 * 1024,
       maxBuckets: options.maxBufferedBuckets ?? 512,
     }),
+    wecomTokenCache,
+    wecomCallbackTunnel,
     hosts: new Map(),
     clients: new Map(),
     routedFrames: 0,
@@ -612,6 +666,7 @@ function createRelayRuntime(options: BlindRelayOptions): RelayRuntime {
     isDrained: () =>
       ctx.wss.clients.size === 0 && ctx.activeHttpRequests.size === 0 && ctx.pendingUpgradeSockets.size === 0,
   };
+  wecomCallbackTunnel.attachShutdown();
   ctx.server.on('request', createHttpHandler(ctx));
   ctx.server.on('upgrade', (req, socket, head) => handleUpgradeRequest(ctx, req, socket, head));
   wss.on('connection', (ws: WebSocket, req: IncomingMessage, meta: AuthedMeta) =>

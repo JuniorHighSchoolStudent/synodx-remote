@@ -1,5 +1,6 @@
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { isSafeHostId } from '@synodx/protocol';
 import { parseTrustedProxiesEnv } from './rateLimiter.js';
 import { createBlindRelayServer } from './server.js';
 
@@ -10,6 +11,13 @@ export interface RelayCliConfig {
   ticketSecret: string;
   pwaDistDir?: string;
   enableWeComEgress: boolean;
+  enableWeComCallback: boolean;
+  wecomCallbackHostId?: string;
+  wecomCallbackTimeoutMs: number;
+  wecomAllowedPwaOrigins: string[];
+  wecomEgressTimeoutMs: number;
+  callbackRatePerSec: number;
+  callbackBurst: number;
   drainTimeoutMs: number;
   maxHosts: number;
   maxClientsPerHost: number;
@@ -40,6 +48,49 @@ function parsePositiveIntEnv(env: NodeJS.ProcessEnv, name: string, fallback: num
   return value;
 }
 
+function parseBooleanEnv(env: NodeJS.ProcessEnv, name: string): boolean {
+  const raw = env[name]?.trim() ?? '';
+  if (raw === '') return false;
+  if (raw === 'true') return true;
+  if (raw === 'false') return false;
+  throw new Error(`invalid_${name.toLowerCase()}`);
+}
+
+function parseCallbackTimeoutEnv(env: NodeJS.ProcessEnv): number {
+  const value = parsePositiveIntEnv(env, 'RELAY_WECOM_CALLBACK_TIMEOUT_MS', 3000);
+  if (value > 4000) throw new Error('invalid_relay_wecom_callback_timeout_ms');
+  return value;
+}
+
+function parseEgressTimeoutEnv(env: NodeJS.ProcessEnv): number {
+  const value = parsePositiveIntEnv(env, 'RELAY_WECOM_EGRESS_TIMEOUT_MS', 8000);
+  if (value > 2147483647) throw new Error('invalid_relay_wecom_egress_timeout_ms');
+  return value;
+}
+
+function parseAllowedPwaOriginsEnv(env: NodeJS.ProcessEnv): string[] {
+  const raw = env.RELAY_WECOM_ALLOWED_PWA_ORIGINS;
+  if (raw === undefined || raw.trim() === '') return [];
+  const origins: string[] = [];
+  for (const token of raw.split(',')) {
+    const entry = token.trim();
+    let parsed: URL;
+    try {
+      parsed = new URL(entry);
+    } catch {
+      throw new Error('invalid_relay_wecom_allowed_pwa_origins');
+    }
+    if (
+      parsed.protocol !== 'https:' || parsed.username || parsed.password ||
+      parsed.pathname !== '/' || parsed.search || parsed.hash || parsed.origin !== entry
+    ) {
+      throw new Error('invalid_relay_wecom_allowed_pwa_origins');
+    }
+    origins.push(parsed.origin);
+  }
+  return origins;
+}
+
 export function resolveRelayCliConfig(env: NodeJS.ProcessEnv = process.env): RelayCliConfig {
   const port = parsePortEnv(env);
   const drainTimeoutMs = parsePositiveIntEnv(env, 'RELAY_DRAIN_TIMEOUT_MS', 3000);
@@ -51,13 +102,27 @@ export function resolveRelayCliConfig(env: NodeJS.ProcessEnv = process.env): Rel
   const frameBurst = parsePositiveIntEnv(env, 'RELAY_FRAME_BURST', Math.max(frameRatePerSec * 2, 1));
   const egressRatePerSec = parsePositiveIntEnv(env, 'RELAY_EGRESS_RATE_PER_SEC', 5);
   const egressBurst = parsePositiveIntEnv(env, 'RELAY_EGRESS_BURST', Math.max(egressRatePerSec * 4, 1));
+  const enableWeComEgress = parseBooleanEnv(env, 'ENABLE_WECOM_EGRESS');
+  const enableWeComCallback = parseBooleanEnv(env, 'ENABLE_WECOM_CALLBACK');
+  const rawHostId = env.RELAY_WECOM_CALLBACK_HOST_ID?.trim() ?? '';
+  if (rawHostId && !isSafeHostId(rawHostId)) throw new Error('invalid_relay_wecom_callback_host_id');
+  if (enableWeComCallback && !rawHostId) throw new Error('missing_relay_wecom_callback_host_id');
+  const callbackRatePerSec = parsePositiveIntEnv(env, 'RELAY_CALLBACK_RATE_PER_SEC', 10);
+  const callbackBurst = parsePositiveIntEnv(env, 'RELAY_CALLBACK_BURST', Math.max(callbackRatePerSec * 3, 1));
   return {
     host: env.RELAY_HOST?.trim() || '0.0.0.0',
     port,
     hostSecret: env.RELAY_HOST_SECRET || '',
     ticketSecret: env.RELAY_TICKET_SECRET || '',
     pwaDistDir: env.PWA_DIST_DIR || undefined,
-    enableWeComEgress: env.ENABLE_WECOM_EGRESS === 'true',
+    enableWeComEgress,
+    enableWeComCallback,
+    wecomCallbackHostId: rawHostId || undefined,
+    wecomCallbackTimeoutMs: parseCallbackTimeoutEnv(env),
+    wecomAllowedPwaOrigins: parseAllowedPwaOriginsEnv(env),
+    wecomEgressTimeoutMs: parseEgressTimeoutEnv(env),
+    callbackRatePerSec,
+    callbackBurst,
     drainTimeoutMs,
     maxHosts,
     maxClientsPerHost,
@@ -82,6 +147,13 @@ async function main(): Promise<void> {
     ticketSecret: config.ticketSecret,
     pwaDistDir: config.pwaDistDir,
     enableWeComEgress: config.enableWeComEgress,
+    enableWeComCallback: config.enableWeComCallback,
+    wecomCallbackHostId: config.wecomCallbackHostId,
+    wecomCallbackTimeoutMs: config.wecomCallbackTimeoutMs,
+    wecomAllowedPwaOrigins: config.wecomAllowedPwaOrigins,
+    wecomEgressTimeoutMs: config.wecomEgressTimeoutMs,
+    allowLoopbackWeComUrl: false,
+    callbackRateLimit: { capacity: config.callbackBurst, refillPerSec: config.callbackRatePerSec },
     drainTimeoutMs: config.drainTimeoutMs,
     maxHosts: config.maxHosts,
     maxClientsPerHost: config.maxClientsPerHost,
@@ -102,6 +174,7 @@ async function main(): Promise<void> {
     listen: `${bound.host}:${bound.port}`,
     pwa: Boolean(config.pwaDistDir),
     wecom_egress: config.enableWeComEgress,
+    wecom_callback: config.enableWeComCallback,
   }));
   let shuttingDown = false;
   const shutdown = () => {
