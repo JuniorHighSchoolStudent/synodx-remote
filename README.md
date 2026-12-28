@@ -34,6 +34,11 @@ npm run check:governance
 npm run test:affected
 npm run hooks:install
 
+# 全栈实时 E2EE 联调与移动端浏览器 E2E
+npm run test:live-e2e          # scripts/live-e2e.mjs --mock-core：Mock 控制面全栈实时联调冒烟
+npm run test:live-e2e:real     # scripts/live-e2e.mjs --real-core：隔离注册表与主目录的真实 synodx Core 端到端联调；未安装 synodx 时如实退出 2 not_executed
+npm run test:playwright-mobile # scripts/playwright-mobile-e2e.py：390×844 真实 Chromium WebCrypto E2EE 移动端联调（依赖 Python Playwright）
+
 # Bridge 设备管理子命令（run / pair / info / list-devices / mint-ticket / revoke）
 npm run bridge -- info
 
@@ -46,9 +51,13 @@ npm run dev -w @synodx/pwa
 `deploy/` 目录提供容器化自托管部署模板：
 
 - `deploy/Dockerfile`：多阶段 `node:24-alpine` 镜像构建（内置 `relay` 与预构建 `pwa`，支持通过 `NODE_IMAGE`、`NPM_REGISTRY`、`VITE_BASE_PATH` 构建参数定制）
-- `deploy/docker-compose.relay.yml`：使用 `docker compose -f deploy/docker-compose.relay.yml up -d --build` 启动（128m 内存限额、只读根文件系统、零宿主机端口暴露）
+- `deploy/docker-compose.relay.yml`：使用 `docker compose -f deploy/docker-compose.relay.yml up -d --build` 启动（128m 内存限额、只读根文件系统、零宿主机端口暴露）；已内置 `stop_grace_period: 10s`、`/health` 健康检查与全量 `RELAY_*` 限流/排空/可信代理环境变量透传
 - `deploy/nginx.synodx.conf.snippet`：HTTPS 子路径反向代理片段（`/synodx/` + `/synodx-relay/`）
-- `deploy/.env.example`：环境变量配置模板
+- `deploy/.env.example`：环境变量配置模板（三端 CLI 环境变量对齐）
+- 后台守护进程模板：
+  - `deploy/systemd/synodx-bridge.service.example`（Linux systemd）
+  - `deploy/launchd/io.synodx.bridge.plist.example`（macOS LaunchAgent）
+  - `deploy/windows/install-bridge-task.ps1.example`（Windows 计划任务）
 
 ## 许可协议
 

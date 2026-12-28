@@ -21,27 +21,27 @@ export const WORKSPACE_META = {
   notifier: {
     workspace: '@synodx/notifier',
     upstream: ['protocol'],
-    dependents: ['notifier', 'bridge'],
+    dependents: ['notifier', 'bridge', 'pwa'],
     testTarget: 'packages/notifier/src',
     distEntry: 'packages/notifier/dist/index.js',
   },
   relay: {
     workspace: '@synodx/relay',
     upstream: ['protocol'],
-    dependents: ['relay', 'bridge'],
+    dependents: ['relay', 'bridge', 'pwa'],
     testTarget: 'packages/relay/src',
     distEntry: 'packages/relay/dist/index.js',
   },
   bridge: {
     workspace: '@synodx/bridge',
     upstream: ['protocol', 'notifier', 'relay'],
-    dependents: ['bridge'],
+    dependents: ['bridge', 'pwa'],
     testTarget: 'packages/bridge/src',
     distEntry: 'packages/bridge/dist/index.js',
   },
   pwa: {
     workspace: '@synodx/pwa',
-    upstream: ['protocol'],
+    upstream: ['protocol', 'relay', 'bridge'],
     dependents: ['pwa'],
     testTarget: 'packages/pwa/src',
     distEntry: 'packages/pwa/dist/index.html',
@@ -59,9 +59,32 @@ function normalizePath(filePath) {
   return String(filePath).replace(/\\/g, '/').replace(/^\.\//, '').trim();
 }
 
+export function collectTransitiveUpstream(packages) {
+  const seen = new Set();
+  const queue = [...packages];
+  while (queue.length > 0) {
+    const pkg = queue.shift();
+    for (const up of WORKSPACE_META[pkg]?.upstream ?? []) {
+      if (seen.has(up)) continue;
+      seen.add(up);
+      queue.push(up);
+    }
+  }
+  return TOPO_ORDER.filter((pkg) => seen.has(pkg));
+}
+
+export function discoverScriptTests(repoRoot) {
+  return readdirSync(path.join(repoRoot, 'scripts'))
+    .filter((name) => name.endsWith('.test.ts'))
+    .sort()
+    .map((name) => `scripts/${name}`);
+}
+
 export function computeAffectedPlan(changedFiles, options = {}) {
   const normalized = [...new Set(changedFiles.map(normalizePath).filter(Boolean))];
   const affectedSet = new Set();
+  const scriptTargets = new Set();
+  const repoRoot = options.repoRoot ?? DEFAULT_ROOT;
   let runAll = Boolean(options.forceAll);
   let runScriptsTests = Boolean(options.forceAll);
   let checkGovernance = Boolean(options.forceAll);
@@ -84,6 +107,11 @@ export function computeAffectedPlan(changedFiles, options = {}) {
       file.startsWith('.synodx/')
     ) {
       checkGovernance = true;
+      continue;
+    }
+    if (file.startsWith('deploy/')) {
+      checkGovernance = true;
+      scriptTargets.add('scripts/deploy-templates.test.ts');
       continue;
     }
     if (file.startsWith('scripts/')) {
@@ -109,22 +137,28 @@ export function computeAffectedPlan(changedFiles, options = {}) {
 
   const affectedPackages = TOPO_ORDER.filter((pkg) => affectedSet.has(pkg));
   const buildSet = new Set(affectedPackages);
-  const repoRoot = options.repoRoot ?? DEFAULT_ROOT;
-  for (const pkg of affectedPackages) {
-    for (const up of WORKSPACE_META[pkg].upstream) {
-      const distPath = path.join(repoRoot, WORKSPACE_META[up].distEntry);
-      if (options.assumeMissingDist || !existsSync(distPath)) {
-        buildSet.add(up);
-      }
+  for (const up of collectTransitiveUpstream(affectedPackages)) {
+    const distPath = path.join(repoRoot, WORKSPACE_META[up].distEntry);
+    if (options.assumeMissingDist || !existsSync(distPath)) {
+      buildSet.add(up);
     }
   }
 
-  const buildPackages = TOPO_ORDER.filter((pkg) => buildSet.has(pkg));
   const testTargets = affectedPackages.map((pkg) => WORKSPACE_META[pkg].testTarget);
   if (runScriptsTests) {
-    testTargets.push('scripts/test-affected.test.ts', 'scripts/check-governance.test.ts');
+    for (const target of discoverScriptTests(repoRoot)) scriptTargets.add(target);
+  }
+  if (scriptTargets.has('scripts/deploy-templates.test.ts')) {
+    const protocolDist = path.join(repoRoot, WORKSPACE_META.protocol.distEntry);
+    if (options.assumeMissingDist || !existsSync(protocolDist)) {
+      buildSet.add('protocol');
+    }
+  }
+  for (const target of [...scriptTargets].sort()) {
+    if (!testTargets.includes(target)) testTargets.push(target);
   }
 
+  const buildPackages = TOPO_ORDER.filter((pkg) => buildSet.has(pkg));
   return {
     changedFiles: normalized,
     runAll,
