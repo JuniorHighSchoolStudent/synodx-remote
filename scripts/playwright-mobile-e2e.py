@@ -1706,8 +1706,12 @@ def main() -> None:
             expected_sw_scope = f"{relay_base}/pwa/"
             assert_true(sw_scope == expected_sw_scope, f"sw_scope_mismatch:{sw_scope}")
 
+            assert_true(len(SENSITIVE_ROUTE_FAMILIES) == 7,
+                        "sensitive_route_families_must_have_7_entries")
             sensitive_tokens = [token for token, _ in SENSITIVE_ROUTE_FAMILIES]
             sensitive_paths = [path for _, path in SENSITIVE_ROUTE_FAMILIES]
+            assert_true(len(set(sensitive_paths)) == 7,
+                        "sensitive_paths_must_have_7_distinct_entries")
             expected_tokens = {
                 "/api/", "/ws", "/synodx-relay/", "/metrics",
                 "/health", "/egress/", "/callback/",
@@ -2200,6 +2204,8 @@ def main() -> None:
                     }""",
                     sensitive_paths,
                 )
+                assert_true(len(sensitive_probe_results) == 7,
+                            "sensitive_results_must_have_7_entries")
                 assert_true(len(sensitive_probe_results) == len(sensitive_paths),
                             "sw_default_cache_fetch_count_mismatch")
                 sensitive_probe_by_path = {

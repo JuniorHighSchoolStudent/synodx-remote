@@ -239,7 +239,12 @@ function verifyVapidPushDelivery(
     expectedJwtTtlSec: number;
     nowSec: number;
   },
-): { header: { alg?: string; typ?: string }; claims: { aud?: string; sub?: string; exp?: number }; exp: number } {
+): {
+  header: { alg?: string; typ?: string };
+  claims: { aud?: string; sub?: string; exp?: number };
+  exp: number;
+  headers: IncomingHttpHeaders;
+} {
   const authorization = String(delivery.headers.authorization ?? '');
   const match = /^vapid t=([A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+), k=([A-Za-z0-9_-]+)$/.exec(
     authorization,
@@ -247,6 +252,7 @@ function verifyVapidPushDelivery(
   if (!match) throw new Error(`vapid_authorization_malformed: ${authorization}`);
   expect(match[2]).toBe(expected.publicKey);
   expect(delivery.headers['content-encoding']).toBe('aes128gcm');
+  expect(delivery.headers.ttl).toBe(String(expected.expectedTtlSec));
   expect(Number(delivery.headers.ttl)).toBe(expected.expectedTtlSec);
 
   const [headerSegment, payloadSegment, signatureSegment] = match[1]!.split('.') as [
@@ -289,7 +295,7 @@ function verifyVapidPushDelivery(
     { key: pubKeyObj, dsaEncoding: 'ieee-p1363' },
     Buffer.from(fromBase64Url(signatureSegment)),
   )).toBe(true);
-  return { header, claims, exp };
+  return { header, claims, exp, headers: delivery.headers };
 }
 
 /**
@@ -2408,8 +2414,12 @@ describe('S6 Wave 2D live WebPush delivery & live approval tracker E2E (AC-S6-01
           deliveryTtlSec,
           jwtTtlSec,
         });
+      const before1 = Math.floor(Date.now() / 1000);
       expect(await makeNotifier(120, 3600).send(summary)).toEqual({ channel: 'webpush', ok: true });
+      const after1 = Math.ceil(Date.now() / 1000);
+      const before2 = Math.floor(Date.now() / 1000);
       expect(await makeNotifier(600, 3600).send(summary)).toEqual({ channel: 'webpush', ok: true });
+      const after2 = Math.ceil(Date.now() / 1000);
       expect(push.requests).toHaveLength(2);
       const [push120, push600] = push.requests as [PushRequest, PushRequest];
       const nowSec = Math.floor(Date.now() / 1000);
@@ -2430,7 +2440,12 @@ describe('S6 Wave 2D live WebPush delivery & live approval tracker E2E (AC-S6-01
         nowSec,
       });
       // Changing delivery TTL (120 -> 600) never changes the VAPID JWT exp lifetime (~3600s).
-      expect(Math.abs(delivery120.exp - delivery600.exp)).toBeLessThanOrEqual(1);
+      expect(delivery120.exp).toBeGreaterThanOrEqual(before1 + 3600 - 1);
+      expect(delivery120.exp).toBeLessThanOrEqual(after1 + 3600 + 1);
+      expect(delivery120.headers.ttl).toBe('120');
+      expect(delivery600.exp).toBeGreaterThanOrEqual(before2 + 3600 - 1);
+      expect(delivery600.exp).toBeLessThanOrEqual(after2 + 3600 + 1);
+      expect(delivery600.headers.ttl).toBe('600');
       expect(delivery120.exp - nowSec).toBeGreaterThan(3000);
       expect(delivery600.exp - nowSec).toBeGreaterThan(3000);
     } finally {
