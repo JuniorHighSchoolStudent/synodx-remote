@@ -1939,17 +1939,23 @@ async function checkStalledHandshakeNegative(pythonBin) {
   const proc = spawn(pythonBin, ['-B', '-u', '-c', 'import time; time.sleep(60)'], {
     windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'],
   });
-  proc.on('error', () => {});
-  const channel = createSupervisorChannel(proc);
-  let rejected = false;
   try {
-    await awaitSupervisorReady(proc, channel, 250);
-  } catch (err) {
-    rejected = String(err?.message ?? '').includes('supervisor_reply_timeout');
+    proc.on('error', () => {});
+    const channel = createSupervisorChannel(proc);
+    let rejected = false;
+    try {
+      await awaitSupervisorReady(proc, channel, 250);
+    } catch (err) {
+      rejected = String(err?.message ?? '').includes('supervisor_reply_timeout');
+    }
+    assert(rejected, 'stalled_handshake_failed_open');
+    assert(await waitForChildExit(proc, 2000)
+      && (proc.exitCode !== null || proc.signalCode !== null),
+    'stalled_supervisor_survived_handshake_cleanup');
+    return true;
+  } finally {
+    await emergencyCleanupChild(proc);
   }
-  assert(rejected, 'stalled_handshake_failed_open');
-  assert(await waitForPidDeath(proc.pid, 2000), `stalled_supervisor_survived:${proc.pid}`);
-  return true;
 }
 
 function isPidAlive(pid) {
@@ -2163,26 +2169,32 @@ async function checkSupervisorHandshakeFailure(payload, expectedCode) {
   const proc = spawn(process.execPath, [
     '-e', `process.stdout.write(${JSON.stringify(payload)}); setInterval(() => {}, 1000);`,
   ], { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
-  proc.on('error', () => {});
-  const channel = createSupervisorChannel(proc);
-  let caught = null;
   try {
-    await awaitSupervisorReady(proc, channel, 3000);
-  } catch (err) {
-    caught = err;
+    proc.on('error', () => {});
+    const channel = createSupervisorChannel(proc);
+    let caught = null;
+    try {
+      await awaitSupervisorReady(proc, channel, 3000);
+    } catch (err) {
+      caught = err;
+    }
+    assert(String(caught?.message ?? '').includes(expectedCode), `handshake_failure_not_detected:${expectedCode}`);
+    assert(Date.now() - start < 2800, `handshake_failure_dangling_timer:${expectedCode}`);
+    assert(await waitForChildExit(proc, 2000)
+      && (proc.exitCode !== null || proc.signalCode !== null),
+    `handshake_failure_child_survived:${expectedCode}`);
+    let nextRejected = false;
+    try {
+      await channel.nextLine(50);
+    } catch (err) {
+      nextRejected = String(err?.message ?? '').includes(expectedCode)
+        || String(err?.message ?? '').includes('supervisor_exit');
+    }
+    assert(nextRejected, 'handshake_channel_error_not_terminal');
+    return true;
+  } finally {
+    await emergencyCleanupChild(proc);
   }
-  assert(String(caught?.message ?? '').includes(expectedCode), `handshake_failure_not_detected:${expectedCode}`);
-  assert(Date.now() - start < 2800, `handshake_failure_dangling_timer:${expectedCode}`);
-  assert(await waitForPidDeath(proc.pid, 2000), `handshake_failure_child_survived:${expectedCode}`);
-  let nextRejected = false;
-  try {
-    await channel.nextLine(50);
-  } catch (err) {
-    nextRejected = String(err?.message ?? '').includes(expectedCode)
-      || String(err?.message ?? '').includes('supervisor_exit');
-  }
-  assert(nextRejected, 'handshake_channel_error_not_terminal');
-  return true;
 }
 
 async function checkSupervisorChannelMalformedJson() {
