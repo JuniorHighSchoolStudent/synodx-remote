@@ -2,6 +2,7 @@
 /** Real-socket live E2EE E2E runner (--mock-core default, --real-core mandatory local check). */
 import { spawn, spawnSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
+import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import http from 'node:http';
 import net from 'node:net';
@@ -1385,90 +1386,108 @@ function parseSupervisorStdoutLine(line, failChannel) {
   }
 }
 
+function rejectSupervisorWaiters(waiters, err) {
+  for (const waiter of waiters.splice(0)) {
+    clearTimeout(waiter.timer);
+    waiter.reject(err);
+  }
+}
+
+function createSupervisorChannelApi(state) {
+  const { proc, queue, waiters, getStderr, getFatalError, getClosedError, failFatal } = state;
+  return {
+    getStderr,
+    nextLine(timeoutMs = 10000) {
+      const fatal = getFatalError();
+      if (fatal) return Promise.reject(fatal);
+      if (queue.length > 0) return Promise.resolve(queue.shift());
+      const closed = getClosedError();
+      if (closed) return Promise.reject(closed);
+      return new Promise((resolve, reject) => {
+        const entry = { resolve, reject };
+        entry.timer = setTimeout(() => {
+          const idx = waiters.indexOf(entry);
+          if (idx >= 0) waiters.splice(idx, 1);
+          reject(new Error(`supervisor_reply_timeout:${getStderr().slice(-600)}`));
+        }, timeoutMs);
+        waiters.push(entry);
+      });
+    },
+    send(cmd, timeoutMs = 10000) {
+      const fatal = getFatalError();
+      if (fatal) return Promise.reject(fatal);
+      const closed = getClosedError();
+      if (closed) return Promise.reject(closed);
+      const next = this.nextLine(timeoutMs);
+      try {
+        proc.stdin.write(`${cmd}\n`, 'utf-8');
+      } catch (err) {
+        failFatal(err);
+      }
+      return next;
+    },
+  };
+}
+
 function createSupervisorChannel(proc) {
   const queue = [];
   const waiters = [];
   let buffer = '';
   let stderr = '';
-  let channelError = null;
-  let parseError = false;
+  let fatalError = null;
+  let closedError = null;
   let stdoutEnded = false;
-  const failChannel = (err, fatalParse = false) => {
-    if (channelError) return;
-    channelError = err;
-    if (fatalParse) {
-      parseError = true;
-      queue.length = 0;
-    }
-    for (const waiter of waiters.splice(0)) {
-      clearTimeout(waiter.timer);
-      waiter.reject(err);
-    }
+  const failFatal = (err) => {
+    fatalError = fatalError ?? err;
+    queue.length = 0;
+    rejectSupervisorWaiters(waiters, fatalError);
   };
-  const onParseError = (err) => failChannel(err, true);
   const deliverLine = (line) => {
-    const parsed = parseSupervisorStdoutLine(line, onParseError);
-    if (channelError) return;
+    const parsed = parseSupervisorStdoutLine(line, failFatal);
+    if (fatalError) return;
     const entry = waiters.shift();
-    if (entry) {
-      clearTimeout(entry.timer);
-      entry.resolve(parsed);
-    } else queue.push(parsed);
+    if (entry) { clearTimeout(entry.timer); entry.resolve(parsed); }
+    else queue.push(parsed);
   };
   const flushTrailingLine = () => {
-    if (channelError) return;
+    if (fatalError) return;
     const line = buffer.trim();
     buffer = '';
     if (line) deliverLine(line);
   };
-  proc.stdout.setEncoding('utf-8');
-  proc.stderr.setEncoding('utf-8');
-  proc.stderr.on('data', (chunk) => { stderr += chunk; });
-  proc.stdout.on('data', (chunk) => {
-    if (parseError) return;
+  const onStdoutData = (chunk) => {
+    if (fatalError) return;
     buffer += chunk;
     let idx;
     while ((idx = buffer.indexOf('\n')) >= 0) {
       const line = buffer.slice(0, idx).trim();
       buffer = buffer.slice(idx + 1);
       if (line) deliverLine(line);
-      if (channelError) return;
+      if (fatalError) return;
     }
-  });
-  proc.stdout.once('end', () => {
-    flushTrailingLine();
-    stdoutEnded = true;
-  });
-  proc.once('error', (err) => failChannel(err));
-  proc.stdin.on('error', (err) => failChannel(err));
-  proc.once('close', () => {
-    if (!stdoutEnded) {
-      flushTrailingLine();
-      stdoutEnded = true;
-    }
-    failChannel(new Error(`supervisor_exit:${stderr.slice(-600)}`));
-  });
-  return {
-    getStderr: () => stderr,
-    nextLine(timeoutMs = 10000) {
-      if (queue.length > 0 && !parseError) return Promise.resolve(queue.shift());
-      if (channelError) return Promise.reject(channelError);
-      return new Promise((resolve, reject) => {
-        const entry = { resolve, reject };
-        entry.timer = setTimeout(() => {
-          const idx = waiters.indexOf(entry);
-          if (idx >= 0) waiters.splice(idx, 1);
-          reject(new Error(`supervisor_reply_timeout:${stderr.slice(-600)}`));
-        }, timeoutMs);
-        waiters.push(entry);
-      });
-    },
-    send(cmd, timeoutMs = 10000) {
-      const next = this.nextLine(timeoutMs);
-      if (!channelError) proc.stdin.write(`${cmd}\n`, 'utf-8');
-      return next;
-    },
   };
+  const onClose = () => {
+    if (!stdoutEnded) flushTrailingLine();
+    stdoutEnded = true;
+    if (fatalError) { queue.length = 0; return; }
+    closedError = closedError ?? new Error(`supervisor_exit:${stderr.slice(-600)}`);
+    if (queue.length === 0) rejectSupervisorWaiters(waiters, closedError);
+  };
+  proc.stdout.setEncoding('utf-8');
+  proc.stderr.setEncoding('utf-8');
+  proc.stderr.on('data', (chunk) => { stderr += chunk; });
+  proc.stdout.on('data', onStdoutData);
+  proc.stdout.once('end', () => { flushTrailingLine(); stdoutEnded = true; });
+  proc.stdout.on('error', failFatal);
+  proc.stdin.on('error', failFatal);
+  proc.once('error', failFatal);
+  proc.once('close', onClose);
+  return createSupervisorChannelApi({
+    proc, queue, waiters, failFatal,
+    getStderr: () => stderr,
+    getFatalError: () => fatalError,
+    getClosedError: () => closedError,
+  });
 }
 
 async function waitForChildExit(proc, timeoutMs = 2000) {
@@ -2435,6 +2454,98 @@ async function checkSupervisorChannelExitBeforeStdoutDrain(logFile) {
   }
 }
 
+function createFakeSupervisorProc() {
+  const proc = new EventEmitter();
+  proc.stdout = new EventEmitter();
+  proc.stderr = new EventEmitter();
+  proc.stdin = new EventEmitter();
+  proc.stdout.setEncoding = () => {};
+  proc.stderr.setEncoding = () => {};
+  proc.stdin.writableEnded = false;
+  proc.stdin.write = () => true;
+  proc.stdin.end = () => { proc.stdin.writableEnded = true; };
+  proc.killed = false;
+  proc.kill = () => { proc.killed = true; proc.exitCode = 0; return true; };
+  proc.exitCode = null;
+  proc.signalCode = null;
+  proc.pid = 999999999;
+  return proc;
+}
+
+async function checkSupervisorChannelFatalClearsQueuedReplies() {
+  const proc = createFakeSupervisorProc();
+  const epipe = Object.assign(new Error('write EPIPE'), { code: 'EPIPE' });
+  try {
+    const channel = createSupervisorChannel(proc);
+    proc.stdout.emit('data', `${JSON.stringify({ event: 'ready', leader_pid: 1234 })}\n`);
+    const ready = await channel.nextLine(100);
+    assert(ready?.event === 'ready' && ready.leader_pid === 1234, 'fatal_queue_ready_line_lost');
+    proc.stdout.emit('data', `${JSON.stringify({ terminated: true, remaining_pids: [] })}\n`);
+    proc.stdin.emit('error', epipe);
+    proc.stdout.emit('data', 'malformed-json\n');
+    proc.stdout.emit('end');
+    proc.emit('close', 0, null);
+    let caught = null;
+    try {
+      await terminateSupervisorViaChannel(channel, proc);
+    } catch (err) {
+      caught = err;
+    }
+    assert(caught instanceof Error, 'fatal_queue_terminate_failure_missing');
+    assert(String(caught.message).includes('supervisor_terminate_channel_failed'),
+      'fatal_queue_false_positive_terminate_success');
+    assert(String(caught.channelErrorMessage ?? '').includes('EPIPE'),
+      'fatal_queue_channel_error_lost');
+    assert(proc.stdin.writableEnded === true && proc.killed === true,
+      'fatal_queue_fallback_cleanup_not_invoked');
+    assertNoSelfCleanupError(caught);
+    let nextErr = null;
+    try {
+      await channel.nextLine(50);
+    } catch (err) {
+      nextErr = err;
+    }
+    assert(nextErr === epipe, 'fatal_queue_nextline_returned_stale_reply');
+    return true;
+  } finally {
+    await emergencyCleanupChild(proc);
+  }
+}
+
+async function checkSupervisorChannelFatalAfterClose() {
+  const proc = createFakeSupervisorProc();
+  try {
+    const channel = createSupervisorChannel(proc);
+    proc.stdout.emit('data', `${JSON.stringify({ event: 'ready', leader_pid: 5678 })}\n`);
+    assert((await channel.nextLine(100))?.leader_pid === 5678, 'close_first_ready_line_lost');
+    proc.stdout.emit('data', `${JSON.stringify({ terminated: true, remaining_pids: [] })}\n`);
+    proc.stdout.emit('end');
+    proc.emit('close', 0, null);
+    let sendErr = null;
+    try {
+      await channel.send('TERMINATE', 50);
+    } catch (err) {
+      sendErr = err;
+    }
+    assert(String(sendErr?.message ?? '').includes('supervisor_exit'),
+      'send_after_close_consumed_unsolicited_reply');
+    const queued = await channel.nextLine(50);
+    assert(queued?.terminated === true, 'close_first_valid_queued_reply_lost');
+    const epipe = Object.assign(new Error('write EPIPE after close'), { code: 'EPIPE' });
+    proc.stdin.emit('error', epipe);
+    let nextErr = null;
+    try {
+      await channel.nextLine(50);
+    } catch (err) {
+      nextErr = err;
+    }
+    assert(nextErr === epipe, 'fatal_after_close_failed_to_override_closed_error');
+    return true;
+  } finally {
+    await emergencyCleanupChild(proc);
+  }
+}
+
 async function checkMalformedPidsAcyclicDiagnostics(logFile) {
   let supervisorProc = null;
   const spawnProc = () => {
@@ -2607,6 +2718,8 @@ async function runNegativeSelfChecks(options = {}) {
   await checkSupervisorChannelTeardownFallback(path.join(tempDir, 'supervisor-channel-failure.log'));
   await checkSupervisorChannelStructuredFailure(path.join(tempDir, 'supervisor-channel-structured-failure.log'));
   await checkSupervisorChannelExitBeforeStdoutDrain(path.join(tempDir, 'supervisor-channel-fast-exit.log'));
+  await checkSupervisorChannelFatalClearsQueuedReplies();
+  await checkSupervisorChannelFatalAfterClose();
   checkWindowsSupervisorHandleInheritanceSource();
   const pythonBin = options.pythonBin ?? process.env.SYNODX_PYTHON ?? 'python';
   await checkSupervisorStdinEofJobCleanup(pythonBin, tempDir);
