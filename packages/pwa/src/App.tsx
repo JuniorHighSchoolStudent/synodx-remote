@@ -4322,6 +4322,7 @@ function useAppLocalState(storage?: StorageLike, windowTarget?: WindowLike) {
   const liveFeedRef = useRef<BoundFeedState | null>(null);
   const deferredStorageSyncRef = useRef(false);
   const clearFeedUiRef = useRef<(() => void) | null>(null);
+  const triggerFeedRef = useRef<((transport: RemoteTransport, gen: number, projectId?: string | null) => void) | null>(null);
   const [activeProjectId, setActiveProjectIdState] = useState<string | null>(initialDeepLink.activeProjectId);
   const activeProjectIdRef = useRef<string | null>(initialDeepLink.activeProjectId);
   const [highlightedApprovalId, setHighlightedApprovalId] = useState<string | null>(initialDeepLink.highlightedApprovalId);
@@ -4337,7 +4338,7 @@ function useAppLocalState(storage?: StorageLike, windowTarget?: WindowLike) {
     commitHostBook, hostBookRef, disambiguatedChoiceRef,
     profile, profileRef, setProfileState, localActiveEntryId, setLocalActiveEntryIdState,
     localActiveEntryIdRef, draft, setDraft, deviceKeys, setDeviceKeysState, deviceKeysRef,
-    liveFeedRef, deferredStorageSyncRef, clearFeedUiRef, activeProjectId, setActiveProjectIdState,
+    liveFeedRef, deferredStorageSyncRef, clearFeedUiRef, triggerFeedRef, activeProjectId, setActiveProjectIdState,
     activeProjectIdRef, highlightedApprovalId, setHighlightedApprovalId,
     ambiguousDeepLink, setAmbiguousDeepLinkState, ambiguousDeepLinkRef,
     missingHostId, setMissingHostIdState, missingHostIdRef, sessionEpoch, setSessionEpoch,
@@ -4778,10 +4779,12 @@ interface S7CoreRefs {
   pendingRetirementEntries: SavedHostEntry[];
   setPendingRetirementEntries: (entries: SavedHostEntry[]) => void;
   inFlightReconcileRef: React.RefObject<Promise<void> | null>;
+  projectReconcileGenRef: React.RefObject<ProfileGenerationGuard>;
 }
 
 function useS7CoreState(props: AppProps): S7CoreRefs {
   const authGenRef = useRef(createProfileGenerationGuard());
+  const projectReconcileGenRef = useRef(createProfileGenerationGuard());
   const [authResetKey, setAuthResetKey] = useState(0);
   const fenceRef = useRef<AccessFenceCoordinator | null>(null);
   if (fenceRef.current === null) {
@@ -4852,7 +4855,7 @@ function useS7CoreState(props: AppProps): S7CoreRefs {
     emptyIntersection, emptyIntersectionRef, setEmptyIntersection,
     pendingManualProjectSwitch, pendingManualProjectSwitchRef, setPendingManualProjectSwitch,
     accessRevisionRef, ticketRenewalEnabled, setTicketRenewalEnabled,
-    pendingRetirementEntries, setPendingRetirementEntries, inFlightReconcileRef,
+    pendingRetirementEntries, setPendingRetirementEntries, inFlightReconcileRef, projectReconcileGenRef,
   };
 }
 
@@ -4898,10 +4901,10 @@ async function reconcileS7RestrictedProjects(
   recordNonTerminal: S7SessionBridge['applyNonTerminalFence'],
 ): Promise<void> {
   const { core, local, guardHandlers } = env;
-  const capturedAuthGen = core.authGenRef.current.current();
+  const capturedReconcileGen = core.projectReconcileGenRef.current.advance();
   const stillValid = () =>
     guardHandlers.guard.generationRef.current.isCurrent(gen)
-    && core.authGenRef.current.isCurrent(capturedAuthGen);
+    && core.projectReconcileGenRef.current.isCurrent(capturedReconcileGen);
   let res: { status: number; body: unknown };
   try {
     res = await transport.request<unknown>('GET', '/api/v1/projects');
@@ -5061,6 +5064,7 @@ async function handleS7AccessUpdated(
   if (core.accessRevisionRef.current !== null && payload.access_revision < core.accessRevisionRef.current) {
     return;
   }
+  core.projectReconcileGenRef.current.advance();
   const prevRole = core.sessionRoleRef.current;
   core.accessRevisionRef.current = payload.access_revision;
   const downgradedToViewer = payload.role === 'viewer' && prevRole !== 'viewer';
@@ -5127,6 +5131,7 @@ function createS7FenceActions(env: S7BridgeEnv) {
   const applyTerminalFence = (kind: 'revoked' | 'key_rotation_required', reason?: string) => {
     const profile = local.profileRef.current;
     guardHandlers.guard.generationRef.current.advance();
+    core.projectReconcileGenRef.current.advance();
     bumpAuthGen();
     freeze.onProfileScopeChange();
     clearLiveScreenForFence(env);
@@ -5266,6 +5271,7 @@ function useS7FenceSyncEffect(
       return;
     }
     if (!prev || prev.updatedAt < entry.updatedAt || prev.kind !== entry.kind) {
+      core.projectReconcileGenRef.current.advance();
       actionsRef.current.bumpAuthGen();
       env.freeze.refreshGenRef.current.advanceProfile();
       clearLiveScreenForFence(env);
@@ -5332,9 +5338,12 @@ async function applyLocklessPreWriteSession(
     access_revision: info.access_revision,
     host_key_epoch: info.host_key_epoch,
   };
+  const triggerFeed = (proj?: string | null) => {
+    env.local.triggerFeedRef.current?.(args.transport, capturedGen, proj);
+  };
   if (info.role === 'viewer') {
     await handleS7AccessUpdated(
-      env, args.transport, capturedGen, payload, () => undefined, actions.applyNonTerminalFence, args.projectId,
+      env, args.transport, capturedGen, payload, triggerFeed, actions.applyNonTerminalFence, args.projectId,
     );
     return { ok: false, notice: '当前设备已降级为只读访客（viewer），已阻止写操作' };
   }
@@ -5344,7 +5353,7 @@ async function applyLocklessPreWriteSession(
       : (!args.projectId || !info.allowed_projects.includes(args.projectId));
     if (scopedDenied) {
       await handleS7AccessUpdated(
-        env, args.transport, capturedGen, payload, () => undefined, actions.applyNonTerminalFence, args.projectId,
+        env, args.transport, capturedGen, payload, triggerFeed, actions.applyNonTerminalFence, args.projectId,
       );
       return { ok: false, notice: '当前项目无写权限，已阻止操作' };
     }
@@ -5512,6 +5521,7 @@ function createS7BridgeMethods(
     applyS7RenewedMetadata(env, res, profile, transport, guards);
   const selectRestrictedProject = (projectId: string, triggerFeed: (projectId: string) => void) => {
     if (!core.effectiveVisibleProjectsRef.current.includes(projectId)) return;
+    core.projectReconcileGenRef.current.advance();
     const sameProject = local.activeProjectIdRef.current === projectId;
     core.setPendingManualProjectSwitch(false);
     guardHandlers.setActiveProjectId(projectId);
@@ -5599,6 +5609,7 @@ function useS7SessionBridge(args: Omit<S7BridgeEnv, 'core'>): S7SessionBridge {
     checkPreWriteAllowed: methods.checkPreWriteAllowed,
     verifyPreWriteAuthorization: methods.verifyPreWriteAuthorization,
     resetForProfile: () => {
+      core.projectReconcileGenRef.current.advance();
       core.setSessionRole(null);
       core.setAllowedProjects(null);
       core.setEffectiveVisibleProjects([]);
@@ -5835,6 +5846,9 @@ export function App(props: AppProps = {}) {
   freeze.writeFreezeRef.current = writeFreeze;
   useEffect(() => { guardHandlers.guard.syncDerivedDecisionBlock(); });
   local.clearFeedUiRef.current = () => { session.setFeedState(null); };
+  local.triggerFeedRef.current = (t, gen, proj) => {
+    void session.refreshFeed(t, gen, proj !== undefined ? proj : local.activeProjectIdRef.current);
+  };
   const webPush = useAppWebPushExtras({ ...wiring, session, appActions, writeFreeze });
   const effectiveDraft = draft ?? buildDefaultProfileForKeys(deviceKeys ?? { publicKey: '', privateKeyPkcs8: '' });
   const isDecisionDisabled = makeDecisionDisabled(

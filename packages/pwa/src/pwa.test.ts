@@ -12544,5 +12544,220 @@ describe('S7 Wave 2C (WP-S7-4): tabLeadership, accessFence, ticketRenewal, conti
         }
       });
     });
+
+    describe('S7 R3->R4 audit regressions (R3-01a, R3-01b, R3-02)', () => {
+      it('R3-01a: deferred /projects resolving AFTER React commits cleared project state on [A]->[B] still renders Project B switch and suppresses approval POST', async () => {
+        const { storage } = await seedS7Storage();
+        let allowed = ['proj-a'];
+        let rev = 1;
+        let holdProjects = false;
+        const projectsGate = deferred<void>();
+        let projectsFetches = 0;
+        const mock = createS7RemoteTransport(async (method, path, init) => {
+          if (method === 'GET' && path === REMOTE_SESSION_PATH) {
+            return {
+              status: 200,
+              body: {
+                ok: true, host_id: 'host-s7', device_id: 'dev-s7', role: 'operator',
+                allowed_projects: allowed, key_epoch: 1, host_key_epoch: 1,
+                access_revision: rev, ticket_renewal_enabled: false,
+              } satisfies RemoteSessionInfoResponse,
+            };
+          }
+          if (method === 'GET' && path === '/api/v1/projects') {
+            projectsFetches += 1;
+            if (holdProjects) {
+              holdProjects = false;
+              await projectsGate.promise;
+            }
+            return {
+              status: 200,
+              body: {
+                ok: true, schema: 'synodx-projects-list/2',
+                data: { active_project_id: 'proj-a', projects: [{ project_id: 'proj-a' }, { project_id: 'proj-b' }] },
+              },
+            };
+          }
+          if (method === 'GET' && path === '/api/v1/mobile/feed') {
+            const pid = init?.query?.project ?? 'proj-a';
+            return {
+              status: 200,
+              body: {
+                schema: MOBILE_FEED_SCHEMA, host_id: 'host-s7', project_id: pid, dispatch_state: 'idle',
+                inbox_revision: 1, pending_approvals: [makeItem({ id: `h-r301a-${pid}`, title: `R301A-${pid}`, expected_revision: 1 })],
+                active_tasks: [], latest_cursor: '1',
+              } satisfies MobileFeedSnapshot,
+            };
+          }
+          return { status: 200, body: { ok: true } };
+        });
+
+        const env = createS7MiniEnv(storage, '#/approvals');
+        try {
+          await env.render({ leaderLocks: null, transportFactory: () => mock.transport });
+          await React.act(async () => { mock.emitStatus(ONLINE); await flushMicrotasks(6); });
+          expect(String(env.container.textContent)).toContain('R301A-proj-a');
+          expect(projectsFetches).toBe(1);
+
+          // Server removes proj-a -> [proj-b], AND defer the reconciliation GET /api/v1/projects!
+          allowed = ['proj-b'];
+          rev = 2;
+          holdProjects = true;
+          await React.act(async () => { env.clickButton('批准'); await flushMicrotasks(6); });
+          // React has now committed activeProjectId=null and run useSessionProjectRebindEffect!
+          expect(projectsFetches).toBe(2);
+          expect(mock.calls.filter((c) => c.path === '/api/v1/intents')).toHaveLength(0);
+
+          // Resolve the deferred /projects AFTER rebind effect has run -> Project B switch MUST render!
+          await React.act(async () => {
+            projectsGate.resolve();
+            await flushMicrotasks(8);
+          });
+          expect(env.findButtons('proj-b').length).toBeGreaterThan(0);
+          expect(mock.calls.filter((c) => c.path === '/api/v1/intents')).toHaveLength(0);
+
+          // Manual switch to proj-b loads feed cleanly
+          await React.act(async () => { env.clickButton('proj-b'); await flushMicrotasks(8); });
+          expect(String(env.container.textContent)).toContain('R301A-proj-b');
+          expect(findFirstAttr(env.container, 'data-write-frozen')).toBe('false');
+        } finally {
+          projectsGate.resolve();
+          await env.dispose();
+        }
+      });
+
+      it('R3-01b: deferred /projects resolving AFTER React commits cleared project state on [A]->empty intersection still renders recovery banner and suppresses approval POST', async () => {
+        const { storage } = await seedS7Storage();
+        let allowed = ['proj-a'];
+        let rev = 1;
+        let holdProjects = false;
+        const projectsGate = deferred<void>();
+        let projectsFetches = 0;
+        const mock = createS7RemoteTransport(async (method, path) => {
+          if (method === 'GET' && path === REMOTE_SESSION_PATH) {
+            return {
+              status: 200,
+              body: {
+                ok: true, host_id: 'host-s7', device_id: 'dev-s7', role: 'operator',
+                allowed_projects: allowed, key_epoch: 1, host_key_epoch: 1,
+                access_revision: rev, ticket_renewal_enabled: false,
+              } satisfies RemoteSessionInfoResponse,
+            };
+          }
+          if (method === 'GET' && path === '/api/v1/projects') {
+            projectsFetches += 1;
+            if (holdProjects) {
+              holdProjects = false;
+              await projectsGate.promise;
+            }
+            return {
+              status: 200,
+              body: {
+                ok: true, schema: 'synodx-projects-list/2',
+                data: { active_project_id: 'proj-a', projects: [{ project_id: 'proj-a' }] },
+              },
+            };
+          }
+          if (method === 'GET' && path === '/api/v1/mobile/feed') {
+            return {
+              status: 200,
+              body: {
+                schema: MOBILE_FEED_SCHEMA, host_id: 'host-s7', project_id: 'proj-a', dispatch_state: 'idle',
+                inbox_revision: 1, pending_approvals: [makeItem({ id: 'h-r301b', title: 'R301B-proj-a', expected_revision: 1 })],
+                active_tasks: [], latest_cursor: '1',
+              } satisfies MobileFeedSnapshot,
+            };
+          }
+          return { status: 200, body: { ok: true } };
+        });
+
+        const env = createS7MiniEnv(storage, '#/approvals');
+        try {
+          await env.render({ leaderLocks: null, transportFactory: () => mock.transport });
+          await React.act(async () => { mock.emitStatus(ONLINE); await flushMicrotasks(6); });
+          expect(String(env.container.textContent)).toContain('R301B-proj-a');
+          expect(projectsFetches).toBe(1);
+
+          // Server restricts to proj-orphan (empty intersection with Core's [proj-a]) with deferred /projects!
+          allowed = ['proj-orphan'];
+          rev = 2;
+          holdProjects = true;
+          await React.act(async () => { env.clickButton('批准'); await flushMicrotasks(6); });
+          expect(projectsFetches).toBe(2);
+          expect(mock.calls.filter((c) => c.path === '/api/v1/intents')).toHaveLength(0);
+
+          // Resolve deferred /projects AFTER React commits cleared project -> recovery banner & retry button MUST render!
+          await React.act(async () => {
+            projectsGate.resolve();
+            await flushMicrotasks(8);
+          });
+          expect(String(env.container.textContent)).toContain('当前无可用授权项目（宿主机未注册或无可见项目），请检查宿主机项目配置或联系管理员');
+          expect(env.findButtons('重新拉取项目列表').length).toBeGreaterThan(0);
+          expect(mock.calls.filter((c) => c.path === '/api/v1/intents')).toHaveLength(0);
+        } finally {
+          projectsGate.resolve();
+          await env.dispose();
+        }
+      });
+
+      it('R3-02: lockless same-project owner->viewer downgrade suppresses approval POST and automatically triggers replacement viewer feed GET (2 total feed GETs)', async () => {
+        const { storage } = await seedS7Storage();
+        let role: 'owner' | 'viewer' = 'owner';
+        let rev = 1;
+        let feedGets = 0;
+        const mock = createS7RemoteTransport(async (method, path) => {
+          if (method === 'GET' && path === REMOTE_SESSION_PATH) {
+            return {
+              status: 200,
+              body: {
+                ok: true, host_id: 'host-s7', device_id: 'dev-s7', role,
+                allowed_projects: null, key_epoch: 1, host_key_epoch: 1,
+                access_revision: rev, ticket_renewal_enabled: false,
+              } satisfies RemoteSessionInfoResponse,
+            };
+          }
+          if (method === 'GET' && path === '/api/v1/mobile/feed') {
+            feedGets += 1;
+            return {
+              status: 200,
+              body: {
+                schema: MOBILE_FEED_SCHEMA, host_id: 'host-s7', project_id: 'default', dispatch_state: 'idle',
+                inbox_revision: feedGets,
+                pending_approvals: [makeItem({
+                  id: `h-feed-${feedGets}`,
+                  title: feedGets === 1 ? 'Owner初始待办' : 'Viewer替换只读待办',
+                  expected_revision: feedGets,
+                })],
+                active_tasks: [], latest_cursor: String(feedGets),
+              } satisfies MobileFeedSnapshot,
+            };
+          }
+          return { status: 200, body: { ok: true } };
+        });
+
+        const env = createS7MiniEnv(storage, '#/approvals');
+        try {
+          await env.render({ leaderLocks: null, transportFactory: () => mock.transport });
+          await React.act(async () => { mock.emitStatus(ONLINE); await flushMicrotasks(6); });
+          expect(feedGets).toBe(1);
+          expect(String(env.container.textContent)).toContain('Owner初始待办');
+          expect(findFirstAttr(env.container, 'data-session-role')).toBe('owner');
+
+          // Downgrade to viewer on server with NO WS event pushed, then user clicks Approve!
+          role = 'viewer';
+          rev = 2;
+          await React.act(async () => { env.clickButton('批准'); await flushMicrotasks(8); });
+
+          expect(mock.calls.filter((c) => c.path === '/api/v1/intents')).toHaveLength(0);
+          expect(feedGets).toBe(2);
+          expect(findFirstAttr(env.container, 'data-session-role')).toBe('viewer');
+          expect(String(env.container.textContent)).toContain('访客只读 (viewer)');
+          expect(String(env.container.textContent)).toContain('Viewer替换只读待办');
+          expect(String(env.container.textContent)).not.toContain('Owner初始待办');
+        } finally {
+          await env.dispose();
+        }
+      });
+    });
   });
 });
