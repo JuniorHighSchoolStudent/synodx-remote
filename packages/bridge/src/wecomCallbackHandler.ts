@@ -65,6 +65,12 @@ interface AttemptSettlement {
   abort(): boolean;
 }
 
+interface DeadlineGate {
+  readonly signal: AbortSignal;
+  readonly promise: Promise<'expired'>;
+  readonly expired: () => boolean;
+}
+
 const SUCCESS_OUTCOME: WeComCachedHttpOutcome = {
   status: 200,
   contentType: TEXT_CONTENT_TYPE,
@@ -212,19 +218,27 @@ export class WeComCallbackHandler {
     deadlineMonoMs: number,
   ): Promise<WeComCallbackResFrame> {
     const settlement = this.beginSettlement(parsed.eventId, attemptId);
-    const remainingForAuthMs = deadlineMonoMs - this.monotonicNowMs();
-    if (remainingForAuthMs <= 0) {
+    const initialRemainingMs = deadlineMonoMs - this.monotonicNowMs();
+    if (initialRemainingMs <= 0) {
       settlement.abort();
       return reply(req.callback_id, 503, 'retry_later');
     }
-    let expired = false;
-    let authTimer: ReturnType<typeof setTimeout> | undefined;
-    const deadline = new Promise<null>((resolve) => {
-      authTimer = setTimeout(() => {
-        expired = true;
-        resolve(null);
-      }, remainingForAuthMs);
+    const deadlineController = new AbortController();
+    let deadlineExpired = false;
+    let resolveDeadline: ((value: 'expired') => void) | undefined;
+    const deadlinePromise = new Promise<'expired'>((resolve) => {
+      resolveDeadline = resolve;
     });
+    const deadlineTimer = setTimeout(() => {
+      deadlineExpired = true;
+      deadlineController.abort();
+      resolveDeadline?.('expired');
+    }, initialRemainingMs);
+    const gate: DeadlineGate = {
+      signal: deadlineController.signal,
+      promise: deadlinePromise,
+      expired: () => deadlineExpired,
+    };
     try {
       const authPromise = this.config.readAuthoritativeState
         ? this.config.readAuthoritativeState()
@@ -234,8 +248,8 @@ export class WeComCallbackHandler {
           this.config.hostPublicKey,
         );
       void authPromise.catch(() => undefined);
-      const auth = await Promise.race([authPromise, deadline]);
-      if (expired || auth === null || !auth.ok || deadlineMonoMs - this.monotonicNowMs() <= 0) {
+      const auth = await Promise.race([authPromise, deadlinePromise]);
+      if (gate.expired() || gate.signal.aborted || auth === 'expired' || !auth.ok) {
         settlement.abort();
         return reply(req.callback_id, 503, 'retry_later');
       }
@@ -247,12 +261,12 @@ export class WeComCallbackHandler {
         }
         return fromOutcome(req.callback_id, FORBIDDEN_OUTCOME);
       }
-      return await this.executeIntentRpc(req, parsed, dev.deviceToken, deadlineMonoMs, settlement);
+      return await this.executeIntentRpc(req, parsed, dev.deviceToken, deadlineMonoMs, settlement, gate);
     } catch {
       settlement.abort();
       return reply(req.callback_id, 503, 'retry_later');
     } finally {
-      if (authTimer !== undefined) clearTimeout(authTimer);
+      clearTimeout(deadlineTimer);
       if (!settlement.settled) settlement.abort();
     }
   }
@@ -263,6 +277,7 @@ export class WeComCallbackHandler {
     deviceToken: string,
     deadlineMonoMs: number,
     settlement: AttemptSettlement,
+    gate: DeadlineGate,
   ): Promise<WeComCallbackResFrame> {
     const rpcReq: RpcRequestEnvelope = {
       schema: RPC_SCHEMA,
@@ -282,67 +297,34 @@ export class WeComCallbackHandler {
         },
       },
     };
-    // Final pre-dispatch deadline check on the monotonic clock: never call executeRpc past deadline.
+    // Final pre-dispatch deadline check with zero timer operations afterwards.
+    if (gate.expired() || gate.signal.aborted || deadlineMonoMs - this.monotonicNowMs() <= 0) {
+      settlement.abort();
+      return reply(req.callback_id, 503, 'retry_later');
+    }
+    const rpcPromise = this.config.localClient.executeRpc(rpcReq, deviceToken, {
+      signal: gate.signal,
+    }).catch(() => null);
+    const res = await Promise.race([rpcPromise, gate.promise]);
+    if (gate.expired() || gate.signal.aborted || res === 'expired' || !res || res.kind !== 'res'
+      || !Number.isSafeInteger(res.status)) {
+      settlement.abort();
+      return reply(req.callback_id, 503, 'retry_later');
+    }
     if (deadlineMonoMs - this.monotonicNowMs() <= 0) {
       settlement.abort();
       return reply(req.callback_id, 503, 'retry_later');
     }
-    const controller = new AbortController();
-    // Sample the timer delay right before scheduling so AbortController prep never extends the deadline.
-    const timerDelayMs = deadlineMonoMs - this.monotonicNowMs();
-    if (timerDelayMs <= 0) {
+    const terminal = res.status >= 200 && res.status < 300
+      || (res.status >= 400 && res.status < 500 && !isRetryableRpcStatus(res.status));
+    if (!terminal) {
       settlement.abort();
       return reply(req.callback_id, 503, 'retry_later');
     }
-    let expired = false;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    let resolveDeadline: ((value: null) => void) | undefined;
-    const armTimer = (delayMs: number): void => {
-      if (timer !== undefined) clearTimeout(timer);
-      timer = setTimeout(() => {
-        expired = true;
-        controller.abort();
-        resolveDeadline?.(null);
-      }, delayMs);
-    };
-    const deadline = new Promise<null>((resolve) => {
-      resolveDeadline = resolve;
-      armTimer(timerDelayMs);
-    });
-    // Re-observe immediately before dispatch: any scheduling delay must not extend deadlineMonoMs.
-    const remainingBeforeDispatch = deadlineMonoMs - this.monotonicNowMs();
-    if (remainingBeforeDispatch <= 0) {
-      clearTimeout(timer);
+    if (!settlement.commit(SUCCESS_OUTCOME)) {
       settlement.abort();
-      return reply(req.callback_id, 503, 'retry_later');
+      return reply(req.callback_id, 500, 'commit_failed');
     }
-    if (remainingBeforeDispatch < timerDelayMs) armTimer(remainingBeforeDispatch);
-    try {
-      const rpcPromise = this.config.localClient.executeRpc(rpcReq, deviceToken, {
-        signal: controller.signal,
-      }).catch(() => null);
-      const res = await Promise.race([rpcPromise, deadline]);
-      if (expired || !res || res.kind !== 'res' || !Number.isSafeInteger(res.status)) {
-        settlement.abort();
-        return reply(req.callback_id, 503, 'retry_later');
-      }
-      if (deadlineMonoMs - this.monotonicNowMs() <= 0) {
-        settlement.abort();
-        return reply(req.callback_id, 503, 'retry_later');
-      }
-      const terminal = res.status >= 200 && res.status < 300
-        || (res.status >= 400 && res.status < 500 && !isRetryableRpcStatus(res.status));
-      if (!terminal) {
-        settlement.abort();
-        return reply(req.callback_id, 503, 'retry_later');
-      }
-      if (!settlement.commit(SUCCESS_OUTCOME)) {
-        settlement.abort();
-        return reply(req.callback_id, 500, 'commit_failed');
-      }
-      return fromOutcome(req.callback_id, SUCCESS_OUTCOME);
-    } finally {
-      clearTimeout(timer);
-    }
+    return fromOutcome(req.callback_id, SUCCESS_OUTCOME);
   }
 }

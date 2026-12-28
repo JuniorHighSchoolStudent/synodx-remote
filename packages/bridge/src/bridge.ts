@@ -569,10 +569,14 @@ export class HostOutboundBridge {
 
   revokeDevice(deviceId: string): boolean {
     let invalidated = false;
-    const { revoked, revokedKeyEpoch } = this.options.store.revokeDeviceWithEpoch(deviceId, (epoch) => {
-      invalidated = true;
-      this.invalidateRevokedGeneration(deviceId, epoch);
-    });
+    const { revoked, revokedKeyEpoch } = this.options.store.revokeDeviceWithEpoch(
+      deviceId,
+      undefined,
+      (epoch) => {
+        invalidated = true;
+        this.invalidateRevokedGeneration(deviceId, epoch);
+      },
+    );
     if (!revoked) return false;
     if (!invalidated) this.invalidateRevokedGeneration(deviceId, revokedKeyEpoch);
     if (revokedKeyEpoch !== undefined) {
@@ -583,10 +587,14 @@ export class HostOutboundBridge {
 
   async revokeDeviceAsync(deviceId: string): Promise<boolean> {
     let invalidated = false;
-    const { revoked, revokedKeyEpoch } = await this.options.store.revokeDeviceWithEpochAsync(deviceId, (epoch) => {
-      invalidated = true;
-      this.invalidateRevokedGeneration(deviceId, epoch);
-    });
+    const { revoked, revokedKeyEpoch } = await this.options.store.revokeDeviceWithEpochAsync(
+      deviceId,
+      undefined,
+      (epoch) => {
+        invalidated = true;
+        this.invalidateRevokedGeneration(deviceId, epoch);
+      },
+    );
     if (!revoked) return false;
     if (!invalidated) this.invalidateRevokedGeneration(deviceId, revokedKeyEpoch);
     await this.cleanupRevokedWebPush(deviceId, revokedKeyEpoch);
