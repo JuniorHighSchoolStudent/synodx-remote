@@ -138,23 +138,46 @@ jobs:
             -e "RELAY_TICKET_SECRET=${TICKET_SECRET}" \
             synodx-relay-smoke:ci >/dev/null
 
-          READY=0
-          DEADLINE_EPOCH=$(( $(date +%s) + 20 ))
-          while [ "$(date +%s)" -lt "$DEADLINE_EPOCH" ]; do
-            RUNNING="$(docker inspect --format '{{.State.Running}}' "$CONTAINER_NAME" 2>/dev/null || echo false)"
-            if [ "$RUNNING" != 'true' ]; then
-              echo 'container exited before health check passed' >&2
-              docker logs "$CONTAINER_NAME" >&2 || true
-              exit 1
-            fi
-            HTTP_STATUS="$(curl -sS --connect-timeout 2 --max-time 3 -o "$BODY_FILE" -w '%{http_code}' http://127.0.0.1:18790/health || echo 000)"
-            if [ "$HTTP_STATUS" = '200' ] && python3 -c "import json, sys; d = json.load(open(sys.argv[1], encoding='utf-8')); sys.exit(0 if d.get('ok') is True and d.get('draining') is False else 1)" "$BODY_FILE"; then
-              READY=1
-              break
-            fi
-            sleep 0.2
-          done
-          if [ "$READY" -ne 1 ]; then
+          if ! timeout --kill-after=2 20s bash -euo pipefail -c '
+            CONTAINER_NAME="$1"
+            BODY_FILE="$2"
+            DEADLINE_MS=$(( $(date +%s%3N) + 20000 ))
+            while true; do
+              REMAIN_MS=$(( DEADLINE_MS - $(date +%s%3N) ))
+              if [ "$REMAIN_MS" -le 0 ]; then
+                echo "health readiness deadline exceeded" >&2
+                exit 1
+              fi
+              INSPECT_SEC="$(python3 -c "import sys; print(min(2.0, max(0.1, int(sys.argv[1]) / 1000.0)))" "$REMAIN_MS")"
+              RUNNING="$(timeout "$INSPECT_SEC" docker inspect --format "{{.State.Running}}" "$CONTAINER_NAME" 2>/dev/null || echo false)"
+              if [ "$RUNNING" != "true" ]; then
+                echo "container exited before health check passed" >&2
+                exit 1
+              fi
+              REMAIN_MS=$(( DEADLINE_MS - $(date +%s%3N) ))
+              if [ "$REMAIN_MS" -le 0 ]; then
+                echo "health readiness deadline exceeded" >&2
+                exit 1
+              fi
+              MAX_TIME_SEC="$(python3 -c "import sys; print(min(3.0, max(0.05, int(sys.argv[1]) / 1000.0)))" "$REMAIN_MS")"
+              CONNECT_SEC="$(python3 -c "import sys; print(min(2.0, float(sys.argv[1])))" "$MAX_TIME_SEC")"
+              HTTP_STATUS="$(curl -sS --connect-timeout "$CONNECT_SEC" --max-time "$MAX_TIME_SEC" -o "$BODY_FILE" -w "%{http_code}" http://127.0.0.1:18790/health || echo 000)"
+              if [ "$HTTP_STATUS" = "200" ] && python3 -c "import json, sys; d = json.load(open(sys.argv[1], encoding=\"utf-8\")); sys.exit(0 if d.get(\"ok\") is True and d.get(\"draining\") is False else 1)" "$BODY_FILE"; then
+                if [ "$(date +%s%3N)" -le "$DEADLINE_MS" ]; then
+                  exit 0
+                fi
+                echo "health check succeeded after deadline" >&2
+                exit 1
+              fi
+              REMAIN_MS=$(( DEADLINE_MS - $(date +%s%3N) ))
+              if [ "$REMAIN_MS" -le 0 ]; then
+                echo "health readiness deadline exceeded" >&2
+                exit 1
+              fi
+              SLEEP_SEC="$(python3 -c "import sys; print(min(0.5, int(sys.argv[1]) / 1000.0))" "$REMAIN_MS")"
+              sleep "$SLEEP_SEC"
+            done
+          ' _ "$CONTAINER_NAME" "$BODY_FILE"; then
             echo 'health check timed out' >&2
             docker logs "$CONTAINER_NAME" >&2 || true
             exit 1
