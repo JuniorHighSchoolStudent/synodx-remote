@@ -1,9 +1,10 @@
+import { createHash } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
+import http, { type IncomingMessage } from 'node:http';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
-import type { IncomingMessage } from 'node:http';
 import type { Duplex } from 'node:stream';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
@@ -26,6 +27,8 @@ import {
 } from './rateLimiter.js';
 import { CiphertextRingBuffer } from './ringBuffer.js';
 import { createBlindRelayServer, type BlindRelayInstance, type BlindRelayOptions } from './server.js';
+import { WeComCallbackTunnel } from './wecomCallbackTunnel.js';
+import { WeComTokenCache, validateWeComUrl } from './wecomEgress.js';
 
 const HOST_SECRET = 'relay-host-secret-minimum-16-chars';
 const TICKET_SECRET = 'relay-ticket-secret-minimum-16-chars';
@@ -220,6 +223,72 @@ function testFrame(seq: number, overrides: Partial<E2eeWireFrame> = {}): E2eeWir
 
 function frameBytes(frame: E2eeWireFrame): number {
   return Buffer.byteLength(JSON.stringify(frame), 'utf-8');
+}
+
+const CALLBACK_HOST_ID = 'host-cb';
+const CALLBACK_QUERY = 'msg_signature=sig123&timestamp=1700000000&nonce=nonce123';
+const CALLBACK_GET_PATH = `/callback/wecom?${CALLBACK_QUERY}&echostr=echo-value`;
+const CALLBACK_POST_PATH = `/callback/wecom?${CALLBACK_QUERY}`;
+
+function callbackOptions(overrides: Partial<BlindRelayOptions> = {}): BlindRelayOptions {
+  return {
+    hostSecret: HOST_SECRET,
+    ticketSecret: TICKET_SECRET,
+    enableWeComCallback: true,
+    wecomCallbackHostId: CALLBACK_HOST_ID,
+    wecomCallbackTimeoutMs: 3000,
+    callbackRateLimit: { capacity: 1000, refillPerSec: 1000 },
+    ...overrides,
+  };
+}
+
+function attachFrameCollector(ws: WebSocket): Record<string, unknown>[] {
+  const frames: Record<string, unknown>[] = [];
+  ws.on('message', (data) => {
+    frames.push(JSON.parse(data.toString('utf-8')) as Record<string, unknown>);
+  });
+  return frames;
+}
+
+function callbackReqFrames(frames: Record<string, unknown>[]): Record<string, unknown>[] {
+  return frames.filter((f) => f.type === 'wecom_callback_req');
+}
+
+async function waitUntil(check: () => boolean, timeoutMs = 1000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!check()) {
+    if (Date.now() >= deadline) throw new Error('wait_until_timeout');
+    await new Promise((r) => setTimeout(r, 5));
+  }
+}
+
+function sendSlowPost(port: number, path: string, beforeBody: () => void): Promise<{
+  status: number; headers: http.IncomingHttpHeaders; body: string;
+}> {
+  return new Promise((resolve, reject) => {
+    const req = http.request(
+      { host: '127.0.0.1', port, path, method: 'POST', headers: { 'Content-Length': '7' } },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on('data', (chunk: Buffer) => chunks.push(chunk));
+        res.on('end', () => resolve({
+          status: res.statusCode ?? 0,
+          headers: res.headers,
+          body: Buffer.concat(chunks).toString('utf-8'),
+        }));
+      },
+    );
+    req.on('error', reject);
+    req.write('<x>');
+    setTimeout(() => {
+      beforeBody();
+      req.end('</x>');
+    }, 25);
+  });
+}
+
+function createHashSha256(raw: string): string {
+  return createHash('sha256').update(raw, 'utf8').digest('hex');
 }
 
 describe('@synodx/relay', () => {
@@ -1068,6 +1137,10 @@ describe('metrics collector', () => {
         identity_mismatches: 0,
         wecom_egress_ok: 0,
         wecom_egress_err: 0,
+        wecom_callback_ok: 0,
+        wecom_callback_err: 0,
+        wecom_callback_timeout: 0,
+        rate_limited_callbacks: 0,
       },
     });
   });
@@ -1674,5 +1747,781 @@ describe('deterministic graceful shutdown', () => {
     await new Promise((r) => setTimeout(r, 20));
     expect(sendCalls).toBe(0);
     expect(relay.metrics().counters.wecom_egress_ok).toBe(0);
+  });
+});
+
+describe('WeCom callback tunnel local admission guards (AC-S6-03b)', () => {
+  let relay: BlindRelayInstance | null = null;
+  const openWsList: WebSocket[] = [];
+  const rawSockets: net.Socket[] = [];
+
+  afterEach(async () => {
+    if (relay) {
+      await relay.close({ drainTimeoutMs: 100 });
+      relay = null;
+    }
+    for (const ws of openWsList.splice(0)) {
+      if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) ws.terminate();
+    }
+    for (const socket of rawSockets.splice(0)) {
+      if (!socket.destroyed) socket.destroy();
+    }
+  });
+
+  async function connectHost(instance: BlindRelayInstance, bound: Awaited<ReturnType<BlindRelayInstance['listen']>>) {
+    const ws = await openWs(`${bound.wsUrl}?role=host&host_id=${CALLBACK_HOST_ID}`, {
+      'X-Synodx-Relay-Auth': `Bearer ${HOST_SECRET}`,
+    });
+    openWsList.push(ws);
+    await nextJson(ws);
+    return { ws, frames: attachFrameCollector(ws) };
+  }
+
+  it('returns 404 with no-store/nosniff when callback support is disabled', async () => {
+    relay = createBlindRelayServer(callbackOptions({ enableWeComCallback: false }));
+    const bound = await relay.listen(0, '127.0.0.1');
+    const res = await fetch(`${bound.httpUrl}${CALLBACK_GET_PATH}`);
+    expect(res.status).toBe(404);
+    expect(res.headers.get('cache-control')).toBe('no-store');
+    expect(res.headers.get('x-content-type-options')).toBe('nosniff');
+    expect(relay.metrics().counters.wecom_callback_err).toBe(0);
+  });
+
+  it('returns 503 relay_draining when draining with zero host forwarding', async () => {
+    relay = createBlindRelayServer(callbackOptions());
+    const bound = await relay.listen(0, '127.0.0.1');
+    const rawHost = await connectRawWs(bound.port, `/ws?role=host&host_id=${CALLBACK_HOST_ID}`, {
+      'X-Synodx-Relay-Auth': `Bearer ${HOST_SECRET}`,
+    });
+    rawSockets.push(rawHost.socket);
+    expect(JSON.parse((await rawHost.nextFrame()).payload.toString('utf-8'))).toMatchObject({ type: 'welcome' });
+    const closePromise = relay.close({ drainTimeoutMs: 200 });
+
+    const res = await fetch(`${bound.httpUrl}${CALLBACK_GET_PATH}`);
+    expect(res.status).toBe(503);
+    expect(await res.json()).toEqual({ ok: false, error: 'relay_draining' });
+    await closePromise;
+  });
+
+  it('returns 405 with Allow: GET, POST for PUT and DELETE with zero host forwarding', async () => {
+    relay = createBlindRelayServer(callbackOptions());
+    const bound = await relay.listen(0, '127.0.0.1');
+    const { frames } = await connectHost(relay, bound);
+
+    for (const method of ['PUT', 'DELETE']) {
+      const res = await fetch(`${bound.httpUrl}${CALLBACK_GET_PATH}`, { method });
+      expect(res.status).toBe(405);
+      expect(res.headers.get('allow')).toBe('GET, POST');
+    }
+    expect(callbackReqFrames(frames)).toHaveLength(0);
+  });
+
+  it('returns 429 with Retry-After and increments rate_limited_callbacks', async () => {
+    relay = createBlindRelayServer(callbackOptions({
+      callbackRateLimit: { capacity: 1, refillPerSec: 0.001 },
+    }));
+    const bound = await relay.listen(0, '127.0.0.1');
+    const { frames, ws } = await connectHost(relay, bound);
+
+    const firstPromise = fetch(`${bound.httpUrl}${CALLBACK_GET_PATH}`);
+    await waitUntil(() => callbackReqFrames(frames).length === 1);
+    const firstFrame = callbackReqFrames(frames)[0]!;
+    ws.send(JSON.stringify({
+      type: 'wecom_callback_res', callback_id: firstFrame.callback_id,
+      status: 200, content_type: 'text/plain; charset=utf-8', body: 'ok',
+    }));
+    const first = await firstPromise;
+    expect(first.status).toBe(200);
+    expect(await first.text()).toBe('ok');
+
+    const before = callbackReqFrames(frames).length;
+    const second = await fetch(`${bound.httpUrl}${CALLBACK_GET_PATH}`);
+    expect(second.status).toBe(429);
+    expect(Number(second.headers.get('retry-after'))).toBeGreaterThanOrEqual(1);
+    expect(await second.json()).toMatchObject({ ok: false, error: 'rate_limit_exceeded' });
+    expect(callbackReqFrames(frames)).toHaveLength(before);
+    expect(relay.metrics().counters.rate_limited_callbacks).toBe(1);
+  });
+
+  it('returns 400 on missing or malformed query params with zero host forwarding', async () => {
+    relay = createBlindRelayServer(callbackOptions());
+    const bound = await relay.listen(0, '127.0.0.1');
+    const { frames } = await connectHost(relay, bound);
+    const badPaths = [
+      '/callback/wecom',
+      `/callback/wecom?${CALLBACK_QUERY}`,
+      '/callback/wecom?msg_signature=sig123&timestamp=1&echostr=e',
+      `/callback/wecom?${CALLBACK_QUERY}&echostr=a&echostr=b`,
+      `/callback/wecom?${CALLBACK_QUERY}&echostr=`,
+      '/callback/wecom?msg_signature=s&timestamp=1&nonce=&echostr=e',
+    ];
+    for (const badPath of badPaths) {
+      const res = await fetch(`${bound.httpUrl}${badPath}`);
+      expect(res.status).toBe(400);
+    }
+    const postBad = await fetch(`${bound.httpUrl}/callback/wecom?msg_signature=s&timestamp=1`, {
+      method: 'POST', body: '<xml/>',
+    });
+    expect(postBad.status).toBe(400);
+    expect(callbackReqFrames(frames)).toHaveLength(0);
+    expect(relay.metrics().counters.wecom_callback_err).toBe(badPaths.length + 1);
+  });
+
+  it('returns 413 for POST body > 32768 UTF-8 bytes with zero host forwarding', async () => {
+    relay = createBlindRelayServer(callbackOptions());
+    const bound = await relay.listen(0, '127.0.0.1');
+    const { frames } = await connectHost(relay, bound);
+
+    const oversize = await fetch(`${bound.httpUrl}${CALLBACK_POST_PATH}`, {
+      method: 'POST', body: 'x'.repeat(32769),
+    });
+    expect(oversize.status).toBe(413);
+    expect(callbackReqFrames(frames)).toHaveLength(0);
+    expect(relay.metrics().counters.wecom_callback_err).toBe(1);
+
+    const exactPromise = fetch(`${bound.httpUrl}${CALLBACK_POST_PATH}`, {
+      method: 'POST', body: 'x'.repeat(32768),
+    });
+    await waitUntil(() => callbackReqFrames(frames).length === 1);
+    const exactFrame = callbackReqFrames(frames)[0]!;
+    expect(exactFrame.raw_body).toHaveLength(32768);
+    openWsList[0]!.send(JSON.stringify({
+      type: 'wecom_callback_res', callback_id: exactFrame.callback_id,
+      status: 200, content_type: 'text/plain; charset=utf-8', body: 'ok',
+    }));
+    expect((await exactPromise).status).toBe(200);
+  });
+
+  it('returns 503 when pending map is saturated at 64', async () => {
+    relay = createBlindRelayServer(callbackOptions());
+    const bound = await relay.listen(0, '127.0.0.1');
+    const { frames } = await connectHost(relay, bound);
+
+    const inflight: Promise<Response>[] = [];
+    for (let i = 0; i < 64; i += 1) inflight.push(fetch(`${bound.httpUrl}${CALLBACK_GET_PATH}`));
+    await waitUntil(() => callbackReqFrames(frames).length === 64);
+
+    const rejected = await fetch(`${bound.httpUrl}${CALLBACK_GET_PATH}`);
+    expect(rejected.status).toBe(503);
+    expect(await rejected.json()).toMatchObject({ ok: false, error: 'callback_capacity_exceeded' });
+    expect(callbackReqFrames(frames)).toHaveLength(64);
+    expect(relay.metrics().counters.wecom_callback_err).toBe(1);
+
+    for (const frame of callbackReqFrames(frames)) {
+      const hostWs = openWsList[0]!;
+      hostWs.send(JSON.stringify({
+        type: 'wecom_callback_res', callback_id: frame.callback_id,
+        status: 200, content_type: 'text/plain; charset=utf-8', body: 'ok',
+      }));
+    }
+    for (const pending of inflight) expect((await pending).status).toBe(200);
+  });
+
+  it('returns 503 when the target host is offline', async () => {
+    relay = createBlindRelayServer(callbackOptions());
+    const bound = await relay.listen(0, '127.0.0.1');
+    const res = await fetch(`${bound.httpUrl}${CALLBACK_GET_PATH}`);
+    expect(res.status).toBe(503);
+    expect(relay.metrics().counters.wecom_callback_err).toBe(1);
+  });
+
+  it('returns 504 when post-body-read remainingMs floors fractional 0.5ms to 0', async () => {
+    let now = 1000;
+    relay = createBlindRelayServer(callbackOptions({ nowMs: () => now }));
+    const bound = await relay.listen(0, '127.0.0.1');
+    const { frames } = await connectHost(relay, bound);
+
+    const result = await sendSlowPost(bound.port, CALLBACK_POST_PATH, () => {
+      now += 2999.5;
+    });
+    expect(result.status).toBe(504);
+    expect(callbackReqFrames(frames)).toHaveLength(0);
+    expect(relay.metrics().counters.wecom_callback_timeout).toBe(1);
+  });
+});
+
+describe('WeCom callback tunnel forwarding and socket ownership (AC-S6-03b)', () => {
+  let relay: BlindRelayInstance | null = null;
+  const openWsList: WebSocket[] = [];
+
+  afterEach(async () => {
+    if (relay) {
+      await relay.close({ drainTimeoutMs: 100 });
+      relay = null;
+    }
+    for (const ws of openWsList.splice(0)) {
+      if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) ws.terminate();
+    }
+  });
+
+  async function connectHost(bound: Awaited<ReturnType<BlindRelayInstance['listen']>>, hostId = CALLBACK_HOST_ID) {
+    const ws = await openWs(`${bound.wsUrl}?role=host&host_id=${hostId}`, {
+      'X-Synodx-Relay-Auth': `Bearer ${HOST_SECRET}`,
+    });
+    openWsList.push(ws);
+    await nextJson(ws);
+    return { ws, frames: attachFrameCollector(ws) };
+  }
+
+  it('forwards GET challenge and POST encrypted XML with allowlisted relayed responses', async () => {
+    relay = createBlindRelayServer(callbackOptions());
+    const bound = await relay.listen(0, '127.0.0.1');
+    const { ws, frames } = await connectHost(bound);
+
+    const getPromise = fetch(`${bound.httpUrl}${CALLBACK_GET_PATH}`);
+    await waitUntil(() => callbackReqFrames(frames).length === 1);
+    const getReq = callbackReqFrames(frames)[0]!;
+    expect(getReq).toMatchObject({
+      type: 'wecom_callback_req', method: 'GET',
+      query: { msg_signature: 'sig123', timestamp: '1700000000', nonce: 'nonce123', echostr: 'echo-value' },
+    });
+    expect(getReq.raw_body).toBeUndefined();
+    expect(typeof getReq.callback_id).toBe('string');
+    expect(getReq.remaining_ms).toBeGreaterThan(0);
+    ws.send(JSON.stringify({
+      type: 'wecom_callback_res', callback_id: getReq.callback_id,
+      status: 200, content_type: 'text/plain; charset=utf-8', body: 'echo-value',
+    }));
+    const getRes = await getPromise;
+    expect(getRes.status).toBe(200);
+    expect(getRes.headers.get('content-type')).toBe('text/plain; charset=utf-8');
+    expect(getRes.headers.get('cache-control')).toBe('no-store');
+    expect(getRes.headers.get('x-content-type-options')).toBe('nosniff');
+    expect(await getRes.text()).toBe('echo-value');
+    expect(relay.metrics().counters.wecom_callback_ok).toBe(1);
+
+    const postPromise = fetch(`${bound.httpUrl}${CALLBACK_POST_PATH}`, {
+      method: 'POST', body: '<xml><Encrypt>abc</Encrypt></xml>',
+    });
+    await waitUntil(() => callbackReqFrames(frames).length === 2);
+    const postReq = callbackReqFrames(frames)[1]!;
+    expect(postReq).toMatchObject({ method: 'POST', raw_body: '<xml><Encrypt>abc</Encrypt></xml>' });
+    expect(postReq.query).toEqual({ msg_signature: 'sig123', timestamp: '1700000000', nonce: 'nonce123' });
+    ws.send(JSON.stringify({
+      type: 'wecom_callback_res', callback_id: postReq.callback_id,
+      status: 400, content_type: 'application/xml; charset=utf-8', body: '<xml>err</xml>',
+    }));
+    const postRes = await postPromise;
+    expect(postRes.status).toBe(400);
+    expect(postRes.headers.get('content-type')).toBe('application/xml; charset=utf-8');
+    expect(postRes.headers.get('cache-control')).toBe('no-store');
+    expect(await postRes.text()).toBe('<xml>err</xml>');
+    expect(relay.metrics().counters.wecom_callback_err).toBe(1);
+  });
+
+  it('maps host response allowlist violations to 502 with zero body leakage', async () => {
+    relay = createBlindRelayServer(callbackOptions());
+    const bound = await relay.listen(0, '127.0.0.1');
+    const { ws, frames } = await connectHost(bound);
+
+    const badResponses = [
+      { status: 302, content_type: 'text/plain; charset=utf-8', body: 'SECRET_REDIRECT' },
+      { status: 200, content_type: 'text/html', body: 'SECRET_HTML' },
+      { status: 200, content_type: 'text/plain; charset=utf-8', body: 'A'.repeat(16385) },
+    ];
+    for (let i = 0; i < badResponses.length; i += 1) {
+      const promise = fetch(`${bound.httpUrl}${CALLBACK_GET_PATH}`);
+      await waitUntil(() => callbackReqFrames(frames).length === i + 1);
+      const req = callbackReqFrames(frames)[i]!;
+      ws.send(JSON.stringify({ type: 'wecom_callback_res', callback_id: req.callback_id, ...badResponses[i] }));
+      const res = await promise;
+      expect(res.status).toBe(502);
+      expect(res.headers.get('content-type')).toBe('text/plain; charset=utf-8');
+      expect(res.headers.get('cache-control')).toBe('no-store');
+      expect(await res.text()).toBe('wecom_callback_bad_response');
+    }
+    expect(relay.metrics().counters.wecom_callback_err).toBe(3);
+  });
+
+  it('times out host callbacks with 504 and cleans pending state', async () => {
+    relay = createBlindRelayServer(callbackOptions({ wecomCallbackTimeoutMs: 60 }));
+    const bound = await relay.listen(0, '127.0.0.1');
+    await connectHost(bound);
+
+    const res = await fetch(`${bound.httpUrl}${CALLBACK_GET_PATH}`);
+    expect(res.status).toBe(504);
+    expect(relay.metrics().counters.wecom_callback_timeout).toBe(1);
+  });
+
+  it('preserves overlapping callbacks and concurrent egress while settling one callback exactly once', async () => {
+    let releaseEgress!: () => void;
+    const egressGate = new Promise<void>((resolve) => { releaseEgress = resolve; });
+    const fetchFn = (async (input: string | URL | Request) => {
+      const url = String(input);
+      if (url.includes('gettoken')) return new Response(JSON.stringify({ errcode: 0, access_token: 'tok' }), { status: 200 });
+      await egressGate;
+      return new Response(JSON.stringify({ errcode: 0, errmsg: 'ok' }), { status: 200 });
+    }) as typeof fetch;
+
+    relay = createBlindRelayServer(callbackOptions({ enableWeComEgress: true, fetchFn }));
+    const bound = await relay.listen(0, '127.0.0.1');
+    const { ws, frames } = await connectHost(bound);
+
+    const aPromise = fetch(`${bound.httpUrl}${CALLBACK_GET_PATH}`);
+    const bPromise = fetch(`${bound.httpUrl}${CALLBACK_GET_PATH}`);
+    const egressPromise = fetch(`${bound.httpUrl}/egress/wecom`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Synodx-Relay-Auth': `Bearer ${HOST_SECRET}` },
+      body: JSON.stringify({
+        corp_id: 'ww1', corp_secret: 'sec1', agent_id: 1, to_user: 'u1',
+        url: 'https://example.com/x',
+        summary: { severity: 'info', project_id: 'p', title: 't', summary: 's' },
+      }),
+    });
+    await waitUntil(() => callbackReqFrames(frames).length === 2);
+    const [aReq, bReq] = callbackReqFrames(frames);
+
+    let aDone = false;
+    let bDone = false;
+    let egressDone = false;
+    void aPromise.then(() => { aDone = true; });
+    void bPromise.then(() => { bDone = true; });
+    void egressPromise.then(() => { egressDone = true; });
+
+    ws.send(JSON.stringify({
+      type: 'wecom_callback_res', callback_id: aReq!.callback_id,
+      status: 200, content_type: 'text/plain; charset=utf-8', body: 'A',
+    }));
+    await waitUntil(() => aDone);
+    expect((await aPromise).text()).resolves.toBe('A');
+    expect(bDone).toBe(false);
+    expect(egressDone).toBe(false);
+
+    ws.send(JSON.stringify({
+      type: 'wecom_callback_res', callback_id: bReq!.callback_id,
+      status: 200, content_type: 'text/plain; charset=utf-8', body: 'B',
+    }));
+    await waitUntil(() => bDone);
+    expect(egressDone).toBe(false);
+
+    releaseEgress();
+    expect((await egressPromise).status).toBe(200);
+    expect(relay.metrics().counters.wecom_callback_ok).toBe(2);
+    expect(relay.metrics().counters.wecom_egress_ok).toBe(1);
+
+    const closeStart = Date.now();
+    await relay.close({ drainTimeoutMs: 100 });
+    expect(Date.now() - closeStart).toBeLessThan(150);
+    relay = null;
+  });
+
+  it('aborts ONLY callbacks bound to the replaced host socket on 4001', async () => {
+    relay = createBlindRelayServer(callbackOptions());
+    const bound = await relay.listen(0, '127.0.0.1');
+    const oldHost = await connectHost(bound);
+
+    const oldPromise = fetch(`${bound.httpUrl}${CALLBACK_GET_PATH}`);
+    await waitUntil(() => callbackReqFrames(oldHost.frames).length === 1);
+
+    const newHost = await connectHost(bound);
+    const oldRes = await oldPromise;
+    expect(oldRes.status).toBe(503);
+    expect(await oldRes.json()).toEqual({ ok: false, error: 'relay_draining' });
+    expect(callbackReqFrames(newHost.frames)).toHaveLength(0);
+
+    const newPromise = fetch(`${bound.httpUrl}${CALLBACK_GET_PATH}`);
+    await waitUntil(() => callbackReqFrames(newHost.frames).length === 1);
+    const newReq = callbackReqFrames(newHost.frames)[0]!;
+    newHost.ws.send(JSON.stringify({
+      type: 'wecom_callback_res', callback_id: newReq.callback_id,
+      status: 200, content_type: 'text/plain; charset=utf-8', body: 'new-host',
+    }));
+    const newRes = await newPromise;
+    expect(newRes.status).toBe(200);
+    expect(await newRes.text()).toBe('new-host');
+    expect(relay.metrics().counters.wecom_callback_ok).toBe(1);
+  });
+
+  it('rejects client-role wecom_callback_res spoofing without settling pending callback', async () => {
+    relay = createBlindRelayServer(callbackOptions());
+    const bound = await relay.listen(0, '127.0.0.1');
+    const { ws, frames } = await connectHost(bound);
+    const ticket = await mintRelayTicket(TICKET_SECRET, { hostId: CALLBACK_HOST_ID, deviceId: 'dev-1', role: 'owner' });
+    const clientWs = await openWs(`${bound.wsUrl}?role=client&host_id=${CALLBACK_HOST_ID}&device_id=dev-1&ticket=${encodeURIComponent(ticket)}`);
+    openWsList.push(clientWs);
+    await nextJson(clientWs);
+    const clientFrames = attachFrameCollector(clientWs);
+
+    let settled = false;
+    const callbackPromise = fetch(`${bound.httpUrl}${CALLBACK_GET_PATH}`).then((res) => {
+      settled = true;
+      return res;
+    });
+    await waitUntil(() => callbackReqFrames(frames).length === 1);
+    const req = callbackReqFrames(frames)[0]!;
+    clientWs.send(JSON.stringify({
+      type: 'wecom_callback_res', callback_id: req.callback_id,
+      status: 200, content_type: 'text/plain; charset=utf-8', body: 'SPOOFED',
+    }));
+    await waitUntil(() => clientFrames.some((f) => f.type === 'error'));
+    expect(clientFrames.find((f) => f.type === 'error')).toMatchObject({ code: 'callback_identity_mismatch' });
+    expect(relay.metrics().counters.identity_mismatches).toBe(1);
+    expect(settled).toBe(false);
+
+    ws.send(JSON.stringify({
+      type: 'wecom_callback_res', callback_id: req.callback_id,
+      status: 200, content_type: 'text/plain; charset=utf-8', body: 'REAL',
+    }));
+    const realRes = await callbackPromise;
+    expect(await realRes.text()).toBe('REAL');
+  });
+
+  it('aborts in-flight callbacks with 503 relay_draining on shutdown', async () => {
+    relay = createBlindRelayServer(callbackOptions());
+    const bound = await relay.listen(0, '127.0.0.1');
+    await connectHost(bound);
+
+    const callbackPromise = fetch(`${bound.httpUrl}${CALLBACK_GET_PATH}`);
+    await new Promise((r) => setTimeout(r, 30));
+    const closePromise = relay.close({ drainTimeoutMs: 200 });
+    const res = await callbackPromise;
+    expect(res.status).toBe(503);
+    expect(await res.json()).toEqual({ ok: false, error: 'relay_draining' });
+    await closePromise;
+  });
+
+  it('removes exactly its own pending entry and listeners on settle', async () => {
+    const now = 1000;
+    const shutdownController = new AbortController();
+    const metrics = new RelayMetricsCollector(() => now);
+    const hosts = new Map<string, { ws: WebSocket; since: number }>();
+    const fakeWs = { readyState: WebSocket.OPEN, send: vi.fn() } as unknown as WebSocket;
+    hosts.set(CALLBACK_HOST_ID, { ws: fakeWs, since: 1 });
+    const tunnel = new WeComCallbackTunnel(
+      { enableWeComCallback: true, wecomCallbackHostId: CALLBACK_HOST_ID, callbackTimeoutMs: 3000 },
+      {
+        draining: false,
+        hosts,
+        metrics,
+        shutdownController,
+        nowMs: () => now,
+        notifyDrainWaiters: vi.fn(),
+      },
+    );
+    const pending = (tunnel as unknown as { pending: Map<string, unknown> }).pending;
+    const req = new EventEmitter() as unknown as IncomingMessage;
+    (req as unknown as { complete: boolean }).complete = true;
+    const res = new EventEmitter() as unknown as import('node:http').ServerResponse;
+    Object.assign(res, { headersSent: false, writableEnded: false, destroyed: false, writeHead: vi.fn(), end: vi.fn() });
+    (req as unknown as { url: string; method: string }).url = CALLBACK_GET_PATH;
+    (req as unknown as { url: string; method: string }).method = 'GET';
+
+    const promise = tunnel.handle(req, res);
+    await waitUntil(() => pending.size === 1);
+    const callbackId = Array.from(pending.keys())[0]!;
+    expect(req.listenerCount('close')).toBe(1);
+    expect(res.listenerCount('close')).toBe(1);
+    tunnel.handleHostResponse(fakeWs, CALLBACK_HOST_ID, {
+      callback_id: callbackId, status: 200, content_type: 'text/plain; charset=utf-8', body: 'ok',
+    });
+    expect(await promise).toBe(200);
+    expect(pending.size).toBe(0);
+    expect(req.listenerCount('close')).toBe(0);
+    expect(res.listenerCount('close')).toBe(0);
+
+    tunnel.abortAll();
+    expect(metrics.snapshot({ draining: false, onlineHosts: 0, onlineClients: 0, bufferedBytes: 0, bufferedBuckets: 0 }).counters.wecom_callback_err).toBe(0);
+    shutdownController.abort();
+  });
+});
+
+describe('WeCom egress hardening (AC-S6-03b)', () => {
+  let relay: BlindRelayInstance | null = null;
+
+  afterEach(async () => {
+    if (relay) {
+      await relay.close({ drainTimeoutMs: 100 });
+      relay = null;
+    }
+  });
+
+  const interactiveSummary = {
+    severity: 'action_required',
+    project_id: 'synodx',
+    title: '审批请求',
+    summary: '请确认',
+    action_kind: 'help_request',
+    host_id: 'host-a',
+    scope_project_id: 'proj-1',
+    target_id: 'target-1',
+    expected_revision: 7,
+    deep_link_fragment: '#/approvals/target-1',
+  };
+
+  function egressRequest(overrides: Record<string, unknown> = {}): string {
+    return JSON.stringify({
+      corp_id: 'ww1',
+      corp_secret: 'SUPER_SECRET_CORP_123',
+      agent_id: 100001,
+      to_user: 'user1',
+      url: 'https://pwa.example.com/#/approvals/target-1',
+      summary: interactiveSummary,
+      ...overrides,
+    });
+  }
+
+  async function postEgress(httpUrl: string, body: string): Promise<Response> {
+    return await fetch(`${httpUrl}/egress/wecom`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Synodx-Relay-Auth': `Bearer ${HOST_SECRET}` },
+      body,
+    });
+  }
+
+  it('builds template_card with interactive_buttons and reuses exact task_id across 40014/42001 refresh', async () => {
+    let tokenCalls = 0;
+    const sends: Record<string, unknown>[] = [];
+    const redirectModes: (RequestRedirect | undefined)[] = [];
+    const fetchFn = ((input: string | URL | Request, init?: RequestInit) => {
+      redirectModes.push(init?.redirect);
+      const url = String(input);
+      if (url.includes('gettoken')) {
+        tokenCalls += 1;
+        return Promise.resolve(new Response(JSON.stringify({
+          errcode: 0, access_token: `tok-${tokenCalls}`, expires_in: 7200,
+        }), { status: 200 }));
+      }
+      sends.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
+      const errcode = sends.length === 1 ? 40014 : 0;
+      return Promise.resolve(new Response(JSON.stringify({ errcode, errmsg: 'SUPER_SECRET_CORP_123 tok-1' }), { status: 200 }));
+    }) as typeof fetch;
+
+    relay = createBlindRelayServer(callbackOptions({ enableWeComEgress: true, fetchFn }));
+    const bound = await relay.listen(0, '127.0.0.1');
+    const res = await postEgress(bound.httpUrl, egressRequest({
+      interactive_buttons: true, task_id: 'sx_fixed_task-1',
+    }));
+    expect(res.status).toBe(200);
+    expect(await res.text()).not.toContain('SUPER_SECRET_CORP_123');
+    expect(tokenCalls).toBe(2);
+    expect(sends).toHaveLength(2);
+    expect(sends[0]).toEqual(sends[1]);
+    expect(sends[0]).toMatchObject({
+      msgtype: 'template_card',
+      template_card: { task_id: 'sx_fixed_task-1', card_type: 'button_interaction' },
+    });
+    expect(redirectModes.every((mode) => mode === 'error')).toBe(true);
+    expect(relay.metrics().counters.wecom_egress_ok).toBe(1);
+  });
+
+  it('generates a valid task_id once per egress request and refreshes on 42001', async () => {
+    let tokenCalls = 0;
+    const sends: Record<string, unknown>[] = [];
+    const fetchFn = ((input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes('gettoken')) {
+        tokenCalls += 1;
+        return Promise.resolve(new Response(JSON.stringify({ errcode: 0, access_token: `t${tokenCalls}`, expires_in: 7200 }), { status: 200 }));
+      }
+      sends.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
+      return Promise.resolve(new Response(JSON.stringify({ errcode: sends.length === 1 ? 42001 : 0 }), { status: 200 }));
+    }) as typeof fetch;
+
+    relay = createBlindRelayServer(callbackOptions({ enableWeComEgress: true, fetchFn }));
+    const bound = await relay.listen(0, '127.0.0.1');
+    const res = await postEgress(bound.httpUrl, egressRequest({ interactive_buttons: true }));
+    expect(res.status).toBe(200);
+    expect(tokenCalls).toBe(2);
+    expect(sends).toHaveLength(2);
+    const taskId = (sends[0]!.template_card as Record<string, unknown>).task_id;
+    expect(typeof taskId).toBe('string');
+    expect(taskId).toMatch(/^[A-Za-z0-9_-]{1,128}$/);
+    expect((sends[1]!.template_card as Record<string, unknown>).task_id).toBe(taskId);
+  });
+
+  it('falls back to legacy textcard when interactive_buttons is absent or false', async () => {
+    const sends: Record<string, unknown>[] = [];
+    const fetchFn = ((input: string | URL | Request, init?: RequestInit) => {
+      if (String(input).includes('gettoken')) {
+        return Promise.resolve(new Response(JSON.stringify({ errcode: 0, access_token: 't', expires_in: 7200 }), { status: 200 }));
+      }
+      sends.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
+      return Promise.resolve(new Response(JSON.stringify({ errcode: 0 }), { status: 200 }));
+    }) as typeof fetch;
+
+    relay = createBlindRelayServer(callbackOptions({ enableWeComEgress: true, fetchFn }));
+    const bound = await relay.listen(0, '127.0.0.1');
+    expect((await postEgress(bound.httpUrl, egressRequest())).status).toBe(200);
+    expect((await postEgress(bound.httpUrl, egressRequest({ interactive_buttons: false }))).status).toBe(200);
+    expect(sends).toHaveLength(2);
+    for (const body of sends) {
+      expect(body.msgtype).toBe('textcard');
+      expect(body.template_card).toBeUndefined();
+    }
+  });
+
+  it('enforces allowedPwaOrigins, URL credentials, https-only, and closed sanitized errors', async () => {
+    let tokenCalls = 0;
+    const fetchFn = ((input: string | URL | Request) => {
+      if (String(input).includes('gettoken')) {
+        tokenCalls += 1;
+        return Promise.resolve(new Response(JSON.stringify({
+          errcode: 40001, errmsg: 'invalid corpsecret SUPER_SECRET_CORP_123',
+        }), { status: 200 }));
+      }
+      return Promise.resolve(new Response(JSON.stringify({ errcode: 0 }), { status: 200 }));
+    }) as typeof fetch;
+
+    relay = createBlindRelayServer(callbackOptions({
+      enableWeComEgress: true,
+      fetchFn,
+      wecomAllowedPwaOrigins: ['https://pwa.example.com'],
+    }));
+    const bound = await relay.listen(0, '127.0.0.1');
+
+    const cases: Array<[string, string]> = [
+      ['https://evil.example.com/x', 'wecom_url_origin_not_allowed'],
+      ['https://user:pw@pwa.example.com/x', 'wecom_url_credentials_forbidden'],
+      ['http://pwa.example.com/x', 'wecom_url_scheme_invalid'],
+      ['ftp://pwa.example.com/x', 'wecom_url_scheme_invalid'],
+    ];
+    for (const [url, code] of cases) {
+      const res = await postEgress(bound.httpUrl, egressRequest({ url }));
+      expect(res.status).toBe(400);
+      expect(await res.json()).toEqual({ ok: false, error: code });
+    }
+    expect(tokenCalls).toBe(0);
+
+    const badButtons = await postEgress(bound.httpUrl, egressRequest({ interactive_buttons: 'yes' }));
+    expect(badButtons.status).toBe(400);
+    expect(await badButtons.json()).toEqual({ ok: false, error: 'invalid_interactive_buttons' });
+    const badTask = await postEgress(bound.httpUrl, egressRequest({ task_id: 'bad id!' }));
+    expect(badTask.status).toBe(400);
+    expect(await badTask.json()).toEqual({ ok: false, error: 'invalid_wecom_task_id' });
+
+    const tokenErr = await postEgress(bound.httpUrl, egressRequest());
+    expect(tokenErr.status).toBe(502);
+    expect(await tokenErr.json()).toEqual({ ok: false, error: 'wecom_token_error_40001' });
+    const metricsRes = await fetch(`${bound.httpUrl}/metrics`, {
+      headers: { 'X-Synodx-Relay-Auth': `Bearer ${HOST_SECRET}` },
+    });
+    expect(await metricsRes.text()).not.toContain('SUPER_SECRET_CORP_123');
+  });
+
+  it('allows loopback http only when allowLoopbackWeComUrl is enabled', async () => {
+    const fetchFn = ((input: string | URL | Request) => {
+      if (String(input).includes('gettoken')) {
+        return Promise.resolve(new Response(JSON.stringify({ errcode: 0, access_token: 't', expires_in: 7200 }), { status: 200 }));
+      }
+      return Promise.resolve(new Response(JSON.stringify({ errcode: 0 }), { status: 200 }));
+    }) as typeof fetch;
+    expect(() => validateWeComUrl('http://127.0.0.1:9000/x')).toThrow('wecom_url_scheme_invalid');
+    expect(validateWeComUrl('http://127.0.0.1:9000/x', { allowLoopbackUrl: true })).toBe('http://127.0.0.1:9000/x');
+
+    relay = createBlindRelayServer(callbackOptions({ enableWeComEgress: true, fetchFn, allowLoopbackWeComUrl: true }));
+    const bound = await relay.listen(0, '127.0.0.1');
+    expect((await postEgress(bound.httpUrl, egressRequest({ url: 'http://127.0.0.1:9000/x' }))).status).toBe(200);
+  });
+
+  it('caches tokens in a bounded hashed-key LRU with strict expires_in cap and generation invalidation', async () => {
+    let now = 10_000;
+    let tokenCalls = 0;
+    let expiresIn = 10000;
+    const fetchFn = ((input: string | URL | Request) => {
+      expect(String(input)).toMatch(/^https:\/\/qyapi\.weixin\.qq\.com\/cgi-bin\/gettoken\?/);
+      tokenCalls += 1;
+      return Promise.resolve(new Response(JSON.stringify({
+        errcode: 0, access_token: `tok-${tokenCalls}`, expires_in: expiresIn,
+      }), { status: 200 }));
+    }) as typeof fetch;
+    const cache = new WeComTokenCache(fetchFn, () => now);
+    const signal = new AbortController().signal;
+    const deadline = now + 8000;
+    const expectedKey = `ww1:${createHashSha256('s1')}`;
+
+    const first = await cache.getToken('ww1', 's1', signal, deadline);
+    expect(first.token).toBe('tok-1');
+    expect(first.expiresAt).toBe(now + 7_200_000);
+    expect(await cache.getToken('ww1', 's1', signal, deadline)).toBe(first);
+    expect(tokenCalls).toBe(1);
+
+    cache.invalidate('ww1', 's1', first.generation + 1);
+    expect(await cache.getToken('ww1', 's1', signal, deadline)).toBe(first);
+    cache.invalidate('ww1', 's1', first.generation);
+    const second = await cache.getToken('ww1', 's1', signal, deadline);
+    expect(second.token).toBe('tok-2');
+    expect(tokenCalls).toBe(2);
+
+    expiresIn = 120;
+    const short = await cache.getToken('ww1', 's2', signal, deadline);
+    expect(short.expiresAt).toBe(now + 60_000);
+    expiresIn = 60;
+    const zero = await cache.getToken('ww1', 's3', signal, deadline);
+    expect(zero.expiresAt).toBe(now);
+
+    for (let i = 0; i < 70; i += 1) {
+      await cache.getToken('ww1', `secret-${i}`, signal, deadline);
+    }
+    expect((cache as unknown as { entries: Map<string, unknown> }).entries.has(expectedKey)).toBe(false);
+    const entries = (cache as unknown as { entries: Map<string, { token: string }> }).entries;
+    expect(entries.size).toBeLessThanOrEqual(64);
+    expect([...entries.keys()].every((k) => /^ww1:[a-f0-9]{64}$/.test(k))).toBe(true);
+    expect([...entries.keys()].every((k) => !k.includes('SUPER_SECRET_CORP_123'))).toBe(true);
+  });
+});
+
+describe('resolveRelayCliConfig Relay S6 env vars (AC-S6-03b)', () => {
+  it('uses safe fail-closed defaults for all 7 Relay S6 env vars', () => {
+    expect(resolveRelayCliConfig({})).toMatchObject({
+      enableWeComCallback: false,
+      wecomCallbackHostId: undefined,
+      wecomCallbackTimeoutMs: 3000,
+      wecomAllowedPwaOrigins: [],
+      wecomEgressTimeoutMs: 8000,
+      callbackRatePerSec: 10,
+      callbackBurst: 30,
+    });
+  });
+
+  it('parses all 7 Relay S6 env vars with strict https origins', () => {
+    const config = resolveRelayCliConfig({
+      ENABLE_WECOM_CALLBACK: 'true',
+      RELAY_WECOM_CALLBACK_HOST_ID: 'host-cb',
+      RELAY_WECOM_CALLBACK_TIMEOUT_MS: '1500',
+      RELAY_WECOM_ALLOWED_PWA_ORIGINS: 'https://pwa.example.com, https://alt.example.com:8443',
+      RELAY_WECOM_EGRESS_TIMEOUT_MS: '4500',
+      RELAY_CALLBACK_RATE_PER_SEC: '7',
+      RELAY_CALLBACK_BURST: '21',
+    });
+    expect(config).toMatchObject({
+      enableWeComCallback: true,
+      wecomCallbackHostId: 'host-cb',
+      wecomCallbackTimeoutMs: 1500,
+      wecomAllowedPwaOrigins: ['https://pwa.example.com', 'https://alt.example.com:8443'],
+      wecomEgressTimeoutMs: 4500,
+      callbackRatePerSec: 7,
+      callbackBurst: 21,
+    });
+    expect(resolveRelayCliConfig({ ENABLE_WECOM_CALLBACK: 'false', RELAY_CALLBACK_RATE_PER_SEC: '4' }))
+      .toMatchObject({ enableWeComCallback: false, callbackBurst: 12 });
+  });
+
+  it('fails closed on invalid or missing Relay S6 env vars', () => {
+    const badEnvs: NodeJS.ProcessEnv[] = [
+      { ENABLE_WECOM_CALLBACK: 'true' },
+      { ENABLE_WECOM_CALLBACK: 'true', RELAY_WECOM_CALLBACK_HOST_ID: 'bad host!' },
+      { ENABLE_WECOM_CALLBACK: 'yes' },
+      { ENABLE_WECOM_CALLBACK: '1' },
+      { RELAY_WECOM_CALLBACK_HOST_ID: '../evil' },
+      { RELAY_WECOM_CALLBACK_TIMEOUT_MS: '0' },
+      { RELAY_WECOM_CALLBACK_TIMEOUT_MS: '4001' },
+      { RELAY_WECOM_CALLBACK_TIMEOUT_MS: 'abc' },
+      { RELAY_WECOM_ALLOWED_PWA_ORIGINS: 'http://pwa.example.com' },
+      { RELAY_WECOM_ALLOWED_PWA_ORIGINS: 'https://pwa.example.com/path' },
+      { RELAY_WECOM_ALLOWED_PWA_ORIGINS: 'https://pwa.example.com/' },
+      { RELAY_WECOM_ALLOWED_PWA_ORIGINS: 'https://pwa.example.com?a=1' },
+      { RELAY_WECOM_ALLOWED_PWA_ORIGINS: 'https://pwa.example.com#frag' },
+      { RELAY_WECOM_ALLOWED_PWA_ORIGINS: 'https://u:p@pwa.example.com' },
+      { RELAY_WECOM_ALLOWED_PWA_ORIGINS: 'https://pwa.example.com,' },
+      { RELAY_WECOM_EGRESS_TIMEOUT_MS: '0' },
+      { RELAY_WECOM_EGRESS_TIMEOUT_MS: '-1' },
+      { RELAY_CALLBACK_RATE_PER_SEC: '0' },
+      { RELAY_CALLBACK_RATE_PER_SEC: '1.5' },
+      { RELAY_CALLBACK_BURST: '0' },
+      { RELAY_CALLBACK_BURST: 'nope' },
+    ];
+    for (const env of badEnvs) {
+      expect(() => resolveRelayCliConfig(env)).toThrow();
+    }
   });
 });

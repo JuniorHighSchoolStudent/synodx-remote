@@ -12,6 +12,10 @@ export interface RelayMetricsCounters {
   identity_mismatches: number;
   wecom_egress_ok: number;
   wecom_egress_err: number;
+  wecom_callback_ok: number;
+  wecom_callback_err: number;
+  wecom_callback_timeout: number;
+  rate_limited_callbacks: number;
 }
 
 export interface RelayMetricsSnapshot {
@@ -50,6 +54,10 @@ function emptyCounters(): RelayMetricsCounters {
     identity_mismatches: 0,
     wecom_egress_ok: 0,
     wecom_egress_err: 0,
+    wecom_callback_ok: 0,
+    wecom_callback_err: 0,
+    wecom_callback_timeout: 0,
+    rate_limited_callbacks: 0,
   };
 }
 
