@@ -7298,6 +7298,7 @@ describe('S3 R3->R4 mounted production App regressions', () => {
             storage,
             locks: createSerialLockManager(),
             pushRegistration,
+            oldHostCleanupTimeoutMs: 25,
           }, '#/connect', storage);
           try {
             await app.render();
@@ -7307,6 +7308,8 @@ describe('S3 R3->R4 mounted production App regressions', () => {
             const toggle = findButtons(app.container, '开启 WebPush 通知')[0]!;
             expect(isDisabled(toggle)).toBe(false);
             await actAsync(async () => { toggle.dispatchEvent({ type: 'click' }); });
+            await settle();
+            await actAsync(async () => { await new Promise((resolve) => setTimeout(resolve, 40)); });
             await settle();
             expect(localUnsubscribes).toBe(1);
             expect(subscribeCount).toBe(1);
@@ -7698,6 +7701,743 @@ describe('S3 R3->R4 mounted production App regressions', () => {
           Object.defineProperty(globalThis, 'window', {
             value: savedWindow, configurable: true, writable: true,
           });
+        }
+      });
+    });
+
+    describe('S6-WP4-R2-REV-001..010 + SUP-001..004 R3 regressions', () => {
+      const VAPID_1 = Uint8Array.from([1, 2, 3, 4, 5, 6, 7, 8]);
+      const VAPID_2 = Uint8Array.from([9, 10, 11, 12, 13, 14, 15, 16]);
+      const VAPID_KEY_1 = toBase64Url(VAPID_1);
+      const VAPID_KEY_2 = toBase64Url(VAPID_2);
+      const savedNotification = (globalThis as unknown as { Notification?: unknown }).Notification;
+      beforeEach(() => {
+        (globalThis as unknown as { Notification?: unknown }).Notification = {
+          permission: 'granted', requestPermission: async () => 'granted',
+        };
+      });
+      afterEach(() => {
+        (globalThis as unknown as { Notification?: unknown }).Notification = savedNotification;
+      });
+
+      async function makeBook(
+        hostIds: string[],
+        customStorage: ReturnType<typeof createMemoryStorage> = createMemoryStorage(),
+      ) {
+        const keys = await generateX25519KeyPair();
+        const storage = customStorage;
+        storage.map.set(DEVICE_KEYPAIR_STORAGE_KEY, JSON.stringify(keys));
+        let book: HostProfileBook = { schema: HOST_BOOK_SCHEMA, revision: 0, activeId: null, hosts: [] };
+        const shared = {
+          clientPrivateKeyPkcs8: keys.privateKeyPkcs8, clientPublicKey: keys.publicKey,
+          deviceId: 'dev-1', keyEpoch: 1,
+        };
+        for (const hostId of hostIds) {
+          book = upsertHostProfile(book, makeProfile({ hostId, hostPublicKey: `pub-${hostId}`, ...shared }), {
+            storage, nowMs: 1,
+          });
+        }
+        const entries = Object.fromEntries(book.hosts.map((h) => [h.profile.hostId, h.id])) as Record<string, string>;
+        book = switchActiveHost(book, entries[hostIds[0]!]!, storage);
+        return { storage, entries, book: loadHostProfileBook(storage) };
+      }
+
+      function ownerFor(entryId: string, profile: ConnectionProfile, endpoint: string): WebPushOwnerRecord {
+        return {
+          entryId, hostId: profile.hostId, deviceId: profile.deviceId ?? 'dev-1',
+          clientPublicKey: profile.clientPublicKey ?? '', keyEpoch: profile.keyEpoch ?? 1,
+          applicationServerKey: VAPID_KEY_1, endpoint,
+        };
+      }
+
+      function makeWebPushTransport(
+        hostId: string,
+        responseOverride?: (call: RecordedCall) => Promise<{ status: number; body: MobileFeedSnapshot }> | null,
+        vapidKey = VAPID_KEY_1,
+      ) {
+        const t = createControllableTransport(hostId, {
+          ...feeds,
+          responseOverride: (call) => {
+            const override = responseOverride?.(call);
+            if (override) return override;
+            if (call.method === 'GET' && call.path === WEBPUSH_VAPID_KEY_PATH) {
+              return Promise.resolve({
+                status: 200, body: { enabled: true, public_key: vapidKey } as unknown as MobileFeedSnapshot,
+              });
+            }
+            if (call.method === 'POST' && (call.path === WEBPUSH_UNSUBSCRIBE_PATH || call.path === WEBPUSH_SUBSCRIBE_PATH)) {
+              return Promise.resolve({ status: 200, body: makeFeed(hostId, 'default', 1) });
+            }
+            return null;
+          },
+        });
+        (t.transport as unknown as { capabilities?: { webPushManagement: boolean } }).capabilities = {
+          webPushManagement: true,
+        };
+        return t;
+      }
+
+      const remoteUnsubscribeCalls = (t: { attemptedRequests: RecordedCall[] }) => t.attemptedRequests.filter(
+        (r) => r.method === 'POST' && r.path === WEBPUSH_UNSUBSCRIBE_PATH,
+      );
+
+      // R2-REV-001 + R2-SUP-002: FIFO queue preserves removal cleanup while initial reconciliation holds getSubscription.
+      it('R2-REV-001 + R2-SUP-002: FIFO queue preserves removal cleanup while initial reconciliation getSubscription is held', async () => {
+        const { storage, entries, book } = await makeBook(['host-a']);
+        const profileA = book.hosts.find((h) => h.id === entries['host-a'])!.profile;
+        const endpoint = 'https://push.example/sub-a';
+        saveWebPushOwner(ownerFor(entries['host-a']!, profileA, endpoint), storage);
+        const subGate = deferred<PushSubscriptionLike>();
+        let localUnsubscribes = 0;
+        const registration: PushRegistrationLike = {
+          pushManager: {
+            getSubscription: () => subGate.promise,
+            subscribe: async () => { throw new Error('unexpected_subscribe'); },
+          },
+        };
+        const hostA = makeWebPushTransport('host-a');
+        const app = mountApp({
+          transportFactory: () => hostA.transport,
+          storage, locks: createSerialLockManager(), pushRegistration: registration,
+        }, '#/connect', storage);
+        try {
+          await app.render();
+          await actAsync(async () => { hostA.emitStatus(ONLINE); });
+          await settle();
+          expect(remoteUnsubscribeCalls(hostA)).toHaveLength(0);
+          const removeA = findButtons(app.container, '移除')
+            .find((node) => node.parentNode?.textContent.includes('host-a'));
+          expect(removeA).toBeTruthy();
+          await actAsync(async () => { removeA!.dispatchEvent({ type: 'click' }); });
+          await settle();
+          expect(remoteUnsubscribeCalls(hostA)).toHaveLength(0);
+          expect(localUnsubscribes).toBe(0);
+          await actAsync(async () => {
+            subGate.resolve({
+              endpoint, options: { applicationServerKey: VAPID_1 },
+              unsubscribe: async () => { localUnsubscribes += 1; return true; },
+            });
+            await flushAsync();
+            // The queued removal cleanup may open a temporary transport for the old
+            // profile; emit ONLINE so its readiness gate resolves.
+            hostA.emitStatus(ONLINE);
+            await flushAsync();
+          });
+          await settle();
+          expect(remoteUnsubscribeCalls(hostA)).toHaveLength(1);
+          expect(localUnsubscribes).toBe(1);
+          expect(readWebPushOwner(storage)).toBeNull();
+        } finally {
+          await app.dispose();
+        }
+      });
+
+      // R2-REV-002: removal while serviceWorkerTarget.ready pending defers local unsubscribe, not remote POST.
+      it('R2-REV-002: removal while serviceWorkerTarget.ready is pending posts remotely then unsubscribes on ready', async () => {
+        const { storage, entries, book } = await makeBook(['host-a']);
+        const profileA = book.hosts.find((h) => h.id === entries['host-a'])!.profile;
+        const endpoint = 'https://push.example/sub-sw';
+        saveWebPushOwner(ownerFor(entries['host-a']!, profileA, endpoint), storage);
+        const swReady = deferred<PushRegistrationLike>();
+        let unsubscribed = false;
+        let localUnsubscribes = 0;
+        const registration: PushRegistrationLike = {
+          pushManager: {
+            getSubscription: async () => ({
+              endpoint, options: { applicationServerKey: VAPID_1 },
+              unsubscribe: async () => {
+                if (unsubscribed) return true;
+                unsubscribed = true;
+                localUnsubscribes += 1;
+                return true;
+              },
+            }),
+            subscribe: async () => { throw new Error('unexpected_subscribe'); },
+          },
+        };
+        const hostA = makeWebPushTransport('host-a');
+        const app = mountApp({
+          transportFactory: () => hostA.transport,
+          storage, locks: createSerialLockManager(),
+          serviceWorkerTarget: { ready: swReady.promise },
+          oldHostCleanupTimeoutMs: 25,
+        }, '#/connect', storage);
+        try {
+          await app.render();
+          await actAsync(async () => { hostA.emitStatus(ONLINE); });
+          await settle();
+          const removeA = findButtons(app.container, '移除')
+            .find((node) => node.parentNode?.textContent.includes('host-a'));
+          expect(removeA).toBeTruthy();
+          await actAsync(async () => { removeA!.dispatchEvent({ type: 'click' }); });
+          await settle();
+          expect(remoteUnsubscribeCalls(hostA)).toHaveLength(1);
+          expect(localUnsubscribes).toBe(0);
+          await actAsync(async () => {
+            swReady.resolve(registration);
+            await flushAsync();
+          });
+          await settle();
+          expect(localUnsubscribes).toBe(1);
+          expect(readWebPushOwner(storage)).toBeNull();
+        } finally {
+          await app.dispose();
+        }
+      });
+
+      // R2-REV-003: temporary transport readiness gate, active transport reuse, close on completion and timeout.
+      it('R2-REV-003: temporary unsubscribe transport waits for online status, reuses active transport, closes on completion and timeout', async () => {
+        const endpointOld = 'https://push.example/old';
+        const endpointFresh = 'https://push.example/fresh';
+        // Held getSubscription preserves the initial owner through reconciliation;
+        // resolving it with the owner's VAPID_1 subscription plus a rotated VAPID_2
+        // key on the transport forces a genuine takeover with the old owner intact.
+        const makeHeldTakeoverRegistration = () => {
+          const gate = deferred<PushSubscriptionLike | null>();
+          const registration: PushRegistrationLike = {
+            pushManager: {
+              getSubscription: () => gate.promise,
+              subscribe: async () => ({
+                endpoint: endpointFresh, options: { applicationServerKey: VAPID_2 },
+                unsubscribe: async () => true,
+                toJSON: () => ({ endpoint: endpointFresh, keys: { p256dh: 'p', auth: 'a' } }),
+              }),
+            },
+          };
+          const settleReconciliation = async (app: ReturnType<typeof mountApp>) => {
+            await actAsync(async () => {
+              gate.resolve({
+                endpoint: endpointOld, options: { applicationServerKey: VAPID_1 },
+                unsubscribe: async () => true,
+              });
+              await flushAsync();
+            });
+            await settle();
+          };
+          return { registration, settleReconciliation };
+        };
+        const clickEnable = async (app: ReturnType<typeof mountApp>) => {
+          const toggle = findButtons(app.container, '开启 WebPush 通知')[0]!;
+          expect(isDisabled(toggle)).toBe(false);
+          await actAsync(async () => { toggle.dispatchEvent({ type: 'click' }); });
+          await settle();
+        };
+
+        // (a) matching active online transport scope is reused: no temporary transport created.
+        {
+          const keys = await generateX25519KeyPair();
+          const storage = createMemoryStorage();
+          storage.map.set(DEVICE_KEYPAIR_STORAGE_KEY, JSON.stringify(keys));
+          const shared = {
+            clientPrivateKeyPkcs8: keys.privateKeyPkcs8, clientPublicKey: keys.publicKey,
+            deviceId: 'dev-1', keyEpoch: 1,
+          };
+          let book: HostProfileBook = { schema: HOST_BOOK_SCHEMA, revision: 0, activeId: null, hosts: [] };
+          const profileA1 = makeProfile({ hostId: 'host-a', hostPublicKey: 'pub-a1', ...shared });
+          const profileA2 = makeProfile({ hostId: 'host-a', hostPublicKey: 'pub-a2', ...shared });
+          book = upsertHostProfile(book, profileA1, { storage, nowMs: 1 });
+          book = upsertHostProfile(book, profileA2, { storage, nowMs: 2 });
+          const entryA1 = deriveHostEntryId(profileA1);
+          const entryA2 = deriveHostEntryId(profileA2);
+          book = switchActiveHost(book, entryA1, storage);
+          saveWebPushOwner(ownerFor(entryA2, profileA2, endpointOld), storage);
+          const hostA = makeWebPushTransport('host-a', undefined, VAPID_KEY_2);
+          const { registration, settleReconciliation } = makeHeldTakeoverRegistration();
+          let factoryCalls = 0;
+          // Two same-scope host-a entries make '#/connect' resolve as an ambiguous
+          // deep link on mount, which advances the session generation and freezes
+          // writes; mount on an empty hash and open the connect tab directly.
+          const app = mountApp({
+            transportFactory: (profile) => { factoryCalls += 1; expect(profile.hostId).toBe('host-a'); return hostA.transport; },
+            storage, locks: createSerialLockManager(), pushRegistration: registration,
+          }, '', storage);
+          try {
+            await app.render();
+            await actAsync(async () => { hostA.emitStatus(ONLINE); });
+            await settle();
+            await settleReconciliation(app);
+            await actAsync(async () => {
+              findButtons(app.container, '连接')[0]!.dispatchEvent({ type: 'click' });
+            });
+            await settle();
+            await clickEnable(app);
+            expect(remoteUnsubscribeCalls(hostA).filter(
+              (r) => r.options?.body?.endpoint === endpointOld,
+            )).toHaveLength(1);
+            expect(factoryCalls).toBe(1);
+            expect(readWebPushOwner(storage)?.entryId).toBe(entryA1);
+          } finally {
+            await app.dispose();
+          }
+        }
+
+        // (b) temporary transport waits for connected && hostOnline, then closes on completion.
+        {
+          const { storage, entries, book } = await makeBook(['host-a', 'host-b']);
+          const profileB = book.hosts.find((h) => h.id === entries['host-b'])!.profile;
+          saveWebPushOwner(ownerFor(entries['host-b']!, profileB, endpointOld), storage);
+          const hostA = makeWebPushTransport('host-a', undefined, VAPID_KEY_2);
+          const tempB = makeWebPushTransport('host-b');
+          const { registration, settleReconciliation } = makeHeldTakeoverRegistration();
+          const app = mountApp({
+            transportFactory: (profile) => (profile.hostId === 'host-b' ? tempB.transport : hostA.transport),
+            storage, locks: createSerialLockManager(), pushRegistration: registration,
+          }, '#/connect', storage);
+          try {
+            await app.render();
+            await actAsync(async () => { hostA.emitStatus(ONLINE); });
+            await settle();
+            await settleReconciliation(app);
+            await clickEnable(app);
+            expect(remoteUnsubscribeCalls(tempB)).toHaveLength(0);
+            expect(tempB.closeCount).toBe(0);
+            await actAsync(async () => { tempB.emitStatus(HOST_OFFLINE); });
+            await settle();
+            expect(remoteUnsubscribeCalls(tempB)).toHaveLength(0);
+            expect(tempB.closeCount).toBe(0);
+            await actAsync(async () => { tempB.emitStatus(ONLINE); });
+            await settle();
+            expect(remoteUnsubscribeCalls(tempB)).toHaveLength(1);
+            expect(tempB.closeCount).toBe(1);
+            expect(readWebPushOwner(storage)?.entryId).toBe(entries['host-a']);
+          } finally {
+            await app.dispose();
+          }
+        }
+
+        // (c) temporary transport closes once on timeout without posting.
+        {
+          const { storage, entries, book } = await makeBook(['host-a', 'host-b']);
+          const profileB = book.hosts.find((h) => h.id === entries['host-b'])!.profile;
+          saveWebPushOwner(ownerFor(entries['host-b']!, profileB, endpointOld), storage);
+          const hostA = makeWebPushTransport('host-a', undefined, VAPID_KEY_2);
+          const tempB = makeWebPushTransport('host-b');
+          const { registration, settleReconciliation } = makeHeldTakeoverRegistration();
+          const app = mountApp({
+            transportFactory: (profile) => (profile.hostId === 'host-b' ? tempB.transport : hostA.transport),
+            storage, locks: createSerialLockManager(), pushRegistration: registration,
+            oldHostCleanupTimeoutMs: 25,
+          }, '#/connect', storage);
+          try {
+            await app.render();
+            await actAsync(async () => { hostA.emitStatus(ONLINE); });
+            await settle();
+            await settleReconciliation(app);
+            await clickEnable(app);
+            expect(remoteUnsubscribeCalls(tempB)).toHaveLength(0);
+            expect(tempB.closeCount).toBe(1);
+            expect(readWebPushOwner(storage)?.entryId).toBe(entries['host-a']);
+          } finally {
+            await app.dispose();
+          }
+        }
+      });
+
+      // R2-REV-004: delayed postSubscribe CAS sees newer owner C and aborts cleanly.
+      it('R2-REV-004: delayed postSubscribe vs concurrent newer owner C aborts and preserves owner C', async () => {
+        const storage = createMemoryStorage();
+        const profile = makeProfile({ hostId: 'host-1', clientPublicKey: 'client-pub-1', deviceId: 'dev-1' });
+        const ownerB: WebPushOwnerRecord = {
+          entryId: 'entry-b', hostId: 'host-1', deviceId: 'dev-1', clientPublicKey: 'client-pub-1',
+          keyEpoch: 1, applicationServerKey: VAPID_KEY_1, endpoint: 'https://push.example/sub-b',
+        };
+        const ownerC: WebPushOwnerRecord = {
+          ...ownerB, entryId: 'entry-c', hostId: 'host-c', clientPublicKey: 'client-pub-c',
+          endpoint: 'https://push.example/sub-c',
+        };
+        saveWebPushOwner(ownerB, storage);
+        const postGate = deferred<{ status: number; body: { ok: boolean } }>();
+        const subscribeArrived = deferred<void>();
+        let freshUnsubscribes = 0;
+        const transport: RemoteTransport = {
+          mode: 'relay_e2ee', capabilities: { webPushManagement: true },
+          request: async <T = unknown>(method: 'GET' | 'POST', path: string): Promise<{ status: number; body: T }> => {
+            if (method === 'GET' && path === WEBPUSH_VAPID_KEY_PATH) {
+              return { status: 200, body: { enabled: true, public_key: VAPID_KEY_1 } as T };
+            }
+            if (method === 'POST' && path === WEBPUSH_SUBSCRIBE_PATH) {
+              subscribeArrived.resolve();
+              return (await postGate.promise) as { status: number; body: T };
+            }
+            return { status: 200, body: { ok: true } as T };
+          },
+          onEvent: () => () => {}, onStatus: () => () => {}, close: () => {},
+        };
+        const registration: PushRegistrationLike = {
+          pushManager: {
+            getSubscription: async () => null,
+            subscribe: async () => ({
+              endpoint: ownerB.endpoint, options: { applicationServerKey: VAPID_1 },
+              unsubscribe: async () => { freshUnsubscribes += 1; return true; },
+              toJSON: () => ({ endpoint: ownerB.endpoint, keys: { p256dh: 'p', auth: 'a' } }),
+            }),
+          },
+        };
+        const pending = enableWebPushForProfile({
+          transport, registration, entryId: 'entry-b', profile, storage, oldHostCleanupTimeoutMs: 25,
+        });
+        await subscribeArrived.promise;
+        saveWebPushOwner(ownerC, storage);
+        postGate.resolve({ status: 200, body: { ok: true } });
+        expect(await pending).toEqual({ ok: false, error: 'operation_aborted' });
+        expect(readWebPushOwner(storage)).toEqual(ownerC);
+        expect(freshUnsubscribes).toBe(1);
+      });
+
+      // R2-REV-005: host-offline freeze during held VAPID GET aborts with zero subscribe.
+      it('R2-REV-005: hostOnline false during held VAPID GET aborts toggle with zero subscribe and zero remote subscribe POST', async () => {
+        const { storage } = await makeBook(['host-a']);
+        const vapidGate = deferred<{ status: number; body: { enabled: boolean; public_key: string } }>();
+        const hostA = makeWebPushTransport('host-a', (call) => (call.method === 'GET'
+          && call.path === WEBPUSH_VAPID_KEY_PATH
+          ? vapidGate.promise as unknown as Promise<{ status: number; body: MobileFeedSnapshot }>
+          : null));
+        let subscribeCalls = 0;
+        const registration: PushRegistrationLike = {
+          pushManager: {
+            getSubscription: async () => null,
+            subscribe: async () => { subscribeCalls += 1; throw new Error('unexpected_subscribe'); },
+          },
+        };
+        const app = mountApp({
+          transportFactory: () => hostA.transport,
+          storage, locks: createSerialLockManager(), pushRegistration: registration,
+          oldHostCleanupTimeoutMs: 25,
+        }, '#/connect', storage);
+        try {
+          await app.render();
+          await actAsync(async () => { hostA.emitStatus(ONLINE); });
+          await settle();
+          const toggle = findButtons(app.container, '开启 WebPush 通知')[0]!;
+          expect(isDisabled(toggle)).toBe(false);
+          await actAsync(async () => { toggle.dispatchEvent({ type: 'click' }); });
+          await settle();
+          expect(hostA.attemptedRequests.some((r) => r.method === 'GET' && r.path === WEBPUSH_VAPID_KEY_PATH)).toBe(true);
+          await actAsync(async () => { hostA.emitStatus(HOST_OFFLINE); });
+          await settle();
+          expect(firstAttr(app.container, 'data-write-frozen')).toBe('true');
+          await actAsync(async () => {
+            vapidGate.resolve({ status: 200, body: { enabled: true, public_key: VAPID_KEY_1 } });
+            await flushAsync();
+          });
+          await settle();
+          expect(subscribeCalls).toBe(0);
+          expect(hostA.attemptedRequests.filter((r) => r.method === 'POST' && r.path === WEBPUSH_SUBSCRIBE_PATH)).toEqual([]);
+          expect(readWebPushOwner(storage)).toBeNull();
+        } finally {
+          await app.dispose();
+        }
+      });
+
+      // R2-REV-006 + R2-SUP-001: frozen VoiceBar on same transport suppresses delayed mic/clip and late speech result.
+      it('R2-REV-006 + R2-SUP-001: frozen VoiceBar suppresses delayed getUserMedia, recorder clip and pre-freeze speech result after thaw', async () => {
+        const posted: string[] = [];
+        const transport: RemoteTransport = {
+          mode: 'relay_e2ee',
+          request: async <T = unknown>(method: 'GET' | 'POST', path: string): Promise<{ status: number; body: T }> => {
+            posted.push(`${method} ${path}`);
+            return { status: 200, body: { transcript: '过期转写' } as T };
+          },
+          onEvent: () => () => {}, onStatus: () => () => {}, close: () => {},
+        };
+        const mediaGate = deferred<MediaStreamLike>();
+        const recorders: FakeRecorder[] = [];
+        class GlobalFakeRecorder extends FakeRecorder {
+          constructor(_stream: unknown) { super(); recorders.push(this); }
+        }
+        FakeSpeechRecognition.instances = [];
+        const savedNav = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+        const savedMediaRecorder = Object.getOwnPropertyDescriptor(globalThis, 'MediaRecorder');
+        const savedSpeech = Object.getOwnPropertyDescriptor(globalThis, 'SpeechRecognition');
+        Object.defineProperty(globalThis, 'navigator', {
+          value: { mediaDevices: { getUserMedia: () => mediaGate.promise } },
+          configurable: true, writable: true,
+        });
+        Object.defineProperty(globalThis, 'MediaRecorder', { value: GlobalFakeRecorder, configurable: true, writable: true });
+        Object.defineProperty(globalThis, 'SpeechRecognition', { value: FakeSpeechRecognition, configurable: true, writable: true });
+        const renderVoiceBar = (frozen: boolean) => createElement(VoiceBar, {
+          transport, projectId: 'default', onDispatched: () => {}, frozen,
+        });
+        const view = mountElement(renderVoiceBar(false));
+        try {
+          await view.render(renderVoiceBar(false));
+          clickButton(view.container, '录音');
+          await view.render(renderVoiceBar(true));
+          await actAsync(async () => {
+            mediaGate.resolve(new FakeStream([new FakeTrack()]));
+            await flushAsync();
+          });
+          expect(posted).toEqual([]);
+          expect(recorders).toHaveLength(0);
+
+          const immediateStream = new FakeStream([new FakeTrack()]);
+          (globalThis.navigator as unknown as { mediaDevices: { getUserMedia: () => Promise<MediaStreamLike> } })
+            .mediaDevices.getUserMedia = async () => immediateStream;
+          await view.render(renderVoiceBar(false));
+          clickButton(view.container, '录音');
+          await settle();
+          expect(recorders).toHaveLength(1);
+          await view.render(renderVoiceBar(true));
+          await actAsync(async () => {
+            recorders[0]!.emitData(4);
+            recorders[0]!.emitStop();
+            await flushAsync();
+          });
+          expect(posted).toEqual([]);
+
+          await view.render(renderVoiceBar(false));
+          clickButton(view.container, '口述');
+          const staleSpeech = FakeSpeechRecognition.instances[FakeSpeechRecognition.instances.length - 1]!;
+          await view.render(renderVoiceBar(true));
+          await view.render(renderVoiceBar(false));
+          setInputText(findByTag(view.container, 'INPUT')[0]!, '已确认草稿');
+          await actAsync(async () => {
+            staleSpeech.onresult?.({ resultIndex: 0, results: [{ isFinal: true, 0: { transcript: '过期口述' } }] });
+            await flushAsync();
+          });
+          expect(findByTag(view.container, 'INPUT')[0]!.value).toBe('已确认草稿');
+          expect(posted).toEqual([]);
+        } finally {
+          await view.dispose();
+          for (const [name, descriptor] of [
+            ['navigator', savedNav], ['MediaRecorder', savedMediaRecorder], ['SpeechRecognition', savedSpeech],
+          ] as const) {
+            if (descriptor) Object.defineProperty(globalThis, name, descriptor);
+            else delete (globalThis as unknown as Record<string, unknown>)[name];
+          }
+        }
+      });
+
+      // R2-REV-007: malformed same-scope HTTP 200 keeps last valid approval read-only, then recovers.
+      it('R2-REV-007: malformed same-scope 200 keeps last valid approval frozen read-only then recovers on valid 200', async () => {
+        const { storage } = makeTwoHostStorage();
+        let malformed: MobileFeedSnapshot | null = null;
+        const hostA = createControllableTransport('host-a', {
+          ...feeds,
+          responseOverride: (call) => (call.method === 'GET' && call.path === '/api/v1/mobile/feed' && malformed
+            ? Promise.resolve({ status: 200, body: malformed })
+            : null),
+        });
+        const app = mountApp({
+          transportFactory: () => hostA.transport,
+          storage, locks: createSerialLockManager(),
+        }, '#/hosts/host-a/approvals/help:17', storage);
+        try {
+          await app.render();
+          await actAsync(async () => { hostA.emitStatus(ONLINE); });
+          await settle();
+          expect(firstAttr(app.container, 'data-write-frozen')).toBe('false');
+          expect(app.container.textContent).toContain('待办与审批（1）');
+          const approve = () => findButtons(app.container, '批准')[0]!;
+          expect(isDisabled(approve())).toBe(false);
+
+          for (const bad of [
+            makeFeed('host-a', 'default', 0),
+            { ...makeFeed('host-a', 'default', 1), pending_approvals: [makeItem({ id: 'help:17', expected_revision: 9 })] },
+          ]) {
+            malformed = bad;
+            await actAsync(async () => { hostA.emitEvent(FEED_EVENT); });
+            await settle();
+            expect(firstAttr(app.container, 'data-write-frozen')).toBe('true');
+            expect(firstAttr(app.container, 'data-feed-stale')).toBe('true');
+            expect(app.container.textContent).toContain('待办与审批（1）');
+            expect(isDisabled(approve())).toBe(true);
+          }
+
+          malformed = null;
+          await actAsync(async () => { hostA.emitEvent(FEED_EVENT); });
+          await settle();
+          expect(firstAttr(app.container, 'data-write-frozen')).toBe('false');
+          expect(firstAttr(app.container, 'data-feed-stale')).toBe('false');
+          expect(isDisabled(approve())).toBe(false);
+        } finally {
+          await app.dispose();
+        }
+      });
+
+      // R2-REV-008 + R2-SUP-004: quota failure with held compensating remote POST stays bounded.
+      it('R2-REV-008 + R2-SUP-004: quota failure with held compensating remote POST clears stale owner and bounds local unsubscribe', async () => {
+        const owner: WebPushOwnerRecord = {
+          entryId: 'entry-1', hostId: 'host-1', deviceId: 'dev-1', clientPublicKey: 'client-pub-1',
+          keyEpoch: 1, applicationServerKey: VAPID_KEY_1, endpoint: 'https://push.example/old',
+        };
+        const inner = createMemoryStorage({ [WEBPUSH_OWNER_STORAGE_KEY]: JSON.stringify(owner) });
+        const storage: StorageLike = {
+          getItem: (key) => inner.getItem(key),
+          setItem: () => { throw new Error('quota_exceeded'); },
+          removeItem: (key) => { inner.removeItem(key); },
+        };
+        const never = new Promise<{ status: number; body: { ok: boolean } }>(() => undefined);
+        let freshUnsubscribes = 0;
+        const transport: RemoteTransport = {
+          mode: 'relay_e2ee', capabilities: { webPushManagement: true },
+          request: async <T = unknown>(method: 'GET' | 'POST', path: string): Promise<{ status: number; body: T }> => {
+            if (method === 'GET' && path === WEBPUSH_VAPID_KEY_PATH) {
+              return { status: 200, body: { enabled: true, public_key: VAPID_KEY_1 } as T };
+            }
+            if (method === 'POST' && path === WEBPUSH_UNSUBSCRIBE_PATH) return (await never) as { status: number; body: T };
+            return { status: 200, body: { ok: true } as T };
+          },
+          onEvent: () => () => {}, onStatus: () => () => {}, close: () => {},
+        };
+        const profile = makeProfile({ hostId: 'host-1', clientPublicKey: 'client-pub-1', deviceId: 'dev-1' });
+        const registration: PushRegistrationLike = {
+          pushManager: {
+            getSubscription: async () => null,
+            subscribe: async () => ({
+              endpoint: 'https://push.example/fresh', options: { applicationServerKey: VAPID_1 },
+              unsubscribe: async () => { freshUnsubscribes += 1; return true; },
+              toJSON: () => ({ endpoint: 'https://push.example/fresh', keys: { p256dh: 'p', auth: 'a' } }),
+            }),
+          },
+        };
+        const start = Date.now();
+        const res = await enableWebPushForProfile({
+          transport, registration, entryId: 'entry-1', profile, storage, oldHostCleanupTimeoutMs: 25,
+        });
+        expect(res).toEqual({ ok: false, error: 'owner_persist_failed' });
+        expect(Date.now() - start).toBeLessThan(500);
+        expect(freshUnsubscribes).toBe(1);
+        expect(readWebPushOwner(storage)).toBeNull();
+      });
+
+      // R2-REV-009: held getSubscription returning null reactively flips owner button and next click enables.
+      it('R2-REV-009: held getSubscription returning null flips button label and next click executes enable', async () => {
+        const { storage, entries, book } = await makeBook(['host-a']);
+        const profileA = book.hosts.find((h) => h.id === entries['host-a'])!.profile;
+        const endpoint = 'https://push.example/sub-a';
+        saveWebPushOwner(ownerFor(entries['host-a']!, profileA, endpoint), storage);
+        const subGate = deferred<PushSubscriptionLike | null>();
+        const freshEndpoint = 'https://push.example/sub-fresh';
+        let subscribeCalls = 0;
+        const registration: PushRegistrationLike = {
+          pushManager: {
+            getSubscription: () => subGate.promise,
+            subscribe: async () => {
+              subscribeCalls += 1;
+              return {
+                endpoint: freshEndpoint, options: { applicationServerKey: VAPID_1 },
+                unsubscribe: async () => true,
+                toJSON: () => ({ endpoint: freshEndpoint, keys: { p256dh: 'p', auth: 'a' } }),
+              };
+            },
+          },
+        };
+        const hostA = makeWebPushTransport('host-a');
+        const app = mountApp({
+          transportFactory: () => hostA.transport,
+          storage, locks: createSerialLockManager(), pushRegistration: registration,
+          oldHostCleanupTimeoutMs: 25,
+        }, '#/connect', storage);
+        try {
+          await app.render();
+          await actAsync(async () => { hostA.emitStatus(ONLINE); });
+          await settle();
+          expect(findButtons(app.container, '关闭 WebPush 通知')).toHaveLength(1);
+          await actAsync(async () => {
+            subGate.resolve(null);
+            await flushAsync();
+          });
+          await settle();
+          const toggle = findButtons(app.container, '开启 WebPush 通知')[0]!;
+          expect(toggle).toBeTruthy();
+          expect(isDisabled(toggle)).toBe(false);
+          await actAsync(async () => { toggle.dispatchEvent({ type: 'click' }); });
+          await settle();
+          expect(subscribeCalls).toBe(1);
+          expect(remoteUnsubscribeCalls(hostA)).toEqual([]);
+          expect(readWebPushOwner(storage)?.entryId).toBe(entries['host-a']);
+          expect(findButtons(app.container, '关闭 WebPush 通知')).toHaveLength(1);
+        } finally {
+          await app.dispose();
+        }
+      });
+
+      // R2-REV-010: throwing and ignored removeItem report storageError and surface cleanup failure notice.
+      it('R2-REV-010: throwing and ignored removeItem report storageError and surface cleanup failure notice', async () => {
+        const endpoint = 'https://push.example/sub-a';
+        for (const removeMode of ['throw', 'ignore'] as const) {
+          let localUnsubscribes = 0;
+          const registration: PushRegistrationLike = {
+            pushManager: {
+              getSubscription: async () => ({
+                endpoint, options: { applicationServerKey: VAPID_1 },
+                unsubscribe: async () => { localUnsubscribes += 1; return true; },
+              }),
+              subscribe: async () => { throw new Error('unexpected_subscribe'); },
+            },
+          };
+          const inner = createMemoryStorage();
+          const storage: StorageLike = {
+            getItem: (key) => inner.getItem(key),
+            setItem: (key, value) => { inner.setItem(key, value); },
+            removeItem: (key) => { if (removeMode === 'throw') throw new Error('storage_denied'); },
+          };
+          const { entries, book } = await makeBook(['host-a'], inner);
+          const profile = book.hosts.find((h) => h.id === entries['host-a'])!.profile;
+          saveWebPushOwner(ownerFor(entries['host-a']!, profile, endpoint), inner);
+          const hostA = makeWebPushTransport('host-a');
+          const app = mountApp({
+            transportFactory: () => hostA.transport,
+            storage, locks: createSerialLockManager(), pushRegistration: registration,
+          }, '#/connect', storage);
+          try {
+            await app.render();
+            await actAsync(async () => { hostA.emitStatus(ONLINE); });
+            await settle();
+            const toggle = findButtons(app.container, '关闭 WebPush 通知')[0]!;
+            expect(isDisabled(toggle)).toBe(false);
+            await actAsync(async () => { toggle.dispatchEvent({ type: 'click' }); });
+            await settle();
+            expect(app.container.textContent).toContain('WebPush 状态清理失败，请重试');
+            expect(app.container.textContent).not.toContain('已关闭 WebPush 通知');
+            expect(remoteUnsubscribeCalls(hostA)).toHaveLength(1);
+            expect(localUnsubscribes).toBe(1);
+            saveWebPushOwner(ownerFor(entries['host-a']!, profile, endpoint), inner);
+            const direct = await disableWebPushForProfile({
+              transport: hostA.transport, registration, storage,
+              entryId: entries['host-a'], profile,
+            });
+            expect(direct).toEqual({ cleared: false, unsubscribed: true, storageError: true });
+            expect(localUnsubscribes).toBe(2);
+          } finally {
+            await app.dispose();
+          }
+        }
+      });
+
+      // R2-SUP-003: in-band revoke_channel closes socket, latches revoked phase, ignores later frames and never reconnects.
+      it('R2-SUP-003: in-band revoke_channel closes socket, latches revoked phase and never reconnects', async () => {
+        const hostKeys = await generateX25519KeyPair();
+        const clientKeys = await generateX25519KeyPair();
+        const storage = createMemoryStorage();
+        const profile = makeProfile({
+          hostId: 'host-1', hostPublicKey: hostKeys.publicKey,
+          clientPrivateKeyPkcs8: clientKeys.privateKeyPkcs8, clientPublicKey: clientKeys.publicKey,
+          keyEpoch: 1,
+        });
+        const relay = createHostRelayHarness(await deriveHostSession(hostKeys, clientKeys));
+        const statuses: ConnectionStatus[] = [];
+        const transport = new E2eeWssTransport(profile, {
+          storage, wsFactory: relay.wsFactory, rpcTimeoutMs: 200, reconnectDelayMs: 20,
+        });
+        try {
+          await transport.ready();
+          transport.onStatus((st) => statuses.push(st));
+          relay.sockets[0]!.deliver({ type: 'revoke_channel' });
+          await flushAsync();
+          expect(relay.sockets[0]!.closed).toBe(true);
+          expect(statuses).toHaveLength(1);
+          expect(statuses[0]).toMatchObject({ connected: false, hostOnline: false, phase: 'revoked' });
+          relay.sockets[0]!.deliver({ type: 'welcome', host_online: true });
+          relay.sockets[0]!.deliver({ type: 'presence', online: true });
+          relay.sockets[0]!.onclose?.({ code: 1006 });
+          await actAsync(async () => { await new Promise((resolve) => setTimeout(resolve, 60)); });
+          expect(relay.sockets).toHaveLength(1);
+          expect(statuses).toHaveLength(1);
+          await expect(transport.request('GET', '/api/v1/mobile/feed')).rejects.toThrow('relay_revoked');
+        } finally {
+          transport.close();
         }
       });
     });

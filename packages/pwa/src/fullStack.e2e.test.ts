@@ -775,7 +775,19 @@ describe('S5 Wave 2A mounted full-stack E2E', () => {
         await waitForDom(() => fixture!.container.textContent.includes('proj-beta'));
         expect(fixture.container.textContent).toContain('proj-beta');
         expect(fixture.container.textContent).not.toContain('proj-alpha');
-        assertNoCrossHostLeak('release stale A response while host-b active', baselines, 'host-b');
+        // WP-S6-3: the already in-flight Host A feed RPC performs at most one supplementary
+        // GET /api/v1/inbox on coreA after its delayed feed HTTP 200 (for S6 positive
+        // resolved_help_ids extraction). That read belongs to the in-flight Host A RPC,
+        // not to a new PWA cross-host request; no other coreA traffic is permitted.
+        const extraHostACalls = coreA.calls.slice(baselines.aBaseline);
+        expect(extraHostACalls.length, 'release stale A response while host-b active: at most 1 supplementary coreA call')
+          .toBeLessThanOrEqual(1);
+        expect(extraHostACalls.every((c) => c.method === 'GET' && c.path === '/api/v1/inbox'),
+          'release stale A response while host-b active: only supplementary GET /api/v1/inbox allowed')
+          .toBe(true);
+        expect(extraHostACalls.filter((c) => c.path === '/api/v1/mobile/feed')).toEqual([]);
+        expect(extraHostACalls.filter((c) => c.method === 'POST' && c.path === '/api/v1/intents')).toEqual([]);
+        expect(extraHostACalls.filter((c) => c.method === 'POST' && c.path.startsWith('/api/v1/voice/'))).toEqual([]);
         expect(coreB.calls.length).toBe(bCallsBeforeRelease);
 
         baselines = captureBaselines();

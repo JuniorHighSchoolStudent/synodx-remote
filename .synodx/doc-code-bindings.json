@@ -37,7 +37,7 @@
         "packages/bridge/src/index.ts",
         "packages/pwa/src/lib/transport.ts"
       ],
-      "bound_code_digest": "5a5039a4cae0e5d59587130cc797dc4b945395a35b96f9aad358f627441a25d3"
+      "bound_code_digest": "77e941ee7dc715b7e507e539fdc3fb045286f3ab80e915813178f96c165f90c7"
     },
     {
       "doc_slot": "protocol_v1_contract",

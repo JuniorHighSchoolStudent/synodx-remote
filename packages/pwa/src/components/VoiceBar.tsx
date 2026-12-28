@@ -27,6 +27,79 @@ async function transcribeClip(
   return { transcript: '', notice: `离线 STT 不可用 (${res.status})，请使用输入法语音` };
 }
 
+interface VoiceControllersArgs {
+  effectGen: number;
+  generationRef: React.MutableRefObject<number>;
+  frozenRef: React.RefObject<boolean>;
+  transport: RemoteTransport | null;
+  setText: (text: string) => void;
+  setSource: (source: VoiceSource) => void;
+  setBusy: (busy: boolean) => void;
+  noticeRef: React.MutableRefObject<(notice: string) => void>;
+  setRecording: (recording: boolean) => void;
+  setSpeechListening: (listening: boolean) => void;
+}
+
+function createVoiceControllers(args: VoiceControllersArgs): {
+  recorder: VoiceRecorderController;
+  speech: SpeechRecognitionController;
+} {
+  const { effectGen, generationRef, frozenRef, transport } = args;
+  const isActive = () => generationRef.current === effectGen && !frozenRef.current;
+  const handleClipReady = async (bytes: Uint8Array) => {
+    if (!isActive() || !transport) return;
+    args.setBusy(true);
+    try {
+      const result = await transcribeClip(transport, bytes);
+      if (!isActive()) return;
+      if (result.transcript) {
+        args.setText(result.transcript);
+        args.setSource('local_stt');
+      }
+      args.noticeRef.current(result.notice);
+    } catch (err) {
+      if (!isActive()) return;
+      args.noticeRef.current(err instanceof Error ? err.message : '离线 STT 转写失败');
+    } finally {
+      if (generationRef.current === effectGen) args.setBusy(false);
+    }
+  };
+  const recorder = createVoiceRecorderController({
+    getUserMedia: () => {
+      if (!isActive()) return Promise.reject(new Error('voice_generation_stale'));
+      if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
+        return Promise.reject(new Error('media_devices_unavailable'));
+      }
+      return navigator.mediaDevices.getUserMedia({ audio: true });
+    },
+    createRecorder: (stream) => new MediaRecorder(stream as MediaStream) as unknown as MediaRecorderLike,
+    onClipReady: (bytes) => handleClipReady(bytes),
+    onStateChange: (next) => {
+      if (!isActive()) args.setRecording(false);
+      else args.setRecording(next);
+    },
+    onError: (message) => {
+      if (isActive()) args.noticeRef.current(message);
+    },
+  });
+  const speech = createSpeechRecognitionController({
+    locale: 'zh-CN',
+    onTranscript: (transcript) => {
+      if (!isActive() || !transcript) return;
+      args.setText(transcript);
+      args.setSource('browser_speech_recognition');
+    },
+    onStateChange: (next) => {
+      if (!isActive()) args.setSpeechListening(false);
+      else args.setSpeechListening(next);
+    },
+    onError: (message) => {
+      if (isActive()) args.noticeRef.current(message);
+    },
+  });
+  return { recorder, speech };
+}
+
 function useVoiceRuntime(
   transport: RemoteTransport | null,
   frozenRef: React.RefObject<boolean>,
@@ -55,58 +128,18 @@ function useVoiceRuntime(
   }, [frozen, setBusy]);
 
   useEffect(() => {
-    generationRef.current += 1;
-    const handleClipReady = async (bytes: Uint8Array) => {
-      const opGen = generationRef.current;
-      if (!transport || frozenRef.current) return;
-      setBusy(true);
-      try {
-        const result = await transcribeClip(transport, bytes);
-        if (generationRef.current !== opGen || frozenRef.current) return;
-        if (result.transcript) {
-          setText(result.transcript);
-          setSource('local_stt');
-        }
-        noticeRef.current(result.notice);
-      } catch (err) {
-        if (generationRef.current !== opGen || frozenRef.current) return;
-        noticeRef.current(err instanceof Error ? err.message : '离线 STT 转写失败');
-      } finally {
-        if (generationRef.current === opGen) setBusy(false);
-      }
-    };
-    const recorder = createVoiceRecorderController({
-      getUserMedia: () => {
-        if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
-          return Promise.reject(new Error('media_devices_unavailable'));
-        }
-        return navigator.mediaDevices.getUserMedia({ audio: true });
-      },
-      createRecorder: (stream) => new MediaRecorder(stream as MediaStream) as unknown as MediaRecorderLike,
-      onClipReady: (bytes) => handleClipReady(bytes),
-      onStateChange: (next) => {
-        if (frozenRef.current) setRecording(false);
-        else setRecording(next);
-      },
-      onError: (message) => {
-        if (!frozenRef.current) noticeRef.current(message);
-      },
-    });
-    const speech = createSpeechRecognitionController({
-      locale: 'zh-CN',
-      onTranscript: (transcript) => {
-        const opGen = generationRef.current;
-        if (generationRef.current !== opGen || frozenRef.current || !transcript) return;
-        setText(transcript);
-        setSource('browser_speech_recognition');
-      },
-      onStateChange: (next) => {
-        if (frozenRef.current) setSpeechListening(false);
-        else setSpeechListening(next);
-      },
-      onError: (message) => {
-        if (!frozenRef.current) noticeRef.current(message);
-      },
+    const effectGen = ++generationRef.current;
+    if (frozen) {
+      recorderRef.current = null;
+      speechRef.current = null;
+      setRecording(false);
+      setSpeechListening(false);
+      setBusy(false);
+      return;
+    }
+    const { recorder, speech } = createVoiceControllers({
+      effectGen, generationRef, frozenRef, transport, setText, setSource,
+      setBusy, noticeRef, setRecording, setSpeechListening,
     });
     recorderRef.current = recorder;
     speechRef.current = speech;
@@ -120,9 +153,9 @@ function useVoiceRuntime(
       setSpeechListening(false);
       setBusy(false);
     };
-    // Setters are stable React state setters; only transport should rebuild controllers.
+    // Setters are stable React state setters; controllers are rebuilt on transport/freeze changes.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [transport]);
+  }, [transport, frozen]);
 
   return { generationRef, recorderRef, speechRef, recording, speechListening };
 }

@@ -70,6 +70,9 @@ interface PendingRequest {
 }
 
 const WATERMARK_STORAGE_UNAVAILABLE_NOTE = '本地序列号存储不可用，无法安全续接会话';
+const REVOKED_STATUS: ConnectionStatus = {
+  connected: false, hostOnline: false, note: '设备已被吊销', phase: 'revoked',
+};
 const inProcessChannelLocks = new Map<string, Promise<void>>();
 
 async function withInProcessChannelLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
@@ -193,7 +196,30 @@ export class E2eeWssTransport implements RemoteTransport {
   }
 
   private emitStatus(state: ConnectionStatus): void {
-    for (const fn of this.statusListeners) fn(state);
+    const next = this.revoked ? REVOKED_STATUS : state;
+    for (const fn of this.statusListeners) fn(next);
+  }
+
+  private markRevoked(): void {
+    this.revoked = true;
+    if (this.reconnectTimer !== null) {
+      globalThis.clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    const ws = this.ws;
+    this.ws = null;
+    if (ws) {
+      ws.onmessage = null;
+      ws.onclose = null;
+      ws.onerror = null;
+      ws.onopen = null;
+      try {
+        ws.close();
+      } catch {
+        // Ignore close errors.
+      }
+    }
+    this.emitStatus(REVOKED_STATUS);
   }
 
   private safeErrorLabel(err: unknown): string {
@@ -243,7 +269,7 @@ export class E2eeWssTransport implements RemoteTransport {
       initialSendSeq: sendSeq,
       initialLastRecvSeq: lastRecvSeq,
     });
-    if (this.closed) return;
+    if (this.closed || this.revoked) return;
     this.session = session;
     this.connectSocket();
   }
@@ -306,9 +332,8 @@ export class E2eeWssTransport implements RemoteTransport {
     ws.onclose = (ev) => {
       if (this.ws === ws) this.ws = null;
       const code = typeof ev?.code === 'number' ? ev.code : undefined;
-      if (code === 4003) this.revoked = true;
-      if (this.revoked) {
-        this.emitStatus({ connected: false, hostOnline: false, note: '设备已被吊销', phase: 'revoked' });
+      if (code === 4003 || this.revoked) {
+        this.markRevoked();
         return;
       }
       this.emitStatus({
@@ -330,6 +355,7 @@ export class E2eeWssTransport implements RemoteTransport {
   }
 
   private async handleMessage(raw: string): Promise<void> {
+    if (this.closed || this.revoked) return;
     let parsed: unknown;
     try {
       parsed = JSON.parse(raw);
@@ -339,8 +365,7 @@ export class E2eeWssTransport implements RemoteTransport {
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return;
     const record = parsed as Record<string, unknown>;
     if (record.type === 'revoke_channel') {
-      this.revoked = true;
-      this.emitStatus({ connected: false, hostOnline: false, note: '设备已被吊销', phase: 'revoked' });
+      this.markRevoked();
       return;
     }
     if (record.type === 'welcome') {
@@ -413,8 +438,8 @@ export class E2eeWssTransport implements RemoteTransport {
     });
     try {
       await this.withChannelLock(async () => {
-        if (this.closed || !this.session || !this.ws || this.ws.readyState !== 1) {
-          throw new Error('relay_not_connected');
+        if (this.closed || this.revoked || !this.session || !this.ws || this.ws.readyState !== 1) {
+          throw new Error(this.revoked ? 'relay_revoked' : 'relay_not_connected');
         }
         const session = this.session;
         const ws = this.ws;
@@ -422,8 +447,8 @@ export class E2eeWssTransport implements RemoteTransport {
         session.syncWatermarks(nextSeq - 1);
         if (this.options.beforeSealHook) await this.options.beforeSealHook();
         const sealed = await session.seal(rpc);
-        if (this.closed || this.ws !== ws || ws.readyState !== 1) {
-          throw new Error('relay_not_connected');
+        if (this.closed || this.revoked || this.ws !== ws || ws.readyState !== 1) {
+          throw new Error(this.revoked ? 'relay_revoked' : 'relay_not_connected');
         }
         const timeoutMs = this.options.rpcTimeoutMs ?? 15_000;
         const timer = globalThis.setTimeout(() => {
@@ -465,6 +490,7 @@ export class E2eeWssTransport implements RemoteTransport {
 
   onStatus(handler: (state: ConnectionStatus) => void): () => void {
     this.statusListeners.add(handler);
+    if (this.revoked) handler(REVOKED_STATUS);
     return () => this.statusListeners.delete(handler);
   }
 
