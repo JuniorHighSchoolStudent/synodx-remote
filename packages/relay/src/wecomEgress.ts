@@ -98,8 +98,10 @@ async function callWeComChain(
   const clean = sanitizeNotifySummary(body.summary);
   const qs = new URLSearchParams({ corpid: body.corp_id, corpsecret: body.corp_secret });
   const tokRes = await fetchImpl(`${WECOM_ORIGIN}/cgi-bin/gettoken?${qs.toString()}`, { signal });
+  if (signal?.aborted) return { status: 503, error: 'relay_draining' };
   if (!tokRes.ok) return { status: 502, error: `wecom_token_http_${tokRes.status}` };
   const tokData = (await tokRes.json()) as { errcode?: number; errmsg?: string; access_token?: string };
+  if (signal?.aborted) return { status: 503, error: 'relay_draining' };
   if (tokData.errcode !== 0 || !tokData.access_token) {
     return { status: 502, error: tokData.errmsg ?? `wecom_token_${tokData.errcode ?? 'err'}` };
   }

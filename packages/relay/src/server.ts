@@ -499,7 +499,7 @@ function waitForDrain(ctx: RelayRuntime, deadlineMs: number): Promise<void> {
   });
 }
 
-async function finalizeShutdown(ctx: RelayRuntime, deadlineMs: number): Promise<void> {
+async function finalizeShutdown(ctx: RelayRuntime): Promise<void> {
   ctx.shutdownController.abort();
   const serverClosePromise = ctx.server.listening
     ? new Promise<void>((resolve) => ctx.server.close(() => resolve()))
@@ -513,10 +513,9 @@ async function finalizeShutdown(ctx: RelayRuntime, deadlineMs: number): Promise<
     ws.terminate();
   }
   if (ctx.activeHttpRequests.size > 0) {
-    const active = Promise.allSettled(Array.from(ctx.activeHttpRequests));
     await Promise.race([
-      active,
-      new Promise<void>((resolve) => setTimeout(resolve, Math.max(15, deadlineMs - Date.now()))),
+      Promise.allSettled(Array.from(ctx.activeHttpRequests)),
+      new Promise<void>((resolve) => setTimeout(resolve, 20)),
     ]);
   }
   if (typeof ctx.server.closeAllConnections === 'function') ctx.server.closeAllConnections();
@@ -534,12 +533,11 @@ function gracefulClose(ctx: RelayRuntime, closeOptions?: { drainTimeoutMs?: numb
   ctx.draining = true;
   const effectiveTimeoutMs = closeOptions?.drainTimeoutMs ?? ctx.drainTimeoutMs;
   const deadlineMs = Date.now() + effectiveTimeoutMs;
-  const abortAtMs = effectiveTimeoutMs >= 30 ? deadlineMs - 20 : deadlineMs;
   void (async () => {
     try {
       for (const ws of ctx.wss.clients) sendDrainCloseOnce(ctx, ws);
-      await waitForDrain(ctx, abortAtMs);
-      await finalizeShutdown(ctx, deadlineMs);
+      await waitForDrain(ctx, deadlineMs);
+      await finalizeShutdown(ctx);
     } finally {
       resolveClose();
     }

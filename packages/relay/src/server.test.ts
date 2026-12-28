@@ -1430,11 +1430,15 @@ describe('deterministic graceful shutdown', () => {
     let fetchStarted!: () => void;
     const fetchStartedPromise = new Promise<void>((resolve) => { fetchStarted = resolve; });
     let seenSignal: AbortSignal | undefined;
+    let abortAt = 0;
     const fetchFn = ((_input: string | URL | Request, init?: RequestInit) => {
       seenSignal = init?.signal;
       fetchStarted();
       return new Promise<Response>((_resolve, reject) => {
-        init?.signal?.addEventListener('abort', () => reject(new Error('aborted_by_shutdown')), { once: true });
+        init?.signal?.addEventListener('abort', () => {
+          abortAt = Date.now();
+          reject(new Error('aborted_by_shutdown'));
+        }, { once: true });
       });
     }) as typeof fetch;
 
@@ -1462,6 +1466,8 @@ describe('deterministic graceful shutdown', () => {
     const egressRes = await egressPromise;
     await closePromise;
     const elapsed = Date.now() - started;
+    expect(abortAt - started).toBeGreaterThanOrEqual(110);
+    expect(abortAt - started).toBeLessThan(450);
     expect(elapsed).toBeGreaterThanOrEqual(60);
     expect(elapsed).toBeLessThan(400);
     expect(seenSignal?.aborted).toBe(true);
@@ -1480,10 +1486,16 @@ describe('deterministic graceful shutdown', () => {
     let closeStarted = 0;
     let callbackReached!: () => void;
     const callbackReachedPromise = new Promise<void>((resolve) => { callbackReached = resolve; });
+    const sentFrames: string[] = [];
     relay.wss.on('connection', () => { connectionEvents += 1; });
     relay.wss.handleUpgrade = ((req, socket, head, cb) => {
       orig(req, socket, head, (ws, upgradeReq) => {
         callbackHits += 1;
+        const origSend = ws.send.bind(ws);
+        ws.send = ((data: unknown, ...rest: unknown[]) => {
+          sentFrames.push(String(data));
+          return (origSend as (...a: unknown[]) => unknown)(data, ...rest);
+        }) as typeof ws.send;
         closeStarted = Date.now();
         closePromise = relay!.close({ drainTimeoutMs: 100 });
         callbackReached();
@@ -1498,6 +1510,7 @@ describe('deterministic graceful shutdown', () => {
     await callbackReachedPromise;
     await closePromise;
     expect(Date.now() - closeStarted).toBeLessThan(500);
+    expect(sentFrames).toEqual([]);
     expect(callbackHits).toBe(1);
     expect(connectionEvents).toBe(0);
     expect(relay.stats().onlineHosts).toBe(0);
@@ -1562,5 +1575,104 @@ describe('deterministic graceful shutdown', () => {
     expect(rawResponse).toContain('relay_draining');
     expect(fetchCalls).toBe(0);
     expect(relay.metrics().counters.wecom_egress_err).toBe(1);
+  });
+
+  it('lets a cooperative WeCom egress finish inside the final 20 ms of the grace interval', async () => {
+    let tokenFetchStarted!: () => void;
+    const tokenFetchStartedPromise = new Promise<void>((resolve) => { tokenFetchStarted = resolve; });
+    let resolveToken!: (res: Response) => void;
+    const seenAborted: boolean[] = [];
+    const fetchFn = ((input: string | URL | Request, init?: RequestInit) => {
+      seenAborted.push(init?.signal?.aborted === true);
+      if (String(input).includes('gettoken')) {
+        tokenFetchStarted();
+        return new Promise<Response>((resolve) => { resolveToken = resolve; });
+      }
+      return Promise.resolve(new Response(JSON.stringify({ errcode: 0, errmsg: 'ok' }), { status: 200 }));
+    }) as typeof fetch;
+
+    relay = createBlindRelayServer({
+      hostSecret: HOST_SECRET,
+      ticketSecret: TICKET_SECRET,
+      enableWeComEgress: true,
+      fetchFn,
+      drainTimeoutMs: 3000,
+    });
+    const bound = await relay.listen(0, '127.0.0.1');
+    const egressPromise = fetch(`${bound.httpUrl}/egress/wecom`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Synodx-Relay-Auth': `Bearer ${HOST_SECRET}` },
+      body: JSON.stringify({
+        corp_id: 'ww1', corp_secret: 'sec1', agent_id: 1, to_user: 'u1',
+        url: 'https://example.com/x',
+        summary: { severity: 'info', project_id: 'p', title: 't', summary: 's' },
+      }),
+    });
+    await tokenFetchStartedPromise;
+    const started = Date.now();
+    const closePromise = relay.close({ drainTimeoutMs: 120 });
+    setTimeout(() => resolveToken(
+      new Response(JSON.stringify({ errcode: 0, access_token: 'tok' }), { status: 200 }),
+    ), 104);
+    const egressRes = await egressPromise;
+    await closePromise;
+    const elapsed = Date.now() - started;
+    expect(elapsed).toBeGreaterThanOrEqual(100);
+    expect(elapsed).toBeLessThan(450);
+    expect(egressRes.status).toBe(200);
+    expect(await egressRes.json()).toEqual({ ok: true });
+    expect(seenAborted).toEqual([false, false]);
+    expect(relay.metrics().counters.wecom_egress_ok).toBe(1);
+    expect(relay.metrics().counters.wecom_egress_err).toBe(0);
+  });
+
+  it('never invokes message/send when a non-cooperative gettoken resolves after shutdown', async () => {
+    let tokenCalls = 0;
+    let sendCalls = 0;
+    let seenSignal: AbortSignal | undefined;
+    let resolveToken!: (res: Response) => void;
+    let tokenCalled!: () => void;
+    const tokenCalledPromise = new Promise<void>((resolve) => { tokenCalled = resolve; });
+    const fetchFn = ((input: string | URL | Request, init?: RequestInit) => {
+      seenSignal = init?.signal;
+      if (String(input).includes('gettoken')) {
+        tokenCalls += 1;
+        tokenCalled();
+        return new Promise<Response>((resolve) => { resolveToken = resolve; });
+      }
+      sendCalls += 1;
+      return Promise.resolve(new Response(JSON.stringify({ errcode: 0, errmsg: 'ok' }), { status: 200 }));
+    }) as typeof fetch;
+
+    relay = createBlindRelayServer({
+      hostSecret: HOST_SECRET,
+      ticketSecret: TICKET_SECRET,
+      enableWeComEgress: true,
+      fetchFn,
+      drainTimeoutMs: 3000,
+    });
+    const bound = await relay.listen(0, '127.0.0.1');
+    void fetch(`${bound.httpUrl}/egress/wecom`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Synodx-Relay-Auth': `Bearer ${HOST_SECRET}` },
+      body: JSON.stringify({
+        corp_id: 'ww1', corp_secret: 'sec1', agent_id: 1, to_user: 'u1',
+        url: 'https://example.com/x',
+        summary: { severity: 'info', project_id: 'p', title: 't', summary: 's' },
+      }),
+    }).catch(() => {});
+    await tokenCalledPromise;
+    expect(tokenCalls).toBe(1);
+
+    const started = Date.now();
+    await relay.close({ drainTimeoutMs: 80 });
+    expect(Date.now() - started).toBeLessThan(450);
+    expect(seenSignal?.aborted).toBe(true);
+    expect(sendCalls).toBe(0);
+
+    resolveToken(new Response(JSON.stringify({ errcode: 0, access_token: 'late-tok' }), { status: 200 }));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(sendCalls).toBe(0);
+    expect(relay.metrics().counters.wecom_egress_ok).toBe(0);
   });
 });
