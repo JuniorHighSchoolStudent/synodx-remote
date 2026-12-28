@@ -1630,6 +1630,7 @@ interface AccessGuidanceProps {
   connState: ConnectionStatus;
   allowedProjects: string[] | null;
   effectiveVisibleProjects: string[];
+  projectsReconciling: boolean;
   emptyIntersection: boolean;
   pendingManualProjectSwitch: boolean;
   pendingRetirementEntries: SavedHostEntry[];
@@ -1644,8 +1645,10 @@ interface AccessGuidanceProps {
 function AccessGuidanceBanners(props: AccessGuidanceProps) {
   const showRotation4004 = props.activeFence?.kind === 'key_rotation_required'
     || props.connState.phase === 'key_rotation_required';
-  const showEmptyIntersection = props.allowedProjects !== null && props.emptyIntersection;
+  const showProjectsReconciling = props.allowedProjects !== null && props.projectsReconciling;
+  const showEmptyIntersection = props.allowedProjects !== null && !props.projectsReconciling && props.emptyIntersection;
   const showManualSwitch = props.allowedProjects !== null
+    && !props.projectsReconciling
     && !props.emptyIntersection
     && props.pendingManualProjectSwitch
     && props.effectiveVisibleProjects.length > 0;
@@ -1660,6 +1663,11 @@ function AccessGuidanceBanners(props: AccessGuidanceProps) {
         <div className="card rotation-banner" data-rotation-required="true" style={{ borderColor: 'var(--warn)', padding: '8px 12px', fontSize: 13, display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
           <span>宿主机密钥已轮换（4004），当前会话已终止，请重新导入配对链接</span>
           <button className="btn btn-primary" onClick={props.onGoConnect}>前往重新配对</button>
+        </div>
+      )}
+      {showProjectsReconciling && (
+        <div className="card project-reconciling-banner" data-projects-reconciling="true" style={{ borderColor: 'var(--accent)', padding: '8px 12px', fontSize: 13 }}>
+          正在同步授权项目列表…
         </div>
       )}
       {showEmptyIntersection && (
@@ -1705,15 +1713,17 @@ function AccessGuidanceBanners(props: AccessGuidanceProps) {
 function RestrictedProjectSwitcher({
   allowedProjects,
   effectiveVisibleProjects,
+  projectsReconciling,
   activeProjectId,
   onSelectProject,
 }: {
   allowedProjects: string[] | null;
   effectiveVisibleProjects: string[];
+  projectsReconciling: boolean;
   activeProjectId: string | null;
   onSelectProject: (projectId: string) => void;
 }) {
-  if (allowedProjects === null || effectiveVisibleProjects.length === 0) return null;
+  if (allowedProjects === null || projectsReconciling || effectiveVisibleProjects.length === 0) return null;
   return (
     <select
       className="input"
@@ -1773,6 +1783,7 @@ interface AppViewProps {
   activeFence: AccessFenceEntry | null;
   allowedProjects: string[] | null;
   effectiveVisibleProjects: string[];
+  projectsReconciling: boolean;
   activeProjectId: string | null;
   emptyIntersection: boolean;
   pendingManualProjectSwitch: boolean;
@@ -1791,6 +1802,7 @@ function TopbarHeader(props: {
   onSwitchHost: (entryId: string) => void;
   allowedProjects: string[] | null;
   effectiveVisibleProjects: string[];
+  projectsReconciling: boolean;
   activeProjectId: string | null;
   onSelectProject: (projectId: string) => void;
   sessionRole: DeviceRole | null;
@@ -1807,6 +1819,7 @@ function TopbarHeader(props: {
         <RestrictedProjectSwitcher
           allowedProjects={props.allowedProjects}
           effectiveVisibleProjects={props.effectiveVisibleProjects}
+          projectsReconciling={props.projectsReconciling}
           activeProjectId={props.activeProjectId}
           onSelectProject={props.onSelectProject}
         />
@@ -1838,6 +1851,7 @@ function AppMainContent(props: AppViewProps) {
         connState={connState}
         allowedProjects={props.allowedProjects}
         effectiveVisibleProjects={props.effectiveVisibleProjects}
+        projectsReconciling={props.projectsReconciling}
         emptyIntersection={props.emptyIntersection}
         pendingManualProjectSwitch={props.pendingManualProjectSwitch}
         pendingRetirementEntries={props.pendingRetirementEntries}
@@ -1911,6 +1925,7 @@ function AppView(props: AppViewProps) {
         onSwitchHost={props.onSwitchHost}
         allowedProjects={props.allowedProjects}
         effectiveVisibleProjects={props.effectiveVisibleProjects}
+        projectsReconciling={props.projectsReconciling}
         activeProjectId={props.activeProjectId}
         onSelectProject={props.onSelectProject}
         sessionRole={props.sessionRole}
@@ -1923,7 +1938,7 @@ function AppView(props: AppViewProps) {
         onDispatched={props.onNotice}
         frozen={props.writeFreeze.frozen}
         readOnly={props.sessionRole === 'viewer'}
-        projectLocked={props.allowedProjects !== null && (props.emptyIntersection || props.pendingManualProjectSwitch || !props.activeProjectId)}
+        projectLocked={props.allowedProjects !== null && (props.projectsReconciling || props.emptyIntersection || props.pendingManualProjectSwitch || !props.activeProjectId)}
         authResetKey={props.authResetKey}
         beforeWrite={props.onBeforeVoiceWrite}
       />
@@ -2027,6 +2042,8 @@ interface S7SessionBridge {
   allowedProjectsRef: React.RefObject<string[] | null>;
   effectiveVisibleProjects: string[];
   effectiveVisibleProjectsRef: React.RefObject<string[]>;
+  projectsReconciling: boolean;
+  projectsReconcilingRef: React.RefObject<boolean>;
   emptyIntersection: boolean;
   emptyIntersectionRef: React.RefObject<boolean>;
   pendingManualProjectSwitch: boolean;
@@ -4767,6 +4784,9 @@ interface S7CoreRefs {
   effectiveVisibleProjects: string[];
   effectiveVisibleProjectsRef: React.RefObject<string[]>;
   setEffectiveVisibleProjects: (projects: string[]) => void;
+  projectsReconciling: boolean;
+  projectsReconcilingRef: React.RefObject<boolean>;
+  setProjectsReconciling: (reconciling: boolean) => void;
   emptyIntersection: boolean;
   emptyIntersectionRef: React.RefObject<boolean>;
   setEmptyIntersection: (empty: boolean) => void;
@@ -4829,6 +4849,12 @@ function useS7CoreState(props: AppProps): S7CoreRefs {
     effectiveVisibleProjectsRef.current = projects;
     setEffectiveVisibleRaw(projects);
   };
+  const [projectsReconciling, setProjectsReconcilingRaw] = useState(false);
+  const projectsReconcilingRef = useRef(false);
+  const setProjectsReconciling = (reconciling: boolean) => {
+    projectsReconcilingRef.current = reconciling;
+    setProjectsReconcilingRaw(reconciling);
+  };
   const [emptyIntersection, setEmptyIntersectionRaw] = useState(false);
   const emptyIntersectionRef = useRef(false);
   const setEmptyIntersection = (empty: boolean) => {
@@ -4852,6 +4878,7 @@ function useS7CoreState(props: AppProps): S7CoreRefs {
     takeoverEpoch, setTakeoverEpoch, sessionRole, sessionRoleRef, setSessionRole,
     allowedProjects, allowedProjectsRef, setAllowedProjects,
     effectiveVisibleProjects, effectiveVisibleProjectsRef, setEffectiveVisibleProjects,
+    projectsReconciling, projectsReconcilingRef, setProjectsReconciling,
     emptyIntersection, emptyIntersectionRef, setEmptyIntersection,
     pendingManualProjectSwitch, pendingManualProjectSwitchRef, setPendingManualProjectSwitch,
     accessRevisionRef, ticketRenewalEnabled, setTicketRenewalEnabled,
@@ -4902,6 +4929,9 @@ async function reconcileS7RestrictedProjects(
 ): Promise<void> {
   const { core, local, guardHandlers } = env;
   const capturedReconcileGen = core.projectReconcileGenRef.current.advance();
+  core.setEffectiveVisibleProjects([]);
+  core.setEmptyIntersection(false);
+  core.setProjectsReconciling(true);
   const stillValid = () =>
     guardHandlers.guard.generationRef.current.isCurrent(gen)
     && core.projectReconcileGenRef.current.isCurrent(capturedReconcileGen);
@@ -4910,6 +4940,7 @@ async function reconcileS7RestrictedProjects(
     res = await transport.request<unknown>('GET', '/api/v1/projects');
   } catch {
     if (!stillValid()) return;
+    core.setProjectsReconciling(false);
     clearLiveScreenForFence(env);
     core.setEffectiveVisibleProjects([]);
     core.setEmptyIntersection(true);
@@ -4917,6 +4948,7 @@ async function reconcileS7RestrictedProjects(
     return;
   }
   if (!stillValid()) return;
+  core.setProjectsReconciling(false);
   if (res.status !== 200) {
     clearLiveScreenForFence(env);
     core.setEffectiveVisibleProjects([]);
@@ -4989,6 +5021,7 @@ async function runSingleFlightRemoteSession(
     core.setTicketRenewalEnabled(false);
     core.setSessionRole(null);
     core.setAllowedProjects(null);
+    core.setProjectsReconciling(false);
     core.setEffectiveVisibleProjects([]);
     core.setEmptyIntersection(false);
     core.setPendingManualProjectSwitch(false);
@@ -5043,6 +5076,7 @@ async function runSingleFlightRemoteSession(
     await reconcileS7RestrictedProjects(env, transport, gen, info.allowed_projects, triggerFeed, recordNonTerminal);
     return;
   }
+  core.setProjectsReconciling(false);
   core.setEffectiveVisibleProjects([]);
   core.setEmptyIntersection(false);
   core.setPendingManualProjectSwitch(false);
@@ -5065,6 +5099,13 @@ async function handleS7AccessUpdated(
     return;
   }
   core.projectReconcileGenRef.current.advance();
+  if (payload.allowed_projects !== null) {
+    core.setEffectiveVisibleProjects([]);
+    core.setEmptyIntersection(false);
+    core.setProjectsReconciling(true);
+  } else {
+    core.setProjectsReconciling(false);
+  }
   const prevRole = core.sessionRoleRef.current;
   core.accessRevisionRef.current = payload.access_revision;
   const downgradedToViewer = payload.role === 'viewer' && prevRole !== 'viewer';
@@ -5132,6 +5173,7 @@ function createS7FenceActions(env: S7BridgeEnv) {
     const profile = local.profileRef.current;
     guardHandlers.guard.generationRef.current.advance();
     core.projectReconcileGenRef.current.advance();
+    core.setProjectsReconciling(false);
     bumpAuthGen();
     freeze.onProfileScopeChange();
     clearLiveScreenForFence(env);
@@ -5520,7 +5562,7 @@ function createS7BridgeMethods(
   const applyRenewedMetadata: S7SessionBridge['applyRenewedMetadata'] = (res, profile, transport, guards) =>
     applyS7RenewedMetadata(env, res, profile, transport, guards);
   const selectRestrictedProject = (projectId: string, triggerFeed: (projectId: string) => void) => {
-    if (!core.effectiveVisibleProjectsRef.current.includes(projectId)) return;
+    if (core.projectsReconcilingRef.current || !core.effectiveVisibleProjectsRef.current.includes(projectId)) return;
     core.projectReconcileGenRef.current.advance();
     const sameProject = local.activeProjectIdRef.current === projectId;
     core.setPendingManualProjectSwitch(false);
@@ -5575,6 +5617,8 @@ function useS7SessionBridge(args: Omit<S7BridgeEnv, 'core'>): S7SessionBridge {
     allowedProjectsRef: core.allowedProjectsRef,
     effectiveVisibleProjects: core.effectiveVisibleProjects,
     effectiveVisibleProjectsRef: core.effectiveVisibleProjectsRef,
+    projectsReconciling: core.projectsReconciling,
+    projectsReconcilingRef: core.projectsReconcilingRef,
     emptyIntersection: core.emptyIntersection,
     emptyIntersectionRef: core.emptyIntersectionRef,
     pendingManualProjectSwitch: core.pendingManualProjectSwitch,
@@ -5610,6 +5654,7 @@ function useS7SessionBridge(args: Omit<S7BridgeEnv, 'core'>): S7SessionBridge {
     verifyPreWriteAuthorization: methods.verifyPreWriteAuthorization,
     resetForProfile: () => {
       core.projectReconcileGenRef.current.advance();
+      core.setProjectsReconciling(false);
       core.setSessionRole(null);
       core.setAllowedProjects(null);
       core.setEffectiveVisibleProjects([]);
@@ -5885,7 +5930,8 @@ export function App(props: AppProps = {}) {
       sessionRole={s7.sessionRole} leadershipState={s7.leadershipState}
       onManualTakeover={s7.manualTakeover} fenceStorageError={s7.fenceStorageError}
       activeFence={s7.activeFence} allowedProjects={s7.allowedProjects}
-      effectiveVisibleProjects={s7.effectiveVisibleProjects} activeProjectId={local.activeProjectId}
+      effectiveVisibleProjects={s7.effectiveVisibleProjects} projectsReconciling={s7.projectsReconciling}
+      activeProjectId={local.activeProjectId}
       emptyIntersection={s7.emptyIntersection} pendingManualProjectSwitch={s7.pendingManualProjectSwitch}
       pendingRetirementEntries={s7.pendingRetirementEntries} authResetKey={s7.authResetKey}
       onRetryProjects={() => void s7.retryProjects(session.transport, session.sessionGen, (p) => { void session.refreshFeed(session.transport, session.sessionGen, p); })}

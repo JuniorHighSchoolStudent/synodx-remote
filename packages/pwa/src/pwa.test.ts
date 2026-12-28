@@ -12759,5 +12759,162 @@ describe('S7 Wave 2C (WP-S7-4): tabLeadership, accessFence, ticketRenewal, conti
         }
       });
     });
+
+    describe('S7 R4->R5 audit regressions (R4-01a, R4-01b)', () => {
+      it('R4-01a: during pending deferred /projects on [A]->[B], zero stale Project A switch buttons/options render and reconciliation completes with Project B switch', async () => {
+        const { storage } = await seedS7Storage();
+        let allowed = ['proj-a'];
+        let rev = 1;
+        let holdProjects = false;
+        const projectsGate = deferred<void>();
+        const mock = createS7RemoteTransport(async (method, path, init) => {
+          if (method === 'GET' && path === REMOTE_SESSION_PATH) {
+            return {
+              status: 200,
+              body: {
+                ok: true, host_id: 'host-s7', device_id: 'dev-s7', role: 'operator',
+                allowed_projects: allowed, key_epoch: 1, host_key_epoch: 1,
+                access_revision: rev, ticket_renewal_enabled: false,
+              } satisfies RemoteSessionInfoResponse,
+            };
+          }
+          if (method === 'GET' && path === '/api/v1/projects') {
+            if (holdProjects) {
+              holdProjects = false;
+              await projectsGate.promise;
+            }
+            return {
+              status: 200,
+              body: {
+                ok: true, schema: 'synodx-projects-list/2',
+                data: { active_project_id: 'proj-a', projects: [{ project_id: 'proj-a' }, { project_id: 'proj-b' }] },
+              },
+            };
+          }
+          if (method === 'GET' && path === '/api/v1/mobile/feed') {
+            const pid = init?.query?.project ?? 'proj-a';
+            return {
+              status: 200,
+              body: {
+                schema: MOBILE_FEED_SCHEMA, host_id: 'host-s7', project_id: pid, dispatch_state: 'idle',
+                inbox_revision: 1, pending_approvals: [makeItem({ id: `h-r401a-${pid}`, title: `R401A-${pid}`, expected_revision: 1 })],
+                active_tasks: [], latest_cursor: '1',
+              } satisfies MobileFeedSnapshot,
+            };
+          }
+          return { status: 200, body: { ok: true } };
+        });
+
+        const env = createS7MiniEnv(storage, '#/approvals');
+        try {
+          await env.render({ leaderLocks: null, transportFactory: () => mock.transport });
+          await React.act(async () => { mock.emitStatus(ONLINE); await flushMicrotasks(6); });
+          expect(String(env.container.textContent)).toContain('R401A-proj-a');
+
+          // Server removes proj-a -> [proj-b] and defers /projects
+          allowed = ['proj-b'];
+          rev = 2;
+          holdProjects = true;
+          await React.act(async () => { env.clickButton('批准'); await flushMicrotasks(6); });
+
+          // While /projects is pending: ZERO stale proj-a buttons, NO empty-intersection failure banner, reconciling banner shown!
+          expect(env.findButtons('proj-a')).toHaveLength(0);
+          expect(env.findButtons('proj-b')).toHaveLength(0);
+          expect(findFirstAttr(env.container, 'data-projects-reconciling')).toBe('true');
+          expect(findFirstAttr(env.container, 'data-empty-intersection')).toBeNull();
+          expect(mock.calls.filter((c) => c.path === '/api/v1/intents')).toHaveLength(0);
+
+          // Resolve deferred /projects -> Project B switch renders cleanly and approval POST stays 0!
+          await React.act(async () => {
+            projectsGate.resolve();
+            await flushMicrotasks(8);
+          });
+          expect(findFirstAttr(env.container, 'data-projects-reconciling')).toBeNull();
+          expect(env.findButtons('proj-a')).toHaveLength(0);
+          expect(env.findButtons('proj-b').length).toBeGreaterThan(0);
+          expect(mock.calls.filter((c) => c.path === '/api/v1/intents')).toHaveLength(0);
+        } finally {
+          projectsGate.resolve();
+          await env.dispose();
+        }
+      });
+
+      it('R4-01b: during pending deferred /projects on [A]->empty Core intersection, zero stale Project A buttons render and recovery banner appears on settlement', async () => {
+        const { storage } = await seedS7Storage();
+        let allowed = ['proj-a'];
+        let rev = 1;
+        let holdProjects = false;
+        const projectsGate = deferred<void>();
+        const mock = createS7RemoteTransport(async (method, path) => {
+          if (method === 'GET' && path === REMOTE_SESSION_PATH) {
+            return {
+              status: 200,
+              body: {
+                ok: true, host_id: 'host-s7', device_id: 'dev-s7', role: 'operator',
+                allowed_projects: allowed, key_epoch: 1, host_key_epoch: 1,
+                access_revision: rev, ticket_renewal_enabled: false,
+              } satisfies RemoteSessionInfoResponse,
+            };
+          }
+          if (method === 'GET' && path === '/api/v1/projects') {
+            if (holdProjects) {
+              holdProjects = false;
+              await projectsGate.promise;
+            }
+            return {
+              status: 200,
+              body: {
+                ok: true, schema: 'synodx-projects-list/2',
+                data: { active_project_id: 'proj-a', projects: [{ project_id: 'proj-a' }] },
+              },
+            };
+          }
+          if (method === 'GET' && path === '/api/v1/mobile/feed') {
+            return {
+              status: 200,
+              body: {
+                schema: MOBILE_FEED_SCHEMA, host_id: 'host-s7', project_id: 'proj-a', dispatch_state: 'idle',
+                inbox_revision: 1, pending_approvals: [makeItem({ id: 'h-r401b', title: 'R401B-proj-a', expected_revision: 1 })],
+                active_tasks: [], latest_cursor: '1',
+              } satisfies MobileFeedSnapshot,
+            };
+          }
+          return { status: 200, body: { ok: true } };
+        });
+
+        const env = createS7MiniEnv(storage, '#/approvals');
+        try {
+          await env.render({ leaderLocks: null, transportFactory: () => mock.transport });
+          await React.act(async () => { mock.emitStatus(ONLINE); await flushMicrotasks(6); });
+          expect(String(env.container.textContent)).toContain('R401B-proj-a');
+
+          // Server restricts to proj-orphan (empty intersection) and defers /projects
+          allowed = ['proj-orphan'];
+          rev = 2;
+          holdProjects = true;
+          await React.act(async () => { env.clickButton('批准'); await flushMicrotasks(6); });
+
+          // While /projects is pending: ZERO stale proj-a buttons, NO premature empty-intersection banner!
+          expect(env.findButtons('proj-a')).toHaveLength(0);
+          expect(findFirstAttr(env.container, 'data-projects-reconciling')).toBe('true');
+          expect(findFirstAttr(env.container, 'data-empty-intersection')).toBeNull();
+          expect(mock.calls.filter((c) => c.path === '/api/v1/intents')).toHaveLength(0);
+
+          // Resolve deferred /projects -> empty-intersection recovery banner & retry button render, 0 approval POSTs!
+          await React.act(async () => {
+            projectsGate.resolve();
+            await flushMicrotasks(8);
+          });
+          expect(findFirstAttr(env.container, 'data-projects-reconciling')).toBeNull();
+          expect(findFirstAttr(env.container, 'data-empty-intersection')).toBe('true');
+          expect(String(env.container.textContent)).toContain('当前无可用授权项目（宿主机未注册或无可见项目），请检查宿主机项目配置或联系管理员');
+          expect(env.findButtons('重新拉取项目列表').length).toBeGreaterThan(0);
+          expect(mock.calls.filter((c) => c.path === '/api/v1/intents')).toHaveLength(0);
+        } finally {
+          projectsGate.resolve();
+          await env.dispose();
+        }
+      });
+    });
   });
 });
