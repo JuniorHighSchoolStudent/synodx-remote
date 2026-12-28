@@ -7048,7 +7048,7 @@ describe('S3 R3->R4 mounted production App regressions', () => {
           unsubscribe: async () => { existingUnsubscribes.push(1); localUnsubscribes.push(1); return true; },
           toJSON: () => ({ endpoint, keys: { p256dh: 'p', auth: 'a' } }),
         };
-        const freshEndpoint = options.freshEndpoint ?? endpoint;
+        const freshEndpoint = options.freshEndpoint ?? 'https://push.example/sub-fresh';
         const fresh: PushSubscriptionLike = {
           endpoint: freshEndpoint,
           options: { applicationServerKey: options.freshKey ?? VAPID_1 },
@@ -8497,6 +8497,7 @@ describe('S3 R3->R4 mounted production App regressions', () => {
       function takeoverTransport(
         subscribeStatus = 200,
         onSubscribe?: () => Promise<{ status: number; body: { ok: boolean } } | void>,
+        vapidKey = VAPID_KEY_1,
       ): { transport: RemoteTransport; requests: Array<{ method: string; path: string; body?: unknown }> } {
         const requests: Array<{ method: string; path: string; body?: unknown }> = [];
         const transport: RemoteTransport = {
@@ -8509,7 +8510,7 @@ describe('S3 R3->R4 mounted production App regressions', () => {
           ): Promise<{ status: number; body: T }> {
             requests.push({ method, path, body: init?.body });
             if (method === 'GET' && path === WEBPUSH_VAPID_KEY_PATH) {
-              return { status: 200, body: { enabled: true, public_key: VAPID_KEY_1 } as T };
+              return { status: 200, body: { enabled: true, public_key: vapidKey } as T };
             }
             if (method === 'POST' && path === WEBPUSH_SUBSCRIBE_PATH) {
               const held = await onSubscribe?.();
@@ -8731,9 +8732,11 @@ describe('S3 R3->R4 mounted production App regressions', () => {
           expect(freshUnsubscribes).toHaveLength(1);
           expect(unsubscribeOldHost).not.toHaveBeenCalled();
           expect(readWebPushOwner(storage)).toEqual(owner);
-          expect(requests.filter((r) => r.method === 'POST' && r.path === WEBPUSH_UNSUBSCRIBE_PATH)).toEqual([
-            { method: 'POST', path: WEBPUSH_UNSUBSCRIBE_PATH, body: { endpoint: freshEndpoint } },
-          ]);
+          expect(requests.filter((r) => r.method === 'POST' && r.path === WEBPUSH_UNSUBSCRIBE_PATH)).toEqual(
+            mode === 'post'
+              ? [{ method: 'POST', path: WEBPUSH_UNSUBSCRIBE_PATH, body: { endpoint: freshEndpoint } }]
+              : [],
+          );
           const disabled = await disableWebPushForProfile({
             transport, registration, storage, entryId: 'entry-old', profile: oldProfile,
           });
@@ -8744,6 +8747,301 @@ describe('S3 R3->R4 mounted production App regressions', () => {
 
         await runAborted('subscribe');
         await runAborted('post');
+      });
+
+      it('R4-SUP-001: distinct subscriptions sharing an endpoint transfer without local unsubscribe', async () => {
+        const oldProfile = takeoverProfile('host-old', 'client-old');
+        const nextProfile = takeoverProfile('host-new', 'client-new');
+        const endpoint = 'https://push.example/shared';
+        const makeCase = (subscribeStatus: number) => {
+          const storage = createMemoryStorage();
+          const initialOwner = ownerFor('entry-old', oldProfile, endpoint);
+          saveWebPushOwner(initialOwner, storage);
+          const existingUnsubscribes: number[] = [];
+          const activeUnsubscribes: number[] = [];
+          const subscribeCalls: unknown[] = [];
+          const existing: PushSubscriptionLike = {
+            endpoint,
+            options: { applicationServerKey: VAPID_1 },
+            unsubscribe: async () => { existingUnsubscribes.push(1); return true; },
+          };
+          const active: PushSubscriptionLike = {
+            endpoint,
+            options: { applicationServerKey: VAPID_1 },
+            unsubscribe: async () => { activeUnsubscribes.push(1); return true; },
+            toJSON: () => ({ endpoint, keys: { p256dh: 'p', auth: 'a' } }),
+          };
+          const { transport, requests } = takeoverTransport(subscribeStatus);
+          const registration: PushRegistrationLike = {
+            pushManager: {
+              getSubscription: async () => existing,
+              subscribe: async (options) => { subscribeCalls.push(options); return active; },
+            },
+          };
+          return {
+            storage, transport, registration, requests, existing, active, initialOwner,
+            existingUnsubscribes, activeUnsubscribes, subscribeCalls,
+          };
+        };
+
+        const okCase = makeCase(200);
+        expect(okCase.active).not.toBe(okCase.existing);
+        expect(okCase.active.endpoint).toBe(okCase.existing.endpoint);
+        const unsubscribeOldHost = vi.fn().mockResolvedValue(undefined);
+        const ok = await enableWebPushForProfile({
+          transport: okCase.transport, registration: okCase.registration,
+          entryId: 'entry-new', profile: nextProfile, storage: okCase.storage,
+          unsubscribeOldHost,
+        });
+        expect(ok.ok).toBe(true);
+        expect(unsubscribeOldHost).toHaveBeenCalledTimes(1);
+        expect(unsubscribeOldHost).toHaveBeenCalledWith(okCase.initialOwner);
+        expect(okCase.subscribeCalls).toHaveLength(1);
+        expect(readWebPushOwner(okCase.storage)?.entryId).toBe('entry-new');
+        expect(readWebPushOwner(okCase.storage)?.endpoint).toBe(endpoint);
+        expect(okCase.existingUnsubscribes).toHaveLength(0);
+        expect(okCase.activeUnsubscribes).toHaveLength(0);
+
+        const failCase = makeCase(500);
+        const failOldHostCleanup = vi.fn();
+        const failed = await enableWebPushForProfile({
+          transport: failCase.transport, registration: failCase.registration,
+          entryId: 'entry-new', profile: nextProfile, storage: failCase.storage,
+          unsubscribeOldHost: failOldHostCleanup,
+        });
+        expect(failed).toEqual({ ok: false, error: 'subscribe_failed' });
+        expect(failCase.existingUnsubscribes).toHaveLength(0);
+        expect(failCase.activeUnsubscribes).toHaveLength(0);
+        expect(failOldHostCleanup).not.toHaveBeenCalled();
+        expect(failCase.requests.filter(
+          (r) => r.method === 'POST' && r.path === WEBPUSH_UNSUBSCRIBE_PATH,
+        )).toEqual([]);
+        expect(readWebPushOwner(failCase.storage)).toEqual(failCase.initialOwner);
+
+        const abortStorage = createMemoryStorage();
+        const abortOwner = ownerFor('entry-old', oldProfile, endpoint);
+        saveWebPushOwner(abortOwner, abortStorage);
+        let abort = false;
+        const abortExistingUnsubscribes: number[] = [];
+        const abortActiveUnsubscribes: number[] = [];
+        const abortExisting: PushSubscriptionLike = {
+          endpoint,
+          options: { applicationServerKey: VAPID_1 },
+          unsubscribe: async () => { abortExistingUnsubscribes.push(1); return true; },
+        };
+        const abortActive: PushSubscriptionLike = {
+          endpoint,
+          options: { applicationServerKey: VAPID_1 },
+          unsubscribe: async () => { abortActiveUnsubscribes.push(1); return true; },
+          toJSON: () => ({ endpoint, keys: { p256dh: 'p', auth: 'a' } }),
+        };
+        const abortTransport = takeoverTransport(200);
+        const abortRegistration: PushRegistrationLike = {
+          pushManager: {
+            getSubscription: async () => abortExisting,
+            subscribe: async () => { abort = true; return abortActive; },
+          },
+        };
+        const aborted = await enableWebPushForProfile({
+          transport: abortTransport.transport, registration: abortRegistration,
+          entryId: 'entry-new', profile: nextProfile, storage: abortStorage,
+          shouldAbort: () => abort,
+        });
+        expect(aborted).toEqual({ ok: false, error: 'operation_aborted' });
+        expect(abortExistingUnsubscribes).toHaveLength(0);
+        expect(abortActiveUnsubscribes).toHaveLength(0);
+        expect(abortTransport.requests.filter(
+          (r) => r.method === 'POST' && r.path === WEBPUSH_UNSUBSCRIBE_PATH,
+        )).toEqual([]);
+        expect(readWebPushOwner(abortStorage)).toEqual(abortOwner);
+      });
+
+      it('R4-SUP-002: reused subscriptions compensate remote on abort or persistence failure and skip same-host preexisting endpoint', async () => {
+        const oldProfile = takeoverProfile('host-old', 'client-old');
+        const nextProfile = takeoverProfile('host-new', 'client-new');
+        const endpoint = 'https://push.example/reused';
+        const makeReused = (mode: 'same-object' | 'distinct-object') => {
+          const storage = createMemoryStorage();
+          const initialOwner = ownerFor('entry-old', oldProfile, endpoint);
+          saveWebPushOwner(initialOwner, storage);
+          const existingUnsubscribes: number[] = [];
+          const activeUnsubscribes: number[] = [];
+          const existing: PushSubscriptionLike = {
+            endpoint,
+            options: { applicationServerKey: VAPID_1 },
+            unsubscribe: async () => { existingUnsubscribes.push(1); return true; },
+            toJSON: () => ({ endpoint, keys: { p256dh: 'p', auth: 'a' } }),
+          };
+          const active: PushSubscriptionLike = mode === 'same-object' ? existing : {
+            endpoint,
+            options: { applicationServerKey: VAPID_1 },
+            unsubscribe: async () => { activeUnsubscribes.push(1); return true; },
+            toJSON: () => ({ endpoint, keys: { p256dh: 'p', auth: 'a' } }),
+          };
+          return {
+            storage, initialOwner, existingUnsubscribes, activeUnsubscribes, existing, active,
+          };
+        };
+
+        for (const mode of ['same-object', 'distinct-object'] as const) {
+          const c = makeReused(mode);
+          if (mode === 'same-object') expect(c.active).toBe(c.existing);
+          else expect(c.active).not.toBe(c.existing);
+          let abort = false;
+          const gate = deferred<void>();
+          const started = deferred<void>();
+          const { transport, requests } = takeoverTransport(200, async () => {
+            started.resolve();
+            await gate.promise;
+            return { status: 200, body: { ok: true } };
+          });
+          const registration: PushRegistrationLike = {
+            pushManager: {
+              getSubscription: async () => c.existing,
+              subscribe: async () => c.active,
+            },
+          };
+          const pending = enableWebPushForProfile({
+            transport, registration, entryId: 'entry-new', profile: nextProfile,
+            storage: c.storage, shouldAbort: () => abort, oldHostCleanupTimeoutMs: 25,
+          });
+          await started.promise;
+          abort = true;
+          gate.resolve();
+          expect(await pending).toEqual({ ok: false, error: 'operation_aborted' });
+          expect(c.existingUnsubscribes).toHaveLength(0);
+          expect(c.activeUnsubscribes).toHaveLength(0);
+          expect(readWebPushOwner(c.storage)).toEqual(c.initialOwner);
+          expect(requests.filter(
+            (r) => r.method === 'POST' && r.path === WEBPUSH_UNSUBSCRIBE_PATH,
+          )).toEqual([{ method: 'POST', path: WEBPUSH_UNSUBSCRIBE_PATH, body: { endpoint } }]);
+        }
+
+        for (const mode of ['same-object', 'distinct-object'] as const) {
+          const c = makeReused(mode);
+          const inner = createMemoryStorage();
+          saveWebPushOwner(c.initialOwner, inner);
+          const throwingStorage: StorageLike = {
+            getItem: (key) => inner.getItem(key),
+            setItem: () => { throw new Error('quota_exceeded'); },
+            removeItem: (key) => { inner.removeItem(key); },
+          };
+          const { transport, requests } = takeoverTransport(200);
+          const registration: PushRegistrationLike = {
+            pushManager: {
+              getSubscription: async () => c.existing,
+              subscribe: async () => c.active,
+            },
+          };
+          const failed = await enableWebPushForProfile({
+            transport, registration, entryId: 'entry-new', profile: nextProfile,
+            storage: throwingStorage, oldHostCleanupTimeoutMs: 25,
+          });
+          expect(failed).toEqual({ ok: false, error: 'owner_persist_failed' });
+          expect(c.existingUnsubscribes).toHaveLength(0);
+          expect(c.activeUnsubscribes).toHaveLength(0);
+          expect(readWebPushOwner(inner)).toEqual(c.initialOwner);
+          expect(requests.filter(
+            (r) => r.method === 'POST' && r.path === WEBPUSH_UNSUBSCRIBE_PATH,
+          )).toEqual([{ method: 'POST', path: WEBPUSH_UNSUBSCRIBE_PATH, body: { endpoint } }]);
+        }
+
+        const guardCase = makeReused('distinct-object');
+        const guardInner = createMemoryStorage();
+        const guardOwner: WebPushOwnerRecord = {
+          ...ownerFor('entry-new', nextProfile, endpoint),
+          applicationServerKey: VAPID_KEY_1,
+        };
+        saveWebPushOwner(guardOwner, guardInner);
+        const guardStorage: StorageLike = {
+          getItem: (key) => guardInner.getItem(key),
+          setItem: () => { throw new Error('quota_exceeded'); },
+          removeItem: (key) => { guardInner.removeItem(key); },
+        };
+        const guardTransport = takeoverTransport(200, undefined, VAPID_KEY_2);
+        const guardRegistration: PushRegistrationLike = {
+          pushManager: {
+            getSubscription: async () => guardCase.existing,
+            subscribe: async () => guardCase.active,
+          },
+        };
+        const guarded = await enableWebPushForProfile({
+          transport: guardTransport.transport, registration: guardRegistration,
+          entryId: 'entry-new', profile: nextProfile, storage: guardStorage,
+        });
+        expect(guarded).toEqual({ ok: false, error: 'owner_persist_failed' });
+        expect(guardCase.existingUnsubscribes).toHaveLength(0);
+        expect(guardCase.activeUnsubscribes).toHaveLength(0);
+        expect(readWebPushOwner(guardInner)).toEqual(guardOwner);
+        expect(guardTransport.requests.filter(
+          (r) => r.method === 'POST' && r.path === WEBPUSH_UNSUBSCRIBE_PATH,
+        )).toEqual([]);
+      });
+
+      it('R4-SUP-003: unconfirmed InvalidStateError fallback preserves owner and does not retry subscribe', async () => {
+        const oldProfile = takeoverProfile('host-old', 'client-old');
+        const nextProfile = takeoverProfile('host-new', 'client-new');
+        const oldEndpoint = 'https://push.example/old';
+        const freshEndpoint = 'https://push.example/fresh';
+        for (const unsubscribeMode of ['false', 'throw'] as const) {
+          for (const getMode of ['existing', 'throw'] as const) {
+            for (const abortOnConfirm of [false, true] as const) {
+              const label = `${unsubscribeMode}/${getMode}/${abortOnConfirm}`;
+              const storage = createMemoryStorage();
+              const owner = ownerFor('entry-old', oldProfile, oldEndpoint);
+              saveWebPushOwner(owner, storage);
+              const unsubscribeAttempts: number[] = [];
+              let getCalls = 0;
+              let abort = false;
+              let subscribeAttempts = 0;
+              const invalid = new Error('push subscription exists');
+              invalid.name = 'InvalidStateError';
+              const existing: PushSubscriptionLike = {
+                endpoint: oldEndpoint,
+                options: { applicationServerKey: VAPID_1 },
+                unsubscribe: async () => {
+                  unsubscribeAttempts.push(1);
+                  if (unsubscribeMode === 'throw') throw new Error('unsubscribe_failed');
+                  return false;
+                },
+              };
+              const { transport, requests } = takeoverTransport(200);
+              const registration: PushRegistrationLike = {
+                pushManager: {
+                  getSubscription: async () => {
+                    getCalls += 1;
+                    if (getCalls === 1) return existing;
+                    if (abortOnConfirm) abort = true;
+                    if (getMode === 'throw') throw new Error('get_subscription_failed');
+                    return existing;
+                  },
+                  subscribe: async () => {
+                    subscribeAttempts += 1;
+                    if (subscribeAttempts === 1) throw invalid;
+                    return {
+                      endpoint: freshEndpoint,
+                      options: { applicationServerKey: VAPID_1 },
+                      unsubscribe: async () => true,
+                    };
+                  },
+                },
+              };
+              const result = await enableWebPushForProfile({
+                transport, registration, entryId: 'entry-new', profile: nextProfile,
+                storage, shouldAbort: () => abort,
+              });
+              expect(result, label).toEqual({
+                ok: false, error: abortOnConfirm ? 'operation_aborted' : 'subscribe_failed',
+              });
+              expect(unsubscribeAttempts, label).toHaveLength(1);
+              expect(subscribeAttempts, label).toBe(1);
+              expect(readWebPushOwner(storage), label).toEqual(owner);
+              expect(requests.filter(
+                (r) => r.method === 'POST' && r.path === WEBPUSH_SUBSCRIBE_PATH,
+              ), label).toEqual([]);
+            }
+          }
+        }
       });
     });
   });
@@ -8953,7 +9251,7 @@ describe('S6 Wave 2C pure unit contracts (AC-S6-01c, AC-S6-02a, AC-S6-02b)', () 
       const h = makeWebPushHarness({
         ownerOverrides: { endpoint: 'https://push.example/stale' },
         existingEndpoint: SUB_ENDPOINT,
-        freshEndpoint: SUB_ENDPOINT,
+        freshEndpoint: SUB_ENDPOINT_2,
       });
       const result = await enableWebPushForProfile({
         transport: h.transport,
@@ -8966,7 +9264,7 @@ describe('S6 Wave 2C pure unit contracts (AC-S6-01c, AC-S6-02a, AC-S6-02b)', () 
       expect(h.existingUnsubscribes).toHaveLength(1);
       expect(h.subscribeCalls).toHaveLength(1);
       expect(h.requests.filter((r) => r.method === 'POST' && r.path === WEBPUSH_SUBSCRIBE_PATH)).toHaveLength(1);
-      expect(readWebPushOwner(h.storage)?.endpoint).toBe(SUB_ENDPOINT);
+      expect(readWebPushOwner(h.storage)?.endpoint).toBe(SUB_ENDPOINT_2);
     });
 
     it('enableWebPushForProfile calls unsubscribeOldHost and takes over when a different saved host has the identical VAPID key', async () => {

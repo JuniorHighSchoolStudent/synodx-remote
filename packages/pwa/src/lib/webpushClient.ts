@@ -298,8 +298,7 @@ export async function getExistingSubscription(registration: PushRegistrationLike
 export async function safeUnsubscribe(sub: PushSubscriptionLike | null): Promise<boolean> {
   if (!sub || typeof sub.unsubscribe !== 'function') return false;
   try {
-    await sub.unsubscribe();
-    return true;
+    return (await sub.unsubscribe()) === true;
   } catch {
     return false;
   }
@@ -404,6 +403,19 @@ function clearOwnerWhenExistingGone(
   }
 }
 
+async function confirmExistingUnsubscribed(
+  registration: PushRegistrationLike,
+  existing: PushSubscriptionLike,
+): Promise<boolean> {
+  if (await safeUnsubscribe(existing)) return true;
+  try {
+    const current = await registration.pushManager.getSubscription();
+    return current === null || current.endpoint !== existing.endpoint;
+  } catch {
+    return false;
+  }
+}
+
 async function rollbackTakeover(
   args: EnableWebPushArgs,
   active: PushSubscriptionLike,
@@ -412,11 +424,14 @@ async function rollbackTakeover(
   initialOwner: WebPushOwnerRecord | null,
   timeoutMs: number,
   error: 'operation_aborted' | 'subscribe_failed' | 'owner_persist_failed',
+  reusedExisting: boolean,
+  compensateRemote: boolean,
 ): Promise<EnableWebPushResult> {
-  const created = active !== existing ? active : null;
-  if (created) {
-    await runBounded(postUnsubscribe(args.transport, created.endpoint), timeoutMs);
-    await safeUnsubscribe(created);
+  if (compensateRemote) {
+    await runBounded(postUnsubscribe(args.transport, active.endpoint), timeoutMs);
+  }
+  if (!reusedExisting) {
+    await safeUnsubscribe(active);
   }
   clearOwnerWhenExistingGone(initialOwner, existing, existingUnsubscribed, args.storage);
   return { ok: false, error };
@@ -439,7 +454,10 @@ async function acquireTakeoverSubscription(
       return { ok: false, error: 'subscribe_failed' };
     }
     if (!canMutate()) return { ok: false, error: 'operation_aborted' };
-    await safeUnsubscribe(existing);
+    const removed = await confirmExistingUnsubscribed(registration, existing);
+    if (!removed) {
+      return { ok: false, error: !canMutate() ? 'operation_aborted' : 'subscribe_failed' };
+    }
     if (!canMutate()) {
       clearOwnerWhenExistingGone(initialOwner, existing, true, storage);
       return { ok: false, error: 'operation_aborted' };
@@ -468,9 +486,14 @@ async function runTakeoverEnable(
   );
   if ('error' in acquired) return acquired;
   const { active, existingUnsubscribed } = acquired;
+  const reusedExisting = existing !== null && !existingUnsubscribed && active.endpoint === existing.endpoint;
+  const sameHostPreexistingEndpoint = initialOwner !== null
+    && ownerMatchesProfile(initialOwner, args.entryId, args.profile)
+    && initialOwner.endpoint === active.endpoint;
   if (!canMutate()) {
     return rollbackTakeover(
-      args, active, existing, existingUnsubscribed, initialOwner, timeoutMs, 'operation_aborted',
+      args, active, existing, existingUnsubscribed, initialOwner, timeoutMs,
+      'operation_aborted', reusedExisting, false,
     );
   }
   const posted = await postSubscribe(args.transport, active);
@@ -478,12 +501,14 @@ async function runTakeoverEnable(
   const nextOwner = buildOwnerRecord(args, active, publicKey);
   if (!posted || !mutable || !saveWebPushOwner(nextOwner, args.storage)) {
     const error = !mutable ? 'operation_aborted' : (!posted ? 'subscribe_failed' : 'owner_persist_failed');
+    const compensateRemote = (posted || !reusedExisting) && !sameHostPreexistingEndpoint;
     return rollbackTakeover(
-      args, active, existing, existingUnsubscribed, initialOwner, timeoutMs, error,
+      args, active, existing, existingUnsubscribed, initialOwner, timeoutMs,
+      error, reusedExisting, compensateRemote,
     );
   }
   if (initialOwner) await runBoundedOldHostCleanup(initialOwner, args.unsubscribeOldHost, timeoutMs);
-  if (existing && !existingUnsubscribed && active !== existing) await safeUnsubscribe(existing);
+  if (existing && !existingUnsubscribed && !reusedExisting) await safeUnsubscribe(existing);
   return { ok: true, owner: nextOwner };
 }
 
