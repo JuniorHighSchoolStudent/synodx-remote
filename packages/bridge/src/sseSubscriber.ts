@@ -326,6 +326,10 @@ export class LoopbackSseSubscriber {
     } catch {
       return controller.signal.aborted ? 'ok' : 'error';
     }
+    if (this.stopped || controller.signal.aborted) {
+      void res.body?.cancel().catch(() => undefined);
+      return 'ok';
+    }
     if (res.status === 401 || res.status === 403) {
       await res.body?.cancel().catch(() => undefined);
       if (!this.authErrorNotified) {
@@ -351,14 +355,25 @@ export class LoopbackSseSubscriber {
 
   private async consumeStream(body: ReadableStream<Uint8Array>, signal: AbortSignal): Promise<void> {
     const reader = body.getReader();
+    let cancelPromise: Promise<void> | null = null;
+    const cancelReader = (): Promise<void> => {
+      if (!cancelPromise) {
+        cancelPromise = reader.cancel().then(() => undefined, () => undefined);
+      }
+      return cancelPromise;
+    };
     const decoder = new TextDecoder('utf-8');
     const parser = new SseFrameParser(this.maxEventBytes);
+    const onAbort = () => { void cancelReader(); };
+    signal.addEventListener('abort', onAbort, { once: true });
     try {
+      if (this.stopped || signal.aborted) return;
       while (!this.stopped && !signal.aborted) {
         const { value, done } = await reader.read();
-        if (done) break;
+        if (done || this.stopped || signal.aborted) break;
         if (!value) continue;
         for (const frame of parser.push(decoder.decode(value, { stream: true }))) {
+          if (this.stopped || signal.aborted) break;
           await this.handleFrame(frame);
         }
       }
@@ -367,11 +382,8 @@ export class LoopbackSseSubscriber {
         await this.handleFrame(frame);
       }
     } finally {
-      try {
-        await reader.cancel();
-      } catch {
-        // Stream already closed or aborted
-      }
+      signal.removeEventListener('abort', onAbort);
+      cancelReader();
       reader.releaseLock();
     }
   }

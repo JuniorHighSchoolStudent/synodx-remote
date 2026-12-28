@@ -840,6 +840,110 @@ describe('@synodx/bridge end-to-end', () => {
     expect(spies.slice(0, 3).every((get) => get() >= 1)).toBe(true);
   });
 
+  it('LoopbackSseSubscriber.stop() cancels an active reader.read() when the stream ignores init.signal', async () => {
+    let fetchCalls = 0;
+    let cancelCalls = 0;
+    const events: string[] = [];
+    const encoder = new TextEncoder();
+    const initialFrame = 'id: ep-cancel:1\nevent: delta\ndata: '
+      + JSON.stringify({ event_type: 'device_revoked', state_revision: '1', payload: { device_id: 'dev-x' } })
+      + '\n\n';
+    const fetchFn: typeof fetch = async () => {
+      fetchCalls += 1;
+      const body = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(encoder.encode(initialFrame));
+          // Keep the stream open after the first event and ignore init.signal entirely.
+        },
+        cancel() {
+          cancelCalls += 1;
+        },
+      });
+      return new Response(body, { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
+    };
+    const subscriber = new LoopbackSseSubscriber({
+      localSynodxUrl: 'http://127.0.0.1:8765',
+      fetchFn,
+      onEvent: (evt) => { events.push(evt.cursor_id); },
+    });
+    subscriber.start();
+    await waitFor(() => events.length === 1);
+    expect(events).toEqual(['ep-cancel:1']);
+    expect(cancelCalls).toBe(0);
+
+    let timeoutId: ReturnType<typeof setTimeout> | undefined;
+    let settled: 'stopped' | 'timeout';
+    try {
+      settled = await Promise.race([
+        subscriber.stop().then(() => 'stopped' as const),
+        new Promise<'timeout'>((resolve) => { timeoutId = setTimeout(() => resolve('timeout'), 1000); }),
+      ]);
+    } finally {
+      if (timeoutId !== undefined) clearTimeout(timeoutId);
+    }
+    expect(settled).toBe('stopped');
+    expect(cancelCalls).toBe(1);
+    await new Promise((r) => setTimeout(r, 80));
+    expect(fetchCalls).toBe(1);
+  });
+
+  it('LoopbackSseSubscriber.stop() settles before a pending underlying cancel() resolves (S5-SSEFIX-REV-001)', async () => {
+    let fetchCalls = 0;
+    let cancelCalls = 0;
+    let cancelResolved = false;
+    let resolveCancel!: () => void;
+    const cancelPromise = new Promise<void>((resolve) => {
+      resolveCancel = () => { cancelResolved = true; resolve(); };
+    });
+    const events: string[] = [];
+    const encoder = new TextEncoder();
+    const initialFrame = 'id: ep-pending-cancel:1\nevent: delta\ndata: '
+      + JSON.stringify({ event_type: 'device_revoked', state_revision: '1', payload: { device_id: 'dev-x' } })
+      + '\n\n';
+    const fetchFn: typeof fetch = async () => {
+      fetchCalls += 1;
+      const body = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(encoder.encode(initialFrame));
+          // Keep the stream open after the first event and ignore init.signal entirely.
+        },
+        cancel() {
+          cancelCalls += 1;
+          // Underlying cancel() stays pending until the test explicitly resolves it.
+          return cancelPromise;
+        },
+      });
+      return new Response(body, { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
+    };
+    const subscriber = new LoopbackSseSubscriber({
+      localSynodxUrl: 'http://127.0.0.1:8765',
+      fetchFn,
+      onEvent: (evt) => { events.push(evt.cursor_id); },
+    });
+    subscriber.start();
+    await waitFor(() => events.length === 1);
+    expect(events).toEqual(['ep-pending-cancel:1']);
+    expect(cancelCalls).toBe(0);
+
+    let timeoutId: ReturnType<typeof setTimeout> | undefined;
+    let settled: 'stopped' | 'timeout';
+    try {
+      settled = await Promise.race([
+        subscriber.stop().then(() => 'stopped' as const),
+        new Promise<'timeout'>((resolve) => { timeoutId = setTimeout(() => resolve('timeout'), 1000); }),
+      ]);
+    } finally {
+      if (timeoutId !== undefined) clearTimeout(timeoutId);
+    }
+    expect(settled).toBe('stopped');
+    expect(cancelCalls).toBe(1);
+    expect(cancelResolved).toBe(false);
+
+    resolveCancel();
+    await new Promise((r) => setTimeout(r, 80));
+    expect(fetchCalls).toBe(1);
+  });
+
   for (const status of [401, 403]) {
     it(`LoopbackSseSubscriber backs off to maxBackoffMs on ${status} and stops cleanly`, async () => {
       const maxBackoffMs = 120;
