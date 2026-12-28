@@ -9,6 +9,7 @@ import type { Duplex } from 'node:stream';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   E2EE_FRAME_SCHEMA,
+  decodeWeComActionKey,
   deriveE2eeSession,
   generateX25519KeyPair,
   mintRelayTicket,
@@ -226,7 +227,7 @@ function frameBytes(frame: E2eeWireFrame): number {
 }
 
 const CALLBACK_HOST_ID = 'host-cb';
-const CALLBACK_QUERY = 'msg_signature=sig123&timestamp=1700000000&nonce=nonce123';
+const CALLBACK_QUERY = 'msg_signature=5a1234&timestamp=1700000000&nonce=nonce123';
 const CALLBACK_GET_PATH = `/callback/wecom?${CALLBACK_QUERY}&echostr=echo-value`;
 const CALLBACK_POST_PATH = `/callback/wecom?${CALLBACK_QUERY}`;
 
@@ -289,6 +290,47 @@ function sendSlowPost(port: number, path: string, beforeBody: () => void): Promi
 
 function createHashSha256(raw: string): string {
   return createHash('sha256').update(raw, 'utf8').digest('hex');
+}
+
+interface PartialPost {
+  socket: net.Socket;
+  response(): string;
+  closed: Promise<void>;
+}
+
+function openPartialPost(
+  port: number,
+  target: string,
+  headers: Record<string, string>,
+  initialBody: string,
+  contentLength: number,
+): PartialPost {
+  let raw = '';
+  let closedResolve!: () => void;
+  const closed = new Promise<void>((resolve) => { closedResolve = resolve; });
+  const socket = net.createConnection({ host: '127.0.0.1', port }, () => {
+    socket.write([
+      `POST ${target} HTTP/1.1`,
+      `Host: 127.0.0.1:${port}`,
+      ...Object.entries(headers).map(([k, v]) => `${k}: ${v}`),
+      `Content-Length: ${contentLength}`,
+      'Connection: close',
+      '',
+      initialBody,
+    ].join('\r\n'));
+  });
+  socket.setEncoding('utf8');
+  socket.on('data', (chunk: string) => { raw += chunk; });
+  socket.on('close', () => closedResolve());
+  socket.on('error', () => closedResolve());
+  return { socket, response: () => raw, closed };
+}
+
+function settleWithin(promise: Promise<void>, timeoutMs = 1000): Promise<void> {
+  return Promise.race([
+    promise,
+    new Promise<never>((_, reject) => setTimeout(() => reject(new Error('settlement_timeout')), timeoutMs)),
+  ]);
 }
 
 describe('@synodx/relay', () => {
@@ -1850,7 +1892,7 @@ describe('WeCom callback tunnel local admission guards (AC-S6-03b)', () => {
     const badPaths = [
       '/callback/wecom',
       `/callback/wecom?${CALLBACK_QUERY}`,
-      '/callback/wecom?msg_signature=sig123&timestamp=1&echostr=e',
+      '/callback/wecom?msg_signature=5a1234&timestamp=1&echostr=e',
       `/callback/wecom?${CALLBACK_QUERY}&echostr=a&echostr=b`,
       `/callback/wecom?${CALLBACK_QUERY}&echostr=`,
       '/callback/wecom?msg_signature=s&timestamp=1&nonce=&echostr=e',
@@ -1938,6 +1980,103 @@ describe('WeCom callback tunnel local admission guards (AC-S6-03b)', () => {
     expect(callbackReqFrames(frames)).toHaveLength(0);
     expect(relay.metrics().counters.wecom_callback_timeout).toBe(1);
   });
+
+  it('rejects malformed wire-level query values with 400 and zero host forwarding', async () => {
+    relay = createBlindRelayServer(callbackOptions());
+    const bound = await relay.listen(0, '127.0.0.1');
+    const { frames } = await connectHost(relay, bound);
+    const badQueries = [
+      'msg_signature=%20%20&timestamp=1700000000&nonce=nonce123&echostr=echo-value',
+      'msg_signature=5a1234&timestamp=abc&nonce=nonce123&echostr=echo-value',
+      'msg_signature=bad!&timestamp=1700000000&nonce=nonce123&echostr=echo-value',
+      'msg_signature=5a1234&timestamp=1700000000&nonce=bad%20nonce&echostr=echo-value',
+      'msg_signature=5a1234&timestamp=1700000000&nonce=nonce123&echostr=bad%20echo',
+    ];
+    for (let i = 0; i < badQueries.length; i += 1) {
+      const res = await fetch(`${bound.httpUrl}/callback/wecom?${badQueries[i]}`);
+      expect(res.status).toBe(400);
+      expect(relay.metrics().counters.wecom_callback_err).toBe(i + 1);
+    }
+    expect(callbackReqFrames(frames)).toHaveLength(0);
+  });
+
+  it('bounds a held partial POST body by the deadline with 504 and zero host forwards', async () => {
+    relay = createBlindRelayServer(callbackOptions({ wecomCallbackTimeoutMs: 90 }));
+    const bound = await relay.listen(0, '127.0.0.1');
+    const { frames } = await connectHost(relay, bound);
+    const partial = openPartialPost(
+      bound.port, CALLBACK_POST_PATH,
+      { 'Content-Type': 'application/xml' }, '<xml><Encrypt>', 128,
+    );
+    rawSockets.push(partial.socket);
+    await settleWithin(partial.closed);
+    expect(partial.response()).toContain('504 Gateway Timeout');
+    expect(partial.response()).toContain('wecom_callback_timeout');
+    expect(callbackReqFrames(frames)).toHaveLength(0);
+    expect(relay.metrics().counters.wecom_callback_timeout).toBe(1);
+    expect(relay.metrics().counters.wecom_callback_err).toBe(0);
+  });
+
+  it('settles a held partial POST body with 503 relay_draining on shutdown', async () => {
+    relay = createBlindRelayServer(callbackOptions());
+    const bound = await relay.listen(0, '127.0.0.1');
+    const { frames } = await connectHost(relay, bound);
+    const partial = openPartialPost(
+      bound.port, CALLBACK_POST_PATH,
+      { 'Content-Type': 'application/xml' }, '<xml><Encrypt>', 128,
+    );
+    rawSockets.push(partial.socket);
+    await new Promise((r) => setTimeout(r, 30));
+    expect(partial.response()).toBe('');
+
+    const started = Date.now();
+    const closePromise = relay.close({ drainTimeoutMs: 120 });
+    await settleWithin(partial.closed);
+    await closePromise;
+    expect(Date.now() - started).toBeLessThan(600);
+    expect(partial.response()).toContain('503 Service Unavailable');
+    expect(partial.response()).toContain('relay_draining');
+    expect(callbackReqFrames(frames)).toHaveLength(0);
+    expect(relay.metrics().counters.wecom_callback_timeout).toBe(0);
+  });
+
+  it('emits all four Node 24 req.complete / res.writableEnded close-state transitions', async () => {
+    const states: Array<[boolean, boolean]> = [[true, true], [false, true], [true, false], [false, false]];
+    for (const [complete, writableEnded] of states) {
+      const shutdownController = new AbortController();
+      const metrics = new RelayMetricsCollector(() => 1000);
+      const hosts = new Map<string, { ws: WebSocket; since: number }>();
+      const fakeWs = { readyState: WebSocket.OPEN, send: vi.fn() } as unknown as WebSocket;
+      hosts.set(CALLBACK_HOST_ID, { ws: fakeWs, since: 1 });
+      const tunnel = new WeComCallbackTunnel(
+        { enableWeComCallback: true, wecomCallbackHostId: CALLBACK_HOST_ID, callbackTimeoutMs: 3000 },
+        { draining: false, hosts, metrics, shutdownController, nowMs: () => 1000, notifyDrainWaiters: vi.fn() },
+      );
+      const pending = (tunnel as unknown as { pending: Map<string, unknown> }).pending;
+      const req = new EventEmitter() as unknown as IncomingMessage;
+      Object.assign(req, { complete, url: CALLBACK_GET_PATH, method: 'GET' });
+      const res = new EventEmitter() as unknown as import('node:http').ServerResponse;
+      Object.assign(res, { headersSent: false, writableEnded, destroyed: false, writeHead: vi.fn(), end: vi.fn() });
+
+      const promise = tunnel.handle(req, res);
+      await waitUntil(() => pending.size === 1);
+      expect(req.listenerCount('close')).toBe(1);
+      expect(res.listenerCount('close')).toBe(1);
+      req.emit('close');
+      res.emit('close');
+      if (complete && writableEnded) {
+        expect(pending.size).toBe(1);
+        tunnel.abortAll();
+        expect(await promise).toBe(503);
+      } else {
+        expect(await promise).toBe(0);
+      }
+      expect(pending.size).toBe(0);
+      expect(req.listenerCount('close')).toBe(0);
+      expect(res.listenerCount('close')).toBe(0);
+      shutdownController.abort();
+    }
+  });
 });
 
 describe('WeCom callback tunnel forwarding and socket ownership (AC-S6-03b)', () => {
@@ -1973,7 +2112,7 @@ describe('WeCom callback tunnel forwarding and socket ownership (AC-S6-03b)', ()
     const getReq = callbackReqFrames(frames)[0]!;
     expect(getReq).toMatchObject({
       type: 'wecom_callback_req', method: 'GET',
-      query: { msg_signature: 'sig123', timestamp: '1700000000', nonce: 'nonce123', echostr: 'echo-value' },
+      query: { msg_signature: '5a1234', timestamp: '1700000000', nonce: 'nonce123', echostr: 'echo-value' },
     });
     expect(getReq.raw_body).toBeUndefined();
     expect(typeof getReq.callback_id).toBe('string');
@@ -1996,7 +2135,7 @@ describe('WeCom callback tunnel forwarding and socket ownership (AC-S6-03b)', ()
     await waitUntil(() => callbackReqFrames(frames).length === 2);
     const postReq = callbackReqFrames(frames)[1]!;
     expect(postReq).toMatchObject({ method: 'POST', raw_body: '<xml><Encrypt>abc</Encrypt></xml>' });
-    expect(postReq.query).toEqual({ msg_signature: 'sig123', timestamp: '1700000000', nonce: 'nonce123' });
+    expect(postReq.query).toEqual({ msg_signature: '5a1234', timestamp: '1700000000', nonce: 'nonce123' });
     ws.send(JSON.stringify({
       type: 'wecom_callback_res', callback_id: postReq.callback_id,
       status: 400, content_type: 'application/xml; charset=utf-8', body: '<xml>err</xml>',
@@ -2033,6 +2172,39 @@ describe('WeCom callback tunnel forwarding and socket ownership (AC-S6-03b)', ()
     expect(relay.metrics().counters.wecom_callback_err).toBe(3);
   });
 
+  it('rejects non-string host body and content_type fail-closed with 502', async () => {
+    relay = createBlindRelayServer(callbackOptions());
+    const bound = await relay.listen(0, '127.0.0.1');
+    const { ws, frames } = await connectHost(bound);
+    const badResponses: Record<string, unknown>[] = [
+      { body: null },
+      { body: 123 },
+      { body: {} },
+      { body: ['a'] },
+      { content_type: 123 },
+      { content_type: '', body: 'ok' },
+      { content_type: 'text/html', body: 'ok' },
+    ];
+    for (let i = 0; i < badResponses.length; i += 1) {
+      const promise = fetch(`${bound.httpUrl}${CALLBACK_GET_PATH}`);
+      await waitUntil(() => callbackReqFrames(frames).length === i + 1);
+      const req = callbackReqFrames(frames)[i]!;
+      ws.send(JSON.stringify({ type: 'wecom_callback_res', callback_id: req.callback_id, status: 200, ...badResponses[i] }));
+      const res = await promise;
+      expect(res.status).toBe(502);
+      expect(res.headers.get('cache-control')).toBe('no-store');
+      expect(res.headers.get('x-content-type-options')).toBe('nosniff');
+      expect(await res.text()).toBe('wecom_callback_bad_response');
+      expect(relay.metrics().counters.wecom_callback_err).toBe(i + 1);
+      ws.send(JSON.stringify({
+        type: 'wecom_callback_res', callback_id: req.callback_id,
+        status: 200, content_type: 'text/plain; charset=utf-8', body: 'LATE',
+      }));
+    }
+    expect(relay.metrics().counters.wecom_callback_ok).toBe(0);
+    expect(relay.metrics().counters.wecom_callback_err).toBe(badResponses.length);
+  });
+
   it('times out host callbacks with 504 and cleans pending state', async () => {
     relay = createBlindRelayServer(callbackOptions({ wecomCallbackTimeoutMs: 60 }));
     const bound = await relay.listen(0, '127.0.0.1');
@@ -2046,9 +2218,12 @@ describe('WeCom callback tunnel forwarding and socket ownership (AC-S6-03b)', ()
   it('preserves overlapping callbacks and concurrent egress while settling one callback exactly once', async () => {
     let releaseEgress!: () => void;
     const egressGate = new Promise<void>((resolve) => { releaseEgress = resolve; });
+    let egressHeld!: () => void;
+    const egressHeldPromise = new Promise<void>((resolve) => { egressHeld = resolve; });
     const fetchFn = (async (input: string | URL | Request) => {
       const url = String(input);
       if (url.includes('gettoken')) return new Response(JSON.stringify({ errcode: 0, access_token: 'tok' }), { status: 200 });
+      egressHeld();
       await egressGate;
       return new Response(JSON.stringify({ errcode: 0, errmsg: 'ok' }), { status: 200 });
     }) as typeof fetch;
@@ -2057,8 +2232,10 @@ describe('WeCom callback tunnel forwarding and socket ownership (AC-S6-03b)', ()
     const bound = await relay.listen(0, '127.0.0.1');
     const { ws, frames } = await connectHost(bound);
 
-    const aPromise = fetch(`${bound.httpUrl}${CALLBACK_GET_PATH}`);
-    const bPromise = fetch(`${bound.httpUrl}${CALLBACK_GET_PATH}`);
+    const callbackPath = (nonce: string) =>
+      `/callback/wecom?msg_signature=5a1234&timestamp=1700000000&nonce=${nonce}&echostr=echo-value`;
+    const aPromise = fetch(`${bound.httpUrl}${callbackPath('a')}`);
+    const bPromise = fetch(`${bound.httpUrl}${callbackPath('b')}`);
     const egressPromise = fetch(`${bound.httpUrl}/egress/wecom`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'X-Synodx-Relay-Auth': `Bearer ${HOST_SECRET}` },
@@ -2069,7 +2246,11 @@ describe('WeCom callback tunnel forwarding and socket ownership (AC-S6-03b)', ()
       }),
     });
     await waitUntil(() => callbackReqFrames(frames).length === 2);
-    const [aReq, bReq] = callbackReqFrames(frames);
+    await settleWithin(egressHeldPromise);
+    const aReq = callbackReqFrames(frames).find((f) => f.query && (f.query as Record<string, unknown>).nonce === 'a');
+    const bReq = callbackReqFrames(frames).find((f) => f.query && (f.query as Record<string, unknown>).nonce === 'b');
+    expect(aReq).toBeDefined();
+    expect(bReq).toBeDefined();
 
     let aDone = false;
     let bDone = false;
@@ -2083,7 +2264,7 @@ describe('WeCom callback tunnel forwarding and socket ownership (AC-S6-03b)', ()
       status: 200, content_type: 'text/plain; charset=utf-8', body: 'A',
     }));
     await waitUntil(() => aDone);
-    expect((await aPromise).text()).resolves.toBe('A');
+    await expect((await aPromise).text()).resolves.toBe('A');
     expect(bDone).toBe(false);
     expect(egressDone).toBe(false);
 
@@ -2092,6 +2273,7 @@ describe('WeCom callback tunnel forwarding and socket ownership (AC-S6-03b)', ()
       status: 200, content_type: 'text/plain; charset=utf-8', body: 'B',
     }));
     await waitUntil(() => bDone);
+    await expect((await bPromise).text()).resolves.toBe('B');
     expect(egressDone).toBe(false);
 
     releaseEgress();
@@ -2099,9 +2281,10 @@ describe('WeCom callback tunnel forwarding and socket ownership (AC-S6-03b)', ()
     expect(relay.metrics().counters.wecom_callback_ok).toBe(2);
     expect(relay.metrics().counters.wecom_egress_ok).toBe(1);
 
+    // Fast quiescent close proves activeHttpRequests (and pending callback/token maps) are drained.
     const closeStart = Date.now();
-    await relay.close({ drainTimeoutMs: 100 });
-    expect(Date.now() - closeStart).toBeLessThan(150);
+    await relay.close({ drainTimeoutMs: 200 });
+    expect(Date.now() - closeStart).toBeLessThan(100);
     relay = null;
   });
 
@@ -2458,6 +2641,260 @@ describe('WeCom egress hardening (AC-S6-03b)', () => {
     expect([...entries.keys()].every((k) => /^ww1:[a-f0-9]{64}$/.test(k))).toBe(true);
     expect([...entries.keys()].every((k) => !k.includes('SUPER_SECRET_CORP_123'))).toBe(true);
   });
+
+  it('bounds settlement when a non-cooperative fetch ignores the AbortSignal', async () => {
+    let sendCalls = 0;
+    let resolveSend!: (res: Response) => void;
+    const fetchFn = ((input: string | URL | Request) => {
+      if (String(input).includes('gettoken')) {
+        return Promise.resolve(new Response(JSON.stringify({ errcode: 0, access_token: 'tok', expires_in: 7200 }), { status: 200 }));
+      }
+      sendCalls += 1;
+      return new Promise<Response>((resolve) => { resolveSend = resolve; });
+    }) as typeof fetch;
+    relay = createBlindRelayServer(callbackOptions({ enableWeComEgress: true, fetchFn, wecomEgressTimeoutMs: 60 }));
+    const bound = await relay.listen(0, '127.0.0.1');
+    const started = Date.now();
+    const res = await postEgress(bound.httpUrl, egressRequest());
+    expect(Date.now() - started).toBeLessThan(400);
+    expect(res.status).toBe(504);
+    expect(await res.json()).toEqual({ ok: false, error: 'wecom_egress_timeout' });
+    resolveSend(new Response(JSON.stringify({ errcode: 0 }), { status: 200 }));
+    await new Promise((r) => setTimeout(r, 30));
+    expect(sendCalls).toBe(1);
+    expect(relay.metrics().counters.wecom_egress_ok).toBe(0);
+    expect(relay.metrics().counters.wecom_egress_err).toBe(1);
+  });
+
+  it('bounds settlement when res.json() resolves after the operation deadline', async () => {
+    let jsonCalls = 0;
+    let resolveJson!: (value: { errcode?: number }) => void;
+    let jsonStarted!: () => void;
+    const jsonStartedPromise = new Promise<void>((resolve) => { jsonStarted = resolve; });
+    const fetchFn = ((input: string | URL | Request) => {
+      if (String(input).includes('gettoken')) {
+        return Promise.resolve(new Response(JSON.stringify({ errcode: 0, access_token: 'tok', expires_in: 7200 }), { status: 200 }));
+      }
+      jsonCalls += 1;
+      jsonStarted();
+      return Promise.resolve({
+        ok: true, status: 200,
+        json: () => new Promise<{ errcode?: number }>((resolve) => { resolveJson = resolve; }),
+      } as unknown as Response);
+    }) as typeof fetch;
+    relay = createBlindRelayServer(callbackOptions({ enableWeComEgress: true, fetchFn, wecomEgressTimeoutMs: 60 }));
+    const bound = await relay.listen(0, '127.0.0.1');
+    const started = Date.now();
+    const res = await postEgress(bound.httpUrl, egressRequest());
+    await settleWithin(jsonStartedPromise);
+    expect(Date.now() - started).toBeLessThan(400);
+    expect(res.status).toBe(504);
+    expect(await res.json()).toEqual({ ok: false, error: 'wecom_egress_timeout' });
+    resolveJson({ errcode: 0 });
+    await new Promise((r) => setTimeout(r, 30));
+    expect(jsonCalls).toBe(1);
+    expect(relay.metrics().counters.wecom_egress_ok).toBe(0);
+  });
+
+  it('bounds settlement when the deadline expires during a 42001 retry attempt', async () => {
+    let tokenCalls = 0;
+    let sendCalls = 0;
+    let resolveRetry!: (res: Response) => void;
+    const fetchFn = ((input: string | URL | Request) => {
+      if (String(input).includes('gettoken')) {
+        tokenCalls += 1;
+        return Promise.resolve(new Response(JSON.stringify({ errcode: 0, access_token: `tok-${tokenCalls}`, expires_in: 7200 }), { status: 200 }));
+      }
+      sendCalls += 1;
+      if (sendCalls === 1) return Promise.resolve(new Response(JSON.stringify({ errcode: 42001 }), { status: 200 }));
+      return new Promise<Response>((resolve) => { resolveRetry = resolve; });
+    }) as typeof fetch;
+    relay = createBlindRelayServer(callbackOptions({ enableWeComEgress: true, fetchFn, wecomEgressTimeoutMs: 80 }));
+    const bound = await relay.listen(0, '127.0.0.1');
+    const started = Date.now();
+    const res = await postEgress(bound.httpUrl, egressRequest());
+    expect(Date.now() - started).toBeLessThan(400);
+    expect(res.status).toBe(504);
+    expect(await res.json()).toEqual({ ok: false, error: 'wecom_egress_timeout' });
+    resolveRetry(new Response(JSON.stringify({ errcode: 0 }), { status: 200 }));
+    await new Promise((r) => setTimeout(r, 30));
+    expect(sendCalls).toBe(2);
+    expect(relay.metrics().counters.wecom_egress_ok).toBe(0);
+  });
+
+  it('tracks staggered token waiter deadlines, departures, last-waiter cancellation, and zero leaked timers', async () => {
+    let now = 1000;
+    let resolveFetch!: (res: Response) => void;
+    let fetchStarted!: () => void;
+    const fetchStartedPromise = new Promise<void>((resolve) => { fetchStarted = resolve; });
+    const fetchFn = (async () => {
+      fetchStarted();
+      return await new Promise<Response>((resolve) => { resolveFetch = resolve; });
+    }) as typeof fetch;
+    const cache = new WeComTokenCache(fetchFn, () => now);
+    const inflight = (cache as unknown as { inflight: Map<string, {
+      deadlineAt: number; maxLifetimeAt: number; timer: unknown;
+      waiters: Map<symbol, number>; controller: AbortController;
+    }> }).inflight;
+    const entries = (cache as unknown as { entries: Map<string, unknown> }).entries;
+    const c1 = new AbortController();
+    const c2 = new AbortController();
+    const c3 = new AbortController();
+
+    const p1 = cache.getToken('ww1', 's1', c1.signal, now + 1000);
+    await settleWithin(fetchStartedPromise);
+    const p2 = cache.getToken('ww1', 's1', c2.signal, now + 1500);
+    const p3 = cache.getToken('ww1', 's1', c3.signal, now + 5000);
+    const entry = [...inflight.values()][0]!;
+    expect(entry.maxLifetimeAt).toBe(3000);
+    expect(entry.deadlineAt).toBe(3000);
+    expect(entry.waiters.size).toBe(3);
+    const firstTimer = entry.timer;
+
+    c3.abort();
+    await expect(p3).rejects.toThrow('wecom_timeout');
+    expect(entry.waiters.size).toBe(2);
+    expect(entry.deadlineAt).toBe(2500);
+    expect(entry.timer).not.toBe(firstTimer);
+
+    c1.abort();
+    await expect(p1).rejects.toThrow('wecom_timeout');
+    expect(entry.waiters.size).toBe(1);
+    c2.abort();
+    await expect(p2).rejects.toThrow('wecom_timeout');
+    expect(entry.controller.signal.aborted).toBe(true);
+    expect(entry.timer).toBeUndefined();
+    expect(inflight.size).toBe(0);
+
+    resolveFetch(new Response(JSON.stringify({ errcode: 0, access_token: 'late-tok', expires_in: 7200 }), { status: 200 }));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(entries.size).toBe(0);
+  });
+
+  it('recovers after a stalled signal-ignoring refresh and settles with zero active timers', async () => {
+    let now = 1000;
+    let phase = 0;
+    let resolveStalled!: (res: Response) => void;
+    const fetchFn = (async () => {
+      phase += 1;
+      if (phase === 1) return await new Promise<Response>((resolve) => { resolveStalled = resolve; });
+      return new Response(JSON.stringify({ errcode: 0, access_token: `tok-${phase}`, expires_in: 7200 }), { status: 200 });
+    }) as typeof fetch;
+    const cache = new WeComTokenCache(fetchFn, () => now);
+    const inflight = (cache as unknown as { inflight: Map<string, { timer: unknown; controller: AbortController }> }).inflight;
+    const c1 = new AbortController();
+    const stale = cache.getToken('ww1', 's1', c1.signal, now + 1000);
+    await waitUntil(() => phase === 1);
+    c1.abort();
+    await expect(stale).rejects.toThrow('wecom_timeout');
+    expect(inflight.size).toBe(0);
+
+    const c2 = new AbortController();
+    const c3 = new AbortController();
+    const [first, second] = await Promise.all([
+      cache.getToken('ww1', 's1', c2.signal, now + 1000),
+      cache.getToken('ww1', 's1', c3.signal, now + 2000),
+    ]);
+    expect(first.token).toBe('tok-2');
+    expect(second.token).toBe('tok-2');
+    expect(inflight.size).toBe(0);
+    expect([...inflight.values()].every((e) => e.timer === undefined)).toBe(true);
+    resolveStalled(new Response(JSON.stringify({ errcode: 0, access_token: 'late-tok', expires_in: 7200 }), { status: 200 }));
+    await new Promise((r) => setTimeout(r, 20));
+    expect((cache as unknown as { entries: Map<string, { token: string }> }).entries.get(`ww1:${createHashSha256('s1')}`)?.token)
+      .toBe('tok-2');
+  });
+
+  it('distinguishes operation timeout, shutdown, and malformed JSON on incomplete egress bodies with clean listeners', async () => {
+    let fetchCalls = 0;
+    const fetchFn = (async () => {
+      fetchCalls += 1;
+      return new Response(JSON.stringify({ errcode: 0, errmsg: 'ok' }), { status: 200 });
+    }) as typeof fetch;
+    relay = createBlindRelayServer(callbackOptions({ enableWeComEgress: true, fetchFn, wecomEgressTimeoutMs: 300 }));
+    const bound = await relay.listen(0, '127.0.0.1');
+    let capturedReq: IncomingMessage | undefined;
+    relay.server.prependListener('request', (req) => {
+      if (req.method === 'POST' && req.url === '/egress/wecom') capturedReq = req;
+    });
+
+    const partial = openPartialPost(
+      bound.port, '/egress/wecom',
+      { 'X-Synodx-Relay-Auth': `Bearer ${HOST_SECRET}`, 'Content-Type': 'application/json' },
+      '{"corp_id":', 512,
+    );
+    await settleWithin(partial.closed);
+    expect(partial.response()).toContain('504 Gateway Timeout');
+    expect(partial.response()).toContain('wecom_egress_timeout');
+    expect(fetchCalls).toBe(0);
+    // Node's http server may attach its own internal 'clearIncoming' end listener; zero readable listeners leak.
+    const assertNoReadableListeners = () => {
+      expect(capturedReq!.listenerCount('data')).toBe(0);
+      expect(capturedReq!.listenerCount('error')).toBe(0);
+      expect(capturedReq!.listeners('end').every((fn) => fn.name === 'clearIncoming')).toBe(true);
+    };
+    assertNoReadableListeners();
+
+    const malformed = await postEgress(bound.httpUrl, '{"corp_id":');
+    expect(malformed.status).toBe(400);
+    expect(await malformed.json()).toEqual({ ok: false, error: 'invalid_json' });
+    assertNoReadableListeners();
+
+    const shutdownPartial = openPartialPost(
+      bound.port, '/egress/wecom',
+      { 'X-Synodx-Relay-Auth': `Bearer ${HOST_SECRET}`, 'Content-Type': 'application/json' },
+      '{"corp_id":', 512,
+    );
+    await new Promise((r) => setTimeout(r, 20));
+    const closePromise = relay.close({ drainTimeoutMs: 60 });
+    await settleWithin(shutdownPartial.closed);
+    await closePromise;
+    expect(shutdownPartial.response()).toContain('503 Service Unavailable');
+    expect(shutdownPartial.response()).toContain('relay_draining');
+    assertNoReadableListeners();
+    expect(fetchCalls).toBe(0);
+  });
+
+  it('decodes both approve and reject action keys on the interactive wire fixture across 42001 refresh', async () => {
+    let tokenCalls = 0;
+    const sends: Record<string, unknown>[] = [];
+    const fetchFn = ((input: string | URL | Request, init?: RequestInit) => {
+      if (String(input).includes('gettoken')) {
+        tokenCalls += 1;
+        return Promise.resolve(new Response(JSON.stringify({
+          errcode: 0, access_token: `tok-${tokenCalls}`, expires_in: 7200,
+        }), { status: 200 }));
+      }
+      sends.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
+      return Promise.resolve(new Response(JSON.stringify({ errcode: sends.length === 1 ? 42001 : 0 }), { status: 200 }));
+    }) as typeof fetch;
+
+    relay = createBlindRelayServer(callbackOptions({ enableWeComEgress: true, fetchFn }));
+    const bound = await relay.listen(0, '127.0.0.1');
+    const res = await postEgress(bound.httpUrl, egressRequest({ interactive_buttons: true }));
+    expect(res.status).toBe(200);
+    expect(tokenCalls).toBe(2);
+    expect(sends).toHaveLength(2);
+
+    const firstCard = sends[0]!.template_card as Record<string, unknown>;
+    const secondCard = sends[1]!.template_card as Record<string, unknown>;
+    expect(firstCard.task_id).toBe(secondCard.task_id);
+    expect(firstCard.card_type).toBe('button_interaction');
+    for (const card of [firstCard, secondCard]) {
+      const buttons = card.button_list as Array<{ key: string }>;
+      expect(buttons).toHaveLength(2);
+      const approve = decodeWeComActionKey(buttons[0]!.key);
+      const reject = decodeWeComActionKey(buttons[1]!.key);
+      expect(approve).toEqual({
+        decision: 'approve', hostId: 'host-a', projectId: 'proj-1',
+        expectedRevision: 7, targetId: 'target-1',
+      });
+      expect(reject).toEqual({
+        decision: 'reject', hostId: 'host-a', projectId: 'proj-1',
+        expectedRevision: 7, targetId: 'target-1',
+      });
+    }
+  });
 });
 
 describe('resolveRelayCliConfig Relay S6 env vars (AC-S6-03b)', () => {
@@ -2523,5 +2960,12 @@ describe('resolveRelayCliConfig Relay S6 env vars (AC-S6-03b)', () => {
     for (const env of badEnvs) {
       expect(() => resolveRelayCliConfig(env)).toThrow();
     }
+  });
+
+  it('caps RELAY_WECOM_EGRESS_TIMEOUT_MS at the Node 32-bit setTimeout maximum', () => {
+    expect(resolveRelayCliConfig({ RELAY_WECOM_EGRESS_TIMEOUT_MS: '2147483647' }).wecomEgressTimeoutMs)
+      .toBe(2147483647);
+    expect(() => resolveRelayCliConfig({ RELAY_WECOM_EGRESS_TIMEOUT_MS: '2147483648' }))
+      .toThrow('invalid_relay_wecom_egress_timeout_ms');
   });
 });

@@ -38,9 +38,10 @@ interface TokenEntry {
 interface RefreshEntry {
   generation: number;
   controller: AbortController;
-  timer: ReturnType<typeof setTimeout>;
+  timer: ReturnType<typeof setTimeout> | undefined;
   deadlineAt: number;
-  waiters: number;
+  maxLifetimeAt: number;
+  waiters: Map<symbol, number>;
   promise: Promise<TokenEntry>;
 }
 
@@ -66,31 +67,63 @@ function sendDraining(res: ServerResponse): number {
   return 503;
 }
 
-async function readJsonBody(req: IncomingMessage, signal: AbortSignal): Promise<Record<string, unknown>> {
-  let onAbort: (() => void) | undefined;
-  try {
-    const reader = (async () => {
-      const chunks: Buffer[] = [];
-      let total = 0;
-      for await (const chunk of req) {
-        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-        total += buf.byteLength;
-        if (total > MAX_EGRESS_BODY) throw new Error('payload_too_large');
-        chunks.push(buf);
+type JsonBodyResult =
+  | { kind: 'ok'; value: Record<string, unknown> }
+  | { kind: 'error'; status: 400 | 413; error: string }
+  | { kind: 'aborted'; status: 503 | 504 };
+
+function readJsonBody(
+  req: IncomingMessage,
+  externalSignal: AbortSignal | undefined,
+  opSignal: AbortSignal,
+): Promise<JsonBodyResult> {
+  return new Promise((resolve) => {
+    const chunks: Buffer[] = [];
+    let total = 0;
+    let done = false;
+    const cleanup = () => {
+      req.off('data', onData);
+      req.off('end', onEnd);
+      req.off('error', onError);
+      externalSignal?.removeEventListener('abort', onExternalAbort);
+      opSignal.removeEventListener('abort', onOpAbort);
+      req.pause();
+    };
+    const finish = (result: JsonBodyResult) => {
+      if (done) return;
+      done = true;
+      cleanup();
+      resolve(result);
+    };
+    const onExternalAbort = () => finish({ kind: 'aborted', status: 503 });
+    const onOpAbort = () => finish({ kind: 'aborted', status: externalSignal?.aborted ? 503 : 504 });
+    const onData = (chunk: Buffer | string) => {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      total += buf.byteLength;
+      if (total > MAX_EGRESS_BODY) {
+        finish({ kind: 'error', status: 413, error: 'payload_too_large' });
+        return;
       }
-      const parsed = JSON.parse(Buffer.concat(chunks).toString('utf-8'));
-      if (!parsed || typeof parsed !== 'object') throw new Error('invalid_json');
-      return parsed as Record<string, unknown>;
-    })();
-    const aborted = new Promise<never>((_, reject) => {
-      onAbort = () => reject(new Error('relay_draining'));
-      if (signal.aborted) onAbort();
-      else signal.addEventListener('abort', onAbort, { once: true });
-    });
-    return await Promise.race([reader, aborted]);
-  } finally {
-    if (onAbort) signal.removeEventListener('abort', onAbort);
-  }
+      chunks.push(buf);
+    };
+    const onEnd = () => {
+      try {
+        const parsed = JSON.parse(Buffer.concat(chunks).toString('utf-8'));
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('invalid_json');
+        finish({ kind: 'ok', value: parsed as Record<string, unknown> });
+      } catch {
+        finish({ kind: 'error', status: 400, error: 'invalid_json' });
+      }
+    };
+    const onError = () => finish({ kind: 'error', status: 400, error: 'invalid_json' });
+    if (externalSignal?.aborted) { onExternalAbort(); return; }
+    if (opSignal.aborted) { onOpAbort(); return; }
+    externalSignal?.addEventListener('abort', onExternalAbort, { once: true });
+    opSignal.addEventListener('abort', onOpAbort, { once: true });
+    req.on('data', onData);
+    req.once('end', onEnd);
+    req.once('error', onError);
+  });
 }
 
 export function validateWeComUrl(rawUrl: unknown, options: WeComUrlValidationOptions = {}): string {
@@ -211,42 +244,71 @@ export class WeComTokenCache {
   private refresh(
     key: string, corpId: string, corpSecret: string, signal: AbortSignal, callerDeadlineAt: number,
   ): Promise<TokenEntry> {
+    const startMs = this.nowMs();
     const existing = this.inflight.get(key);
     if (existing && !existing.controller.signal.aborted) {
-      if (callerDeadlineAt > existing.deadlineAt) {
-        existing.deadlineAt = callerDeadlineAt;
-        clearTimeout(existing.timer);
-        existing.timer = setTimeout(() => existing.controller.abort(), Math.max(1, callerDeadlineAt - this.nowMs()));
-      }
-      return this.joinRefresh(key, existing, signal);
+      return this.joinRefresh(key, existing, signal, callerDeadlineAt);
     }
     const generation = ++this.generationSeq;
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), Math.max(1, callerDeadlineAt - this.nowMs()));
-    const entry: RefreshEntry = {
+    const timeoutMs = Math.max(1, callerDeadlineAt - startMs);
+    let entry!: RefreshEntry;
+    entry = {
       generation,
       controller,
-      timer,
+      timer: undefined,
       deadlineAt: callerDeadlineAt,
-      waiters: 0,
-      promise: waitWithSignal(this.fetchTokenRaw(key, corpId, corpSecret, controller.signal, generation), controller.signal)
-        .finally(() => {
-          clearTimeout(timer);
-          if (this.inflight.get(key) === entry) this.inflight.delete(key);
-        }),
+      maxLifetimeAt: startMs + Math.min(timeoutMs * 2, 30_000),
+      waiters: new Map(),
+      promise: waitWithSignal(
+        this.fetchTokenRaw(key, corpId, corpSecret, controller.signal, generation),
+        controller.signal,
+        'wecom_timeout',
+      ).finally(() => this.finishRefresh(key, entry)),
     };
     entry.promise.catch(() => undefined);
     this.inflight.set(key, entry);
-    return this.joinRefresh(key, entry, signal);
+    return this.joinRefresh(key, entry, signal, callerDeadlineAt);
   }
 
-  private async joinRefresh(key: string, entry: RefreshEntry, signal: AbortSignal): Promise<TokenEntry> {
-    entry.waiters += 1;
+  private finishRefresh(key: string, entry: RefreshEntry): void {
+    if (entry.timer !== undefined) {
+      clearTimeout(entry.timer);
+      entry.timer = undefined;
+    }
+    if (this.inflight.get(key) === entry) this.inflight.delete(key);
+  }
+
+  private recomputeDeadline(key: string, entry: RefreshEntry): void {
+    if (entry.controller.signal.aborted || this.inflight.get(key) !== entry) return;
+    let maxActiveWaiterDeadline = -Infinity;
+    for (const deadline of entry.waiters.values()) {
+      if (deadline > maxActiveWaiterDeadline) maxActiveWaiterDeadline = deadline;
+    }
+    entry.deadlineAt = Math.min(maxActiveWaiterDeadline, entry.maxLifetimeAt);
+    if (entry.timer !== undefined) clearTimeout(entry.timer);
+    entry.timer = setTimeout(() => entry.controller.abort(), Math.max(1, entry.deadlineAt - this.nowMs()));
+  }
+
+  private async joinRefresh(
+    key: string, entry: RefreshEntry, signal: AbortSignal, callerDeadlineAt: number,
+  ): Promise<TokenEntry> {
+    const id = Symbol('token_waiter');
+    entry.waiters.set(id, callerDeadlineAt);
+    this.recomputeDeadline(key, entry);
     try {
-      return await waitWithSignal(entry.promise, signal);
+      return await waitWithSignal(entry.promise, signal, 'wecom_timeout');
     } finally {
-      entry.waiters -= 1;
-      if (entry.waiters === 0 && this.inflight.get(key) === entry) entry.controller.abort();
+      entry.waiters.delete(id);
+      if (entry.waiters.size === 0 && this.inflight.get(key) === entry) {
+        entry.controller.abort();
+        if (entry.timer !== undefined) {
+          clearTimeout(entry.timer);
+          entry.timer = undefined;
+        }
+      } else {
+        this.recomputeDeadline(key, entry);
+      }
     }
   }
 
@@ -254,17 +316,18 @@ export class WeComTokenCache {
     key: string, corpId: string, corpSecret: string, signal: AbortSignal, generation: number,
   ): Promise<TokenEntry> {
     const qs = new URLSearchParams({ corpid: corpId, corpsecret: corpSecret });
-    const res = await this.fetchImpl(`${WECOM_ORIGIN}/cgi-bin/gettoken?${qs.toString()}`, {
+    const res = await waitWithSignal(this.fetchImpl(`${WECOM_ORIGIN}/cgi-bin/gettoken?${qs.toString()}`, {
       method: 'GET',
       redirect: 'error',
       signal,
-    });
+    }), signal, 'wecom_timeout');
     if (signal.aborted) throw new Error('wecom_timeout');
     if (!res.ok) throw new Error(`wecom_token_http_${res.status}`);
     let data: { errcode?: number; access_token?: string; expires_in?: number };
     try {
-      data = (await res.json()) as typeof data;
-    } catch {
+      data = await waitWithSignal(res.json(), signal, 'wecom_timeout') as typeof data;
+    } catch (err) {
+      if (signal.aborted || (err instanceof Error && err.message === 'wecom_timeout')) throw new Error('wecom_timeout');
       throw new Error('wecom_token_invalid_json');
     }
     if (signal.aborted) throw new Error('wecom_timeout');
@@ -288,22 +351,27 @@ async function postWeComMessage(
   fetchImpl: typeof fetch,
   signal: AbortSignal,
 ): Promise<{ errcode?: number }> {
-  if (signal.aborted) throw new Error('wecom_timeout');
+  const timeoutCode = 'wecom_egress_timeout';
+  if (signal.aborted) throw new Error(timeoutCode);
   const url = `${WECOM_ORIGIN}/cgi-bin/message/send?access_token=${encodeURIComponent(token)}`;
-  const res = await fetchImpl(url, {
+  const res = await waitWithSignal(fetchImpl(url, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
     redirect: 'error',
     signal,
-  });
-  if (signal.aborted) throw new Error('wecom_timeout');
+  }), signal, timeoutCode);
+  if (signal.aborted) throw new Error(timeoutCode);
   if (!res.ok) throw new Error(`wecom_send_http_${res.status}`);
+  let data: { errcode?: number };
   try {
-    return (await res.json()) as { errcode?: number };
-  } catch {
+    data = await waitWithSignal(res.json() as Promise<{ errcode?: number }>, signal, timeoutCode);
+  } catch (err) {
+    if (signal.aborted || (err instanceof Error && err.message === timeoutCode)) throw new Error(timeoutCode);
     throw new Error('wecom_send_invalid_json');
   }
+  if (signal.aborted) throw new Error(timeoutCode);
+  return data;
 }
 
 async function sendWeComChain(
@@ -317,10 +385,13 @@ async function sendWeComChain(
   let entry = await cache.getToken(payload.corp_id, payload.corp_secret, signal, deadlineAt);
   let data = await postWeComMessage(entry.token, messageBody, fetchImpl, signal);
   if (data.errcode === 40014 || data.errcode === 42001) {
+    if (signal.aborted) throw new Error('wecom_egress_timeout');
     cache.invalidate(payload.corp_id, payload.corp_secret, entry.generation);
     entry = await cache.getToken(payload.corp_id, payload.corp_secret, signal, deadlineAt);
+    if (signal.aborted) throw new Error('wecom_egress_timeout');
     data = await postWeComMessage(entry.token, messageBody, fetchImpl, signal);
   }
+  if (signal.aborted) throw new Error('wecom_egress_timeout');
   if (data.errcode === 0) return null;
   return `wecom_send_error_${Number.isInteger(data.errcode) ? data.errcode : 'unknown'}`;
 }
@@ -341,9 +412,24 @@ export async function handleWeComEgress(
   if (externalSignal?.aborted) controller.abort();
   else externalSignal?.addEventListener('abort', onShutdown, { once: true });
   try {
+    const body = await readJsonBody(req, externalSignal, controller.signal);
+    if (body.kind === 'aborted') {
+      if (body.status === 503) return sendDraining(res);
+      sendJson(res, 504, { ok: false, error: 'wecom_egress_timeout' });
+      return 504;
+    }
+    if (body.kind === 'error') {
+      sendJson(res, body.status, { ok: false, error: body.error });
+      return body.status;
+    }
     let payload: WeComEgressPayload;
     try {
-      payload = parseEgressRequest(await readJsonBody(req, controller.signal), {
+      if (externalSignal?.aborted) return sendDraining(res);
+      if (controller.signal.aborted) {
+        sendJson(res, 504, { ok: false, error: 'wecom_egress_timeout' });
+        return 504;
+      }
+      payload = parseEgressRequest(body.value, {
         allowedPwaOrigins: options.allowedPwaOrigins,
         allowLoopbackUrl: options.allowLoopbackUrl,
       });
@@ -366,6 +452,10 @@ export async function handleWeComEgress(
     try {
       const error = await sendWeComChain(payload, messageBody, cache, fetchImpl, controller.signal, deadlineAt);
       if (externalSignal?.aborted) return sendDraining(res);
+      if (controller.signal.aborted) {
+        sendJson(res, 504, { ok: false, error: 'wecom_egress_timeout' });
+        return 504;
+      }
       if (error) {
         sendJson(res, 502, { ok: false, error });
         return 502;
@@ -374,9 +464,12 @@ export async function handleWeComEgress(
       return 200;
     } catch (err) {
       if (externalSignal?.aborted) return sendDraining(res);
-      const status = controller.signal.aborted ? 504 : 502;
-      sendJson(res, status, { ok: false, error: safeCode(err) });
-      return status;
+      if (controller.signal.aborted) {
+        sendJson(res, 504, { ok: false, error: 'wecom_egress_timeout' });
+        return 504;
+      }
+      sendJson(res, 502, { ok: false, error: safeCode(err) });
+      return 502;
     }
   } finally {
     clearTimeout(timer);

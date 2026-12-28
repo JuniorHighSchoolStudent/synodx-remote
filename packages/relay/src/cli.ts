@@ -62,6 +62,12 @@ function parseCallbackTimeoutEnv(env: NodeJS.ProcessEnv): number {
   return value;
 }
 
+function parseEgressTimeoutEnv(env: NodeJS.ProcessEnv): number {
+  const value = parsePositiveIntEnv(env, 'RELAY_WECOM_EGRESS_TIMEOUT_MS', 8000);
+  if (value > 2147483647) throw new Error('invalid_relay_wecom_egress_timeout_ms');
+  return value;
+}
+
 function parseAllowedPwaOriginsEnv(env: NodeJS.ProcessEnv): string[] {
   const raw = env.RELAY_WECOM_ALLOWED_PWA_ORIGINS;
   if (raw === undefined || raw.trim() === '') return [];
@@ -114,7 +120,7 @@ export function resolveRelayCliConfig(env: NodeJS.ProcessEnv = process.env): Rel
     wecomCallbackHostId: rawHostId || undefined,
     wecomCallbackTimeoutMs: parseCallbackTimeoutEnv(env),
     wecomAllowedPwaOrigins: parseAllowedPwaOriginsEnv(env),
-    wecomEgressTimeoutMs: parsePositiveIntEnv(env, 'RELAY_WECOM_EGRESS_TIMEOUT_MS', 8000),
+    wecomEgressTimeoutMs: parseEgressTimeoutEnv(env),
     callbackRatePerSec,
     callbackBurst,
     drainTimeoutMs,

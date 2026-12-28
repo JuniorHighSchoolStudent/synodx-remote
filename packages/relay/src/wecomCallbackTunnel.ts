@@ -58,6 +58,17 @@ interface ForwardAdmission extends PreBodyAdmission {
   hostWs: WebSocket;
 }
 
+type LifecycleReason = 'none' | 'timeout' | 'shutdown' | 'client_close';
+
+interface RequestLifecycle {
+  readonly signal: AbortSignal;
+  readonly reason: LifecycleReason;
+  readonly remainingMs: number;
+  onAbort(listener: (reason: LifecycleReason) => void): void;
+  abort(reason: LifecycleReason): void;
+  cleanup(): void;
+}
+
 function sendFrame(ws: WebSocket, frame: RelayControlFrame): void {
   if (ws.readyState === WebSocket.OPEN) {
     try {
@@ -106,19 +117,55 @@ function readCallbackQuery(parsed: URL, method: 'GET' | 'POST'): CallbackQuery |
     if (found.length !== 1 || !found[0]) return null;
     values[key] = found[0];
   }
+  if (!values.msg_signature!.trim() || !/^[0-9a-fA-F]{1,128}$/.test(values.msg_signature!)) return null;
+  if (!/^\d{1,16}$/.test(values.timestamp!)) return null;
+  if (!/^\S{1,128}$/.test(values.nonce!)) return null;
+  if (values.echostr !== undefined) {
+    if (!/^\S+$/.test(values.echostr) || Buffer.byteLength(values.echostr, 'utf-8') > MAX_WECOM_CALLBACK_RESPONSE_BODY_BYTES) {
+      return null;
+    }
+  }
   return values as unknown as CallbackQuery;
 }
 
-async function readCallbackBody(req: IncomingMessage): Promise<{ ok: true; rawBody: string } | { ok: false }> {
-  const chunks: Buffer[] = [];
-  let total = 0;
-  for await (const chunk of req) {
-    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-    total += buf.byteLength;
-    if (total > MAX_WECOM_CALLBACK_RAW_BODY_BYTES) return { ok: false };
-    chunks.push(buf);
-  }
-  return { ok: true, rawBody: Buffer.concat(chunks).toString('utf-8') };
+type BodyReadResult = { ok: true; rawBody: string } | { ok: false; cause: 'oversize' | 'aborted' | 'error' };
+
+function readCallbackBody(req: IncomingMessage, signal: AbortSignal): Promise<BodyReadResult> {
+  return new Promise((resolve) => {
+    const chunks: Buffer[] = [];
+    let total = 0;
+    let done = false;
+    const cleanup = () => {
+      req.off('data', onData);
+      req.off('end', onEnd);
+      req.off('error', onError);
+      signal.removeEventListener('abort', onAbort);
+      req.pause();
+    };
+    const finish = (result: BodyReadResult) => {
+      if (done) return;
+      done = true;
+      cleanup();
+      resolve(result);
+    };
+    const onData = (chunk: Buffer | string) => {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      total += buf.byteLength;
+      if (total > MAX_WECOM_CALLBACK_RAW_BODY_BYTES) {
+        finish({ ok: false, cause: 'oversize' });
+        return;
+      }
+      chunks.push(buf);
+    };
+    const onEnd = () => finish({ ok: true, rawBody: Buffer.concat(chunks).toString('utf-8') });
+    const onError = () => finish({ ok: false, cause: 'error' });
+    const onAbort = () => finish({ ok: false, cause: 'aborted' });
+    if (signal.aborted) { onAbort(); return; }
+    signal.addEventListener('abort', onAbort, { once: true });
+    req.on('data', onData);
+    req.once('end', onEnd);
+    req.once('error', onError);
+  });
 }
 
 function validateHostResponse(msg: Record<string, unknown>): { status: number; contentType: string; body: string } {
@@ -126,15 +173,14 @@ function validateHostResponse(msg: Record<string, unknown>): { status: number; c
   const rawContentType = msg.content_type;
   const rawBody = msg.body;
   const statusOk = typeof rawStatus === 'number' && Number.isInteger(rawStatus) && ALLOWED_STATUSES.has(rawStatus);
-  const contentType = typeof rawContentType === 'string' && rawContentType !== ''
-    ? rawContentType : TEXT_CONTENT_TYPE;
-  const contentTypeOk = ALLOWED_CONTENT_TYPES.has(contentType);
-  const body = typeof rawBody === 'string' ? rawBody : '';
-  const bodyOk = Buffer.byteLength(body, 'utf-8') <= MAX_WECOM_CALLBACK_RESPONSE_BODY_BYTES;
+  const contentType = rawContentType === undefined ? TEXT_CONTENT_TYPE : rawContentType;
+  const contentTypeOk = typeof contentType === 'string' && ALLOWED_CONTENT_TYPES.has(contentType);
+  const bodyOk = typeof rawBody === 'string'
+    && Buffer.byteLength(rawBody, 'utf-8') <= MAX_WECOM_CALLBACK_RESPONSE_BODY_BYTES;
   if (!statusOk || !contentTypeOk || !bodyOk) {
     return { status: 502, contentType: TEXT_CONTENT_TYPE, body: 'wecom_callback_bad_response' };
   }
-  return { status: rawStatus as number, contentType, body };
+  return { status: rawStatus as number, contentType, body: rawBody as string };
 }
 
 export class WeComCallbackTunnel {
@@ -163,21 +209,74 @@ export class WeComCallbackTunnel {
 
   async handle(req: IncomingMessage, res: ServerResponse): Promise<number> {
     const reqStartMs = this.runtime.nowMs();
-    const pre = this.checkPreBody(req, res);
-    if (typeof pre === 'number') return pre;
-    let bodyResult: { ok: true; rawBody: string } | { ok: false };
+    const lifecycle = this.createLifecycle(req, res, reqStartMs);
     try {
-      bodyResult = pre.method === 'POST' ? await readCallbackBody(req) : { ok: true, rawBody: '' };
-    } catch {
-      return 400;
+      const pre = this.checkPreBody(req, res);
+      if (typeof pre === 'number') return pre;
+      const bodyResult = pre.method === 'POST'
+        ? await readCallbackBody(req, lifecycle.signal)
+        : { ok: true as const, rawBody: '' };
+      if (lifecycle.reason !== 'none') return this.settleAborted(res, lifecycle);
+      if (!bodyResult.ok) {
+        if (bodyResult.cause === 'oversize') {
+          this.runtime.metrics.inc('wecom_callback_err');
+          return sendError(res, 413, 'wecom_callback_body_too_large');
+        }
+        return sendError(res, 400, 'invalid_wecom_callback_body');
+      }
+      const admission = this.checkForward(res, pre, pre.method === 'POST' ? bodyResult.rawBody : undefined, reqStartMs, lifecycle);
+      if (typeof admission === 'number') return admission;
+      return await this.forward(res, admission, lifecycle);
+    } finally {
+      lifecycle.cleanup();
     }
-    if (!bodyResult.ok) {
-      this.runtime.metrics.inc('wecom_callback_err');
-      return sendError(res, 413, 'wecom_callback_body_too_large');
+  }
+
+  private createLifecycle(req: IncomingMessage, res: ServerResponse, reqStartMs: number): RequestLifecycle {
+    const runtime = this.runtime;
+    const controller = new AbortController();
+    const listeners: Array<(reason: LifecycleReason) => void> = [];
+    let reason: LifecycleReason = 'none';
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const remainingMs = Math.floor(this.timeoutMs - (runtime.nowMs() - reqStartMs));
+    const onShutdown = () => lifecycle.abort('shutdown');
+    const onReqClose = () => { if (!req.complete) lifecycle.abort('client_close'); };
+    const onResClose = () => { if (!res.writableEnded) lifecycle.abort('client_close'); };
+    const lifecycle: RequestLifecycle = {
+      get signal() { return controller.signal; },
+      get reason() { return reason; },
+      remainingMs,
+      onAbort(listener) { listeners.push(listener); },
+      abort(next) {
+        if (reason !== 'none' || controller.signal.aborted) return;
+        reason = next;
+        if (next === 'timeout') runtime.metrics.inc('wecom_callback_timeout');
+        controller.abort();
+        for (const listener of listeners) listener(next);
+      },
+      cleanup() {
+        if (timer !== undefined) { clearTimeout(timer); timer = undefined; }
+        runtime.shutdownController.signal.removeEventListener('abort', onShutdown);
+        req.off('close', onReqClose);
+        res.off('close', onResClose);
+        listeners.length = 0;
+      },
+    };
+    if (this.runtime.draining || this.runtime.shutdownController.signal.aborted) {
+      lifecycle.abort('shutdown');
+      return lifecycle;
     }
-    const admission = this.checkForward(res, pre, pre.method === 'POST' ? bodyResult.rawBody : undefined, reqStartMs);
-    if (typeof admission === 'number') return admission;
-    return await this.forward(req, res, admission);
+    timer = setTimeout(() => lifecycle.abort('timeout'), Math.max(1, remainingMs));
+    this.runtime.shutdownController.signal.addEventListener('abort', onShutdown, { once: true });
+    req.once('close', onReqClose);
+    res.once('close', onResClose);
+    return lifecycle;
+  }
+
+  private settleAborted(res: ServerResponse, lifecycle: RequestLifecycle): number {
+    if (lifecycle.reason === 'shutdown' || this.runtime.draining) return sendError(res, 503, 'relay_draining');
+    if (lifecycle.reason === 'timeout') return sendError(res, 504, 'wecom_callback_timeout');
+    return 0;
   }
 
   private checkPreBody(req: IncomingMessage, res: ServerResponse): PreBodyAdmission | number {
@@ -205,7 +304,11 @@ export class WeComCallbackTunnel {
     pre: PreBodyAdmission,
     rawBody: string | undefined,
     reqStartMs: number,
+    lifecycle: RequestLifecycle,
   ): ForwardAdmission | number {
+    if (this.runtime.draining || this.runtime.shutdownController.signal.aborted) {
+      return sendError(res, 503, 'relay_draining');
+    }
     if (this.pending.size >= MAX_PENDING_CALLBACKS) {
       this.runtime.metrics.inc('wecom_callback_err');
       return sendError(res, 503, 'callback_capacity_exceeded');
@@ -217,8 +320,8 @@ export class WeComCallbackTunnel {
     }
     const remainingMs = Math.floor(this.timeoutMs - (this.runtime.nowMs() - reqStartMs));
     if (remainingMs < 1) {
-      this.runtime.metrics.inc('wecom_callback_timeout');
-      return sendError(res, 504, 'wecom_callback_timeout');
+      lifecycle.abort('timeout');
+      return this.settleAborted(res, lifecycle);
     }
     return { ...pre, rawBody, remainingMs, hostWs };
   }
@@ -240,7 +343,7 @@ export class WeComCallbackTunnel {
     };
   }
 
-  private forward(req: IncomingMessage, res: ServerResponse, admission: ForwardAdmission): Promise<number> {
+  private forward(res: ServerResponse, admission: ForwardAdmission, lifecycle: RequestLifecycle): Promise<number> {
     return new Promise<number>((resolve) => {
       const hostId = this.hostId!;
       const callbackId = randomUUID();
@@ -251,32 +354,23 @@ export class WeComCallbackTunnel {
       settle = (status, contentType, body, extraHeaders) => {
         if (done) return;
         done = true;
-        clearTimeout(timer);
-        this.runtime.shutdownController.signal.removeEventListener('abort', onShutdown);
-        req.off('close', onReqClose);
-        res.off('close', onResClose);
+        lifecycle.cleanup();
         if (this.pending.get(callbackId)?.hostWs === admission.hostWs) this.pending.delete(callbackId);
         if (status > 0) sendRaw(res, status, contentType, body, extraHeaders);
         this.runtime.notifyDrainWaiters();
         resolve(status);
       };
-      const onShutdown = () => settle(503, JSON_CONTENT_TYPE, drainBody);
-      const onReqClose = () => { if (!req.complete) settle(0, '', ''); };
-      const onResClose = () => { if (!res.writableEnded) settle(0, '', ''); };
-      const timer = setTimeout(() => {
-        this.runtime.metrics.inc('wecom_callback_timeout');
-        settle(504, JSON_CONTENT_TYPE, timeoutBody);
-      }, admission.remainingMs);
-      const entry: PendingCallback = { hostId, hostWs: admission.hostWs, settle };
-      this.pending.set(callbackId, entry);
-      if (this.runtime.shutdownController.signal.aborted) {
-        onShutdown();
-        return;
-      }
-      this.runtime.shutdownController.signal.addEventListener('abort', onShutdown, { once: true });
-      req.once('close', onReqClose);
-      res.once('close', onResClose);
-      sendFrame(admission.hostWs, this.buildRequestFrame(callbackId, admission));
+      lifecycle.onAbort((reason) => {
+        if (reason === 'timeout') settle(504, JSON_CONTENT_TYPE, timeoutBody);
+        else if (reason === 'shutdown') settle(503, JSON_CONTENT_TYPE, drainBody);
+        else settle(0, '', '');
+      });
+      this.pending.set(callbackId, { hostId, hostWs: admission.hostWs, settle });
+      if (this.runtime.draining || this.runtime.shutdownController.signal.aborted) lifecycle.abort('shutdown');
+      if (lifecycle.reason === 'timeout') settle(504, JSON_CONTENT_TYPE, timeoutBody);
+      else if (lifecycle.reason === 'shutdown') settle(503, JSON_CONTENT_TYPE, drainBody);
+      else if (lifecycle.reason === 'client_close') settle(0, '', '');
+      else sendFrame(admission.hostWs, this.buildRequestFrame(callbackId, admission));
     });
   }
 
