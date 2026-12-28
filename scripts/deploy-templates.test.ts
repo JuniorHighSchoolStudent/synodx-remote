@@ -793,22 +793,25 @@ describe('AC-S5-03 deploy templates', () => {
           return spawnSync(process.execPath, ['-e', extractedScript, envFile], { encoding: 'utf8' });
         };
 
-        // Pending, double-quoted empty, single-quoted empty, missing, and placeholder secrets fail closed.
-        expect(
-          runValidator('RELAY_HOST_SECRET= # pending\nRELAY_WS_URL=wss://relay.example.com/ws\n').status,
-        ).not.toBe(0);
-        expect(
-          runValidator('RELAY_HOST_SECRET=""\nRELAY_WS_URL=wss://relay.example.com/ws\n').status,
-        ).not.toBe(0);
-        expect(
-          runValidator("RELAY_HOST_SECRET=''\nRELAY_WS_URL=wss://relay.example.com/ws\n").status,
-        ).not.toBe(0);
-        expect(runValidator('RELAY_WS_URL=wss://relay.synodx.internal/ws\n').status).not.toBe(0);
-        expect(
-          runValidator(
-            'RELAY_HOST_SECRET=replace-with-strong-random-host-secret\nRELAY_WS_URL=wss://relay.synodx.internal/ws\n',
-          ).status,
-        ).not.toBe(0);
+        // Comment-only, double-quoted empty, single-quoted empty, missing, and placeholder
+        // secrets fail closed on RELAY_HOST_SECRET with a valid non-placeholder endpoint.
+        for (const content of [
+          'RELAY_HOST_SECRET= # pending\nRELAY_WS_URL=wss://relay.synodx.internal/ws\n',
+          'RELAY_HOST_SECRET=""\nRELAY_WS_URL=wss://relay.synodx.internal/ws\n',
+          "RELAY_HOST_SECRET=''\nRELAY_WS_URL=wss://relay.synodx.internal/ws\n",
+          'RELAY_WS_URL=wss://relay.synodx.internal/ws\n',
+          'RELAY_HOST_SECRET=replace-with-strong-random-host-secret\nRELAY_WS_URL=wss://relay.synodx.internal/ws\n',
+        ]) {
+          const res = runValidator(content);
+          expect(res.status).toBe(1);
+          expect(res.stderr).toContain('RELAY_HOST_SECRET');
+        }
+        // Valid secret with an invalid/placeholder endpoint fails closed on RELAY_WS_URL.
+        const badEndpoint = runValidator(
+          'RELAY_HOST_SECRET=prod_valid_secret_value_0123456789\nRELAY_WS_URL=wss://relay.example.com/ws\n',
+        );
+        expect(badEndpoint.status).toBe(1);
+        expect(badEndpoint.stderr).toContain('RELAY_WS_URL');
         // Valid non-placeholder secret and endpoint pass (endpoint avoids the "example" placeholder pattern).
         expect(
           runValidator(
