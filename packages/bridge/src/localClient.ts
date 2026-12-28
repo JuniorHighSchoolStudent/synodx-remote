@@ -4,6 +4,9 @@ import {
   extractPositiveResolvedHelpIds,
   fetchAggregatedMobileFeed,
   validateProjectScopeForResolved,
+  verifyInboxScopeProvenance,
+  verifyMobileFeedScopeProvenance,
+  verifyTurnsScopeProvenance,
   type AdapterFetchJson,
 } from './mobileFeedAdapter.js';
 
@@ -35,6 +38,11 @@ export interface LoopbackClientOptions {
   hostId?: string;
   getLatestCursor?: () => string;
   supplementaryInboxTimeoutMs?: number;
+}
+
+export interface ExecuteRpcOptions {
+  signal?: AbortSignal;
+  requiredProjectScope?: string;
 }
 
 const DEFAULT_SUPPLEMENTARY_INBOX_TIMEOUT_MS = 1500;
@@ -85,6 +93,18 @@ export async function fetchJsonResponse(
   return { status: response.status, body };
 }
 
+/** Verifies upstream response scope provenance for scoped read routes on restricted devices. */
+export function verifyScopedReadProvenance(
+  routePath: string,
+  body: unknown,
+  requiredProjectScope: string,
+): boolean {
+  if (routePath === '/api/v1/mobile/feed') return verifyMobileFeedScopeProvenance(body, requiredProjectScope);
+  if (routePath === '/api/v1/turns') return verifyTurnsScopeProvenance(body, requiredProjectScope);
+  if (routePath === '/api/v1/inbox') return verifyInboxScopeProvenance(body, requiredProjectScope);
+  return true;
+}
+
 export class LoopbackSynodxClient {
   private readonly baseUrl: URL;
   private readonly fetchImpl: typeof fetch;
@@ -111,7 +131,7 @@ export class LoopbackSynodxClient {
   async executeRpc(
     req: RpcRequestEnvelope,
     deviceToken: string,
-    options?: { signal?: AbortSignal },
+    options?: ExecuteRpcOptions,
   ): Promise<RpcResponseEnvelope> {
     const aborted = (): RpcResponseEnvelope => ({
       schema: RPC_SCHEMA, kind: 'res', req_id: req.req_id, status: 502, body: { error: 'rpc_aborted' },
@@ -123,14 +143,15 @@ export class LoopbackSynodxClient {
     } catch {
       return { schema: RPC_SCHEMA, kind: 'res', req_id: req.req_id, status: 403, body: { error: 'rpc_path_not_allowed' } };
     }
+    const requiredScope = options?.requiredProjectScope?.trim() || undefined;
     const headers: Record<string, string> = {
       Authorization: `Bearer ${deviceToken}`,
       Accept: 'application/json',
     };
     try {
       const result = req.method === 'GET' && safePath === '/api/v1/mobile/feed'
-        ? await this.executeMobileFeed(req, deviceToken, headers, options?.signal)
-        : await this.executeDirect(req, safePath, headers, options?.signal);
+        ? await this.executeMobileFeed(req, deviceToken, headers, options?.signal, requiredScope)
+        : await this.executeDirect(req, safePath, headers, options?.signal, requiredScope);
       if (options?.signal?.aborted) return aborted();
       return { schema: RPC_SCHEMA, kind: 'res', req_id: req.req_id, status: result.status, body: result.body };
     } catch (err) {
@@ -160,13 +181,20 @@ export class LoopbackSynodxClient {
     safePath: string,
     headers: Record<string, string>,
     signal?: AbortSignal,
+    requiredScope?: string,
   ): Promise<JsonFetchResult> {
     const init: RequestInit = { method: req.method, headers, redirect: 'error', signal };
     if (req.method === 'POST') {
       headers['Content-Type'] = 'application/json';
       init.body = JSON.stringify(req.body ?? {});
     }
-    return fetchJsonResponse(this.buildTarget(safePath, req.query), init, this.fetchImpl);
+    const result = await fetchJsonResponse(this.buildTarget(safePath, req.query), init, this.fetchImpl);
+    if (req.method === 'GET' && requiredScope && result.status === 200) {
+      if (!verifyScopedReadProvenance(safePath, result.body, requiredScope)) {
+        return { status: 403, body: { error: 'project_scope_forbidden' } };
+      }
+    }
+    return result;
   }
 
   private async executeMobileFeed(
@@ -174,6 +202,7 @@ export class LoopbackSynodxClient {
     deviceToken: string,
     headers: Record<string, string>,
     signal?: AbortSignal,
+    requiredScope?: string,
   ): Promise<JsonFetchResult> {
     const upstream = await fetchJsonResponse(
       this.buildTarget('/api/v1/mobile/feed', req.query),
@@ -185,11 +214,16 @@ export class LoopbackSynodxClient {
       const { resolved_help_ids: _ignored, ...rest } = upstream.body;
       cleanBody = rest;
     }
+    if (upstream.status === 200 && requiredScope) {
+      if (!verifyMobileFeedScopeProvenance(cleanBody, requiredScope)) {
+        return { status: 403, body: { error: 'project_scope_forbidden' } };
+      }
+    }
     const parsedExpectedRevision = parseExpectedFeedRevision(req.query?.expected_revision);
     const expectedFeedRevision = parsedExpectedRevision === 'invalid' ? -1 : parsedExpectedRevision;
     if (upstream.status === 200 && isValidNativeFeedBody(cleanBody, expectedFeedRevision)) {
       try {
-        return await this.attachResolvedHelpIds(req, headers, signal, cleanBody);
+        return await this.attachResolvedHelpIds(req, headers, signal, cleanBody, requiredScope);
       } catch {
         return { status: 200, body: cleanBody };
       }
@@ -201,6 +235,7 @@ export class LoopbackSynodxClient {
       projectId: typeof req.query?.project === 'string' ? req.query.project : '',
       latestCursor: this.getLatestCursor?.() ?? '',
       expectedFeedRevision,
+      requiredProjectScope: requiredScope,
     });
   }
 
@@ -240,6 +275,7 @@ export class LoopbackSynodxClient {
     headers: Record<string, string>,
     signal: AbortSignal | undefined,
     feedBody: Record<string, unknown>,
+    requiredScope?: string,
   ): Promise<JsonFetchResult> {
     const query = typeof req.query?.project === 'string' ? { project: req.query.project } : undefined;
     const inbox = await this.fetchSupplementaryInbox(
@@ -249,6 +285,9 @@ export class LoopbackSynodxClient {
     );
     if (!inbox || inbox.status !== 200 || !isRecord(inbox.body)) return { status: 200, body: feedBody };
     const inboxBody = inbox.body;
+    if (requiredScope && !verifyInboxScopeProvenance(inboxBody, requiredScope)) {
+      return { status: 200, body: feedBody };
+    }
     const feedRevision = feedBody.inbox_revision;
     if (!isPositiveSafeInt(inboxBody.inbox_revision) || inboxBody.inbox_revision !== feedRevision) {
       return { status: 200, body: feedBody };

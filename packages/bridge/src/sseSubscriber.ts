@@ -13,6 +13,10 @@ function isServerCursor(value: string): boolean {
   return SERVER_CURSOR_RE.test(value) && !value.startsWith('telemetry:');
 }
 
+export interface SseEventMeta {
+  scopeProjectId?: string;
+}
+
 export interface LoopbackSseSubscriberOptions {
   localSynodxUrl: string;
   authToken?: string;
@@ -27,6 +31,7 @@ export interface LoopbackSseSubscriberOptions {
   onEvent: (
     event: Omit<RpcEventEnvelope, 'schema' | 'kind'>,
     notifySummary?: NotifySummary,
+    meta?: SseEventMeta,
   ) => Promise<void> | void;
   onDeviceRevoked?: (deviceId: string) => void | Promise<void>;
   onAuthError?: (status: number) => void;
@@ -44,6 +49,14 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 function nonEmptyString(value: unknown): string {
   return typeof value === 'string' && value.trim() ? value : '';
+}
+
+function extractSafeEventProjectId(
+  data: Record<string, unknown>,
+  payload: Record<string, unknown>,
+): string | undefined {
+  const rawProject = payload.project_id ?? data.project_id ?? payload.project ?? data.project;
+  return isSafeProjectScopeId(rawProject) ? rawProject.trim() : undefined;
 }
 
 /** Accepts only positive safe-integer numbers (>0) or strictly positive base-10 integer strings. */
@@ -73,9 +86,7 @@ function readJsonObject(text: string): Record<string, unknown> | null {
 export class SseFrameParser {
   private lineBuffer = '';
   private current = { id: '', event: '', data: [] as string[], bytes: 0 };
-  // True while an unterminated line exceeded maxEventBytes, until its '\n' arrives.
   private discardingLine = false;
-  // True for the entire oversized event, until a genuine empty line separator arrives.
   private discardingEvent = false;
 
   constructor(private readonly maxEventBytes: number) {}
@@ -83,7 +94,6 @@ export class SseFrameParser {
   push(chunk: string): SseFrame[] {
     const frames: SseFrame[] = [];
     while (chunk.length > 0) {
-      // Handle discarding BEFORE appending anything to lineBuffer: O(1) / 0 retained bytes.
       if (this.discardingLine) {
         const nl = chunk.indexOf('\n');
         if (nl === -1) return frames;
@@ -92,8 +102,6 @@ export class SseFrameParser {
         chunk = chunk.slice(nl + 1);
         continue;
       }
-      // SSE comment lines (first char ':') are ignored regardless of size. Discard through
-      // '\n' in O(1) memory without touching discardingEvent, current bytes, or the in-progress event.
       if ((this.lineBuffer.length === 0 && chunk[0] === ':') || this.lineBuffer.startsWith(':')) {
         const nl = chunk.indexOf('\n');
         this.lineBuffer = '';
@@ -106,7 +114,6 @@ export class SseFrameParser {
       }
       const nl = chunk.indexOf('\n');
       const combined = this.lineBuffer + (nl === -1 ? chunk : chunk.slice(0, nl + 1));
-      // Hold back a trailing '\r' so a CRLF split across chunks is not measured prematurely.
       let line = nl === -1 ? combined : combined.slice(0, -1);
       if (line.endsWith('\r')) line = line.slice(0, -1);
       if (utf8Bytes(line) + (nl === -1 ? 0 : 1) > this.maxEventBytes) {
@@ -117,7 +124,6 @@ export class SseFrameParser {
           this.discardingLine = true;
           return frames;
         }
-        // The '\n' at nl already terminated the oversized line; discardingEvent stays true.
         chunk = chunk.slice(nl + 1);
         continue;
       }
@@ -161,12 +167,10 @@ export class SseFrameParser {
   }
 
   flush(): SseFrame | null {
-    // An unterminated skipped comment discards only its own buffered bytes; the pending event survives.
     if (this.discardingLine) {
       this.discardingLine = false;
       this.lineBuffer = '';
     }
-    // An oversized event suppresses the whole event, even at end-of-stream.
     if (this.discardingEvent) {
       this.resetCurrentEvent();
       this.discardingEvent = false;
@@ -405,8 +409,14 @@ export class LoopbackSseSubscriber {
     const stateRevision = rawRevision === '' || rawRevision == null ? '' : String(rawRevision);
     const rawCursor = frame.id || nonEmptyString(data.cursor_id);
     const rawPayload = isRecord(data.payload) ? data.payload : {};
+    const eventProjectId = extractSafeEventProjectId(data, rawPayload);
+    if (eventProjectId && this.options.projectId && eventProjectId !== this.options.projectId) {
+      if (isServerCursor(rawCursor)) this.lastProcessedCursor = rawCursor;
+      return;
+    }
+    const meta = eventProjectId ? { scopeProjectId: eventProjectId } : undefined;
     if (eventType === 'telemetry_updated') {
-      await this.handleTelemetry(rawCursor, stateRevision);
+      await this.handleTelemetry(rawCursor, stateRevision, meta);
       return;
     }
     if (eventType === 'device_revoked') {
@@ -415,20 +425,27 @@ export class LoopbackSseSubscriber {
       await this.emitEvent(
         { cursor_id: rawCursor, event_type: eventType, state_revision: stateRevision, payload: {} },
         rawCursor,
+        undefined,
+        meta,
       );
       return;
     }
     const notifySummary = eventType === 'help_request_opened' || eventType === 'turn_awaiting_approval'
-      ? this.takeNotifySummary(eventType, data, rawPayload)
+      ? this.takeNotifySummary(eventType, data, rawPayload, eventProjectId)
       : undefined;
     await this.emitEvent(
       { cursor_id: rawCursor, event_type: eventType, state_revision: stateRevision, payload: {} },
       rawCursor,
       notifySummary,
+      meta,
     );
   }
 
-  private async handleTelemetry(rawCursor: string, stateRevision: string): Promise<void> {
+  private async handleTelemetry(
+    rawCursor: string,
+    stateRevision: string,
+    meta?: SseEventMeta,
+  ): Promise<void> {
     const throttle = this.options.telemetryThrottleMs ?? 1000;
     const now = Date.now();
     if (now - this.lastTelemetryEmitAt < throttle) return;
@@ -437,14 +454,21 @@ export class LoopbackSseSubscriber {
     await this.emitEvent(
       { cursor_id: cursorId, event_type: 'telemetry_updated', state_revision: stateRevision, payload: {} },
       rawCursor,
+      undefined,
+      meta,
     );
   }
 
   private async handleResync(frame: SseFrame): Promise<void> {
     const cursorId = frame.id || this.getLatestCursor() || 'resync';
+    const meta = isSafeProjectScopeId(this.options.projectId)
+      ? { scopeProjectId: this.options.projectId.trim() }
+      : undefined;
     await this.emitEvent(
       { cursor_id: cursorId, event_type: 'resync_required', state_revision: '', payload: {} },
       frame.id,
+      undefined,
+      meta,
     );
   }
 
@@ -452,11 +476,10 @@ export class LoopbackSseSubscriber {
     eventType: string,
     data: Record<string, unknown>,
     payload: Record<string, unknown>,
+    eventProjectId?: string,
   ): NotifySummary | undefined {
-    const rawProject = payload.project_id ?? data.project_id ?? payload.project ?? data.project;
-    const eventProjectId = isSafeProjectScopeId(rawProject) ? rawProject.trim() : undefined;
-    if (eventProjectId && this.options.projectId && eventProjectId !== this.options.projectId) return undefined;
-    const scopeProjectId = eventProjectId;
+    const scopeProjectId = eventProjectId ?? extractSafeEventProjectId(data, payload);
+    if (scopeProjectId && this.options.projectId && scopeProjectId !== this.options.projectId) return undefined;
     const rawTarget = payload.target_id ?? payload.help_id ?? payload.turn_id ?? data.target_id;
     const targetId = nonEmptyString(rawTarget).trim();
     const dedupeKey = JSON.stringify([eventType, scopeProjectId ?? null, targetId]);
@@ -475,7 +498,7 @@ export class LoopbackSseSubscriber {
     const rawSummary = payload.summary ?? payload.question ?? payload.prompt ?? data.summary;
     return sanitizeNotifySummary({
       severity: 'action_required',
-      project_id: eventProjectId ?? 'unknown-project',
+      project_id: scopeProjectId ?? 'unknown-project',
       title: nonEmptyString(rawTitle) || (eventType === 'help_request_opened' ? '待处理求助' : '待审批回合'),
       summary: nonEmptyString(rawSummary) || '请打开控制台查看详情',
       action_kind: eventType === 'help_request_opened' ? 'help_request' : 'turn_approval',
@@ -501,8 +524,9 @@ export class LoopbackSseSubscriber {
     event: Omit<RpcEventEnvelope, 'schema' | 'kind'>,
     commitCursor: string,
     notifySummary?: NotifySummary,
+    meta?: SseEventMeta,
   ): Promise<void> {
-    await this.options.onEvent(event, notifySummary);
+    await this.options.onEvent(event, notifySummary, meta);
     if (isServerCursor(commitCursor)) this.lastProcessedCursor = commitCursor;
   }
 }

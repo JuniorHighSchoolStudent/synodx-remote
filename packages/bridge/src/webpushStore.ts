@@ -2,7 +2,13 @@ import { randomBytes, randomUUID } from 'node:crypto';
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { generateVapidKeyPair, validateVapidConfig, type WebPushActiveSubscription } from '@synodx/notifier';
-import { fromBase64Url, type WebPushSubscriptionInput } from '@synodx/protocol';
+import {
+  fromBase64Url,
+  isProjectAllowed,
+  isSafeProjectScopeId,
+  type NotifySummary,
+  type WebPushSubscriptionInput,
+} from '@synodx/protocol';
 import {
   withStateLock,
   type AuthoritativeHostStateResult,
@@ -198,7 +204,25 @@ function isLiveOwner(
   const dev = state.devices[record.deviceId];
   if (!dev || dev.revoked) return false;
   if (dev.clientPublicKey !== record.clientPublicKey || dev.keyEpoch !== record.keyEpoch) return false;
-  return record.keyEpoch > (revokedEpochs.get(record.deviceId) ?? 0);
+  const maxPurgedEpoch = Math.max(
+    revokedEpochs.get(record.deviceId) ?? 0,
+    state.pendingWebPushPurges?.[record.deviceId] ?? 0,
+  );
+  return record.keyEpoch > maxPurgedEpoch;
+}
+
+function isDeviceAllowedForSummary(
+  record: WebPushSubscriptionRecord,
+  state: HostBridgeState,
+  summary?: NotifySummary,
+): boolean {
+  const dev = state.devices[record.deviceId];
+  if (!dev) return false;
+  if (dev.allowedProjects === undefined) return true;
+  const scopeProjectId = isSafeProjectScopeId(summary?.scope_project_id)
+    ? summary.scope_project_id.trim()
+    : undefined;
+  return scopeProjectId !== undefined && isProjectAllowed(scopeProjectId, dev.allowedProjects);
 }
 
 function toActiveSubscription(record: WebPushSubscriptionRecord): WebPushActiveSubscription {
@@ -271,7 +295,6 @@ export class WebPushSubscriptionCoordinator {
     );
     const ownBudget = Math.max(0, this.maxPerDevice - protectedOwnCount);
     if (own.length > ownBudget) {
-      // STALE records sort first so they are evicted before live records.
       const sorted = [...own].sort(
         (a, b) => Number(isStale(b)) - Number(isStale(a)) || a.updatedAt - b.updatedAt,
       );
@@ -362,12 +385,19 @@ export class WebPushSubscriptionCoordinator {
     });
   }
 
-  async listActiveSubscriptions(readAuthState: ReadAuthStateFn): Promise<WebPushActiveSubscription[]> {
+  async listActiveSubscriptions(
+    readAuthState: ReadAuthStateFn,
+    summary?: NotifySummary,
+  ): Promise<WebPushActiveSubscription[]> {
     return this.runLocked(async () => {
       const auth = await readAuthState();
       if (!auth.ok) return [];
       return readSubscriptionsFile(this.filePath)
-        .filter((r) => isLiveOwner(r, auth.state, this.maxRevokedEpochByDevice))
+        .filter(
+          (r) =>
+            isLiveOwner(r, auth.state, this.maxRevokedEpochByDevice) &&
+            isDeviceAllowedForSummary(r, auth.state, summary),
+        )
         .map(toActiveSubscription);
     });
   }
@@ -384,6 +414,25 @@ export class WebPushSubscriptionCoordinator {
       if (pruned > 0) this.persist(next, assertLockOwned);
       return { reconciled: true, pruned };
     });
+  }
+
+  async reconcilePendingPurges(
+    store: Pick<HostBridgeStore, 'clearPendingWebPushPurgeAsync'>,
+    readAuthState: ReadAuthStateFn,
+  ): Promise<{ purged: number; cleared: number }> {
+    const auth = await readAuthState();
+    if (!auth.ok) return { purged: 0, cleared: 0 };
+    const pending = auth.state.pendingWebPushPurges ?? {};
+    let purged = 0;
+    let cleared = 0;
+    for (const [deviceId, upToEpoch] of Object.entries(pending)) {
+      this.recordRevocation(deviceId, upToEpoch);
+      purged += await this.removeSubscriptionsUpToEpoch(deviceId, upToEpoch);
+      if (await store.clearPendingWebPushPurgeAsync(deviceId, upToEpoch)) {
+        cleared += 1;
+      }
+    }
+    return { purged, cleared };
   }
 
   recordRevocation(deviceId: string, revokedKeyEpoch: number): void {
@@ -416,7 +465,8 @@ export class WebPushSubscriptionCoordinator {
 }
 
 export interface RevokeDeviceAndCleanupWebPushParams {
-  store: Pick<HostBridgeStore, 'revokeDeviceWithEpochAsync'>;
+  store: Pick<HostBridgeStore, 'revokeDeviceWithEpochAsync'> &
+    Partial<Pick<HostBridgeStore, 'clearPendingWebPushPurgeAsync'>>;
   deviceId: string;
   coordinator?: WebPushSubscriptionCoordinator;
   stateDir: string;
@@ -442,6 +492,7 @@ export async function revokeDeviceAndCleanupWebPush(
   try {
     coordinator.recordRevocation(deviceId, revokedKeyEpoch);
     await coordinator.removeSubscriptionsUpToEpoch(deviceId, revokedKeyEpoch);
+    await store.clearPendingWebPushPurgeAsync?.(deviceId, revokedKeyEpoch).catch(() => undefined);
     return { revoked, revokedKeyEpoch, webpushCleanupOk: true, webpushCleanupPending: false };
   } catch {
     return { revoked, revokedKeyEpoch, webpushCleanupOk: false, webpushCleanupPending: true };

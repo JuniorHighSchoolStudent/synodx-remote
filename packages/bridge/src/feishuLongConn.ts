@@ -17,17 +17,22 @@ import {
   type FeishuPbFrame,
   type FeishuWsDataResponse,
 } from '@synodx/notifier';
-import { fromBase64Url, RPC_SCHEMA, type RpcRequestEnvelope, type RpcResponseEnvelope } from '@synodx/protocol';
+import { isProjectAllowed, RPC_SCHEMA, type RpcRequestEnvelope, type RpcResponseEnvelope } from '@synodx/protocol';
 import { WebSocket } from 'ws';
-import type { HostBridgeState, PairedRemoteDevice } from './hostStore.js';
+import {
+  AuthoritativeHostStateMonitor,
+  cloneBridgeState,
+  effectiveHostKeyEpoch,
+  validateBridgeState,
+  validateStateTransition,
+  type HostBridgeState,
+} from './hostStore.js';
 import type { LoopbackSynodxClient } from './localClient.js';
 
 export const DEFAULT_CALLBACK_DEADLINE_MS = 2200;
 export const MAX_CALLBACK_DEADLINE_MS = 2500;
 
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);
-const DEVICE_ID_RE = /^[A-Za-z0-9._-]{1,64}$/;
-const VALID_ROLES = new Set(['owner', 'operator', 'viewer']);
 const DEFAULT_MAX_FRAME_BYTES = 262_144;
 const MIN_SETTLED_MESSAGE_TTL_MS = 60_000;
 const MAX_SETTLED_MESSAGES = 512;
@@ -53,6 +58,7 @@ export interface FeishuLongConnClientOptions {
   maxBackoffMs?: number;
   fetchFn?: typeof fetch;
   nowMs?: () => number;
+  stateMonitor?: AuthoritativeHostStateMonitor;
   readAuthoritativeState?: () => Promise<HostBridgeState | null>;
 }
 
@@ -70,14 +76,6 @@ interface CallbackLifecycle {
 
 type AuthorizedCallback = Extract<ReturnType<typeof parseFeishuCardCallback>, { ok: true }>;
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return !!value && typeof value === 'object' && !Array.isArray(value);
-}
-
-function nonEmptyString(value: unknown): value is string {
-  return typeof value === 'string' && value.trim().length > 0;
-}
-
 function parseHeaderInt(frame: FeishuPbFrame, key: string, fallback: number): number {
   const raw = getFeishuHeader(frame, key);
   if (raw === undefined || !/^\d+$/.test(raw)) return fallback;
@@ -85,80 +83,7 @@ function parseHeaderInt(frame: FeishuPbFrame, key: string, fallback: number): nu
   return Number.isSafeInteger(value) ? value : fallback;
 }
 
-function decodeKeyMaterial(value: unknown, exactBytes?: number): void {
-  if (typeof value !== 'string' || value.length === 0 || !/^[A-Za-z0-9_-]+$/.test(value)) {
-    throw new Error('state_corrupt');
-  }
-  let bytes: Uint8Array;
-  try {
-    bytes = fromBase64Url(value);
-  } catch {
-    throw new Error('state_corrupt');
-  }
-  if (exactBytes === undefined ? bytes.byteLength < 32 : bytes.byteLength !== exactBytes) {
-    throw new Error('state_corrupt');
-  }
-}
-
-/** Mirrors hostStore.ts:377-437 so pre-S2 state (absent revision) stays compatible. */
-function validateAuthoritativeState(raw: unknown): HostBridgeState {
-  if (!isRecord(raw) || raw.schema !== 'synodx-bridge-state/1') throw new Error('state_corrupt');
-  if (!nonEmptyString(raw.hostId)) throw new Error('state_corrupt');
-  const kp = raw.hostKeyPair;
-  if (!isRecord(kp)) throw new Error('state_corrupt');
-  decodeKeyMaterial(kp.publicKey, 32);
-  decodeKeyMaterial(kp.privateKeyPkcs8);
-  if (!isRecord(raw.devices)) throw new Error('state_corrupt');
-  let revision = 0;
-  if (raw.revision !== undefined) {
-    if (typeof raw.revision !== 'number' || !Number.isSafeInteger(raw.revision) || raw.revision < 0) {
-      throw new Error('state_corrupt');
-    }
-    revision = raw.revision;
-  }
-  const devices: Record<string, PairedRemoteDevice> = {};
-  for (const [key, value] of Object.entries(raw.devices)) {
-    if (!isRecord(value)) throw new Error('state_corrupt');
-    if (
-      value.deviceId !== key ||
-      typeof value.deviceId !== 'string' ||
-      !DEVICE_ID_RE.test(value.deviceId) ||
-      typeof value.role !== 'string' ||
-      !VALID_ROLES.has(value.role) ||
-      typeof value.deviceToken !== 'string' ||
-      value.deviceToken.length === 0 ||
-      typeof value.clientPublicKey !== 'string' ||
-      typeof value.keyEpoch !== 'number' ||
-      !Number.isSafeInteger(value.keyEpoch) ||
-      value.keyEpoch < 1 ||
-      typeof value.revoked !== 'boolean' ||
-      typeof value.pairedAt !== 'number' ||
-      !Number.isFinite(value.pairedAt) ||
-      value.pairedAt < 0
-    ) {
-      throw new Error('state_corrupt');
-    }
-    decodeKeyMaterial(value.clientPublicKey, 32);
-    devices[key] = {
-      deviceId: value.deviceId,
-      deviceToken: value.deviceToken,
-      clientPublicKey: value.clientPublicKey,
-      role: value.role as PairedRemoteDevice['role'],
-      keyEpoch: value.keyEpoch,
-      revoked: value.revoked,
-      pairedAt: value.pairedAt,
-    };
-  }
-  return {
-    schema: 'synodx-bridge-state/1',
-    hostId: raw.hostId,
-    hostKeyPair: { publicKey: kp.publicKey as string, privateKeyPkcs8: kp.privateKeyPkcs8 as string },
-    devices,
-    revision,
-  };
-}
-
-/** Non-blocking authoritative disk read via fs/promises; never blocks the callback deadline timer. */
+/** Non-blocking authoritative disk read via fs/promises using the canonical hostStore validator. */
 export async function readAuthoritativeBridgeStateAsync(
   stateFilePath: string,
 ): Promise<HostBridgeState | null> {
@@ -180,7 +105,7 @@ export async function readAuthoritativeBridgeStateAsync(
   } catch {
     throw new Error('state_corrupt');
   }
-  return validateAuthoritativeState(parsed);
+  return validateBridgeState(parsed);
 }
 
 function assertAllowedWsUrl(rawUrl: string, allowLoopbackPlainWs: boolean): URL {
@@ -205,7 +130,8 @@ export class FeishuLongConnClient {
   private readonly maxFrameBytes: number;
   private readonly assembler: FeishuChunkAssembler;
   private readonly deduper: BoundedEventDeduper;
-  private readonly readAuthoritativeState: () => Promise<HostBridgeState | null>;
+  private readonly stateMonitor: AuthoritativeHostStateMonitor;
+  private customHighWaterState: HostBridgeState | null = null;
   private readonly pendingLifecycles = new Map<string, CallbackLifecycle>();
   private readonly settledMessageIds = new Map<string, number>();
   private readonly activePromises = new Set<Promise<void>>();
@@ -233,8 +159,38 @@ export class FeishuLongConnClient {
         : DEFAULT_MAX_FRAME_BYTES;
     this.assembler = new FeishuChunkAssembler({ maxAssembledBytes: this.maxFrameBytes });
     this.deduper = new BoundedEventDeduper({ maxInFlight: options.maxInFlight });
-    this.readAuthoritativeState =
-      options.readAuthoritativeState ?? (() => readAuthoritativeBridgeStateAsync(options.stateFilePath));
+    this.stateMonitor =
+      options.stateMonitor ??
+      new AuthoritativeHostStateMonitor({
+        stateFilePath: options.stateFilePath,
+        expectedHostId: options.hostId,
+        initialHostPublicKey: options.hostPublicKey,
+      });
+  }
+
+  private async readVerifiedAuthoritativeState(): Promise<HostBridgeState | null> {
+    if (this.options.readAuthoritativeState) {
+      const candidate = await this.options.readAuthoritativeState();
+      if (!candidate) return null;
+      const validated = validateBridgeState(candidate);
+      if (validated.hostId !== this.options.hostId) return null;
+      if (this.customHighWaterState === null) {
+        if (
+          effectiveHostKeyEpoch(validated) === 1 &&
+          validated.hostKeyPair.publicKey !== this.options.hostPublicKey
+        ) {
+          return null;
+        }
+        if (!validateStateTransition(validated, validated).ok) return null;
+        this.customHighWaterState = cloneBridgeState(validated);
+        return cloneBridgeState(validated);
+      }
+      if (!validateStateTransition(this.customHighWaterState, validated).ok) return null;
+      this.customHighWaterState = cloneBridgeState(validated);
+      return cloneBridgeState(validated);
+    }
+    const auth = await this.stateMonitor.read();
+    return auth.ok ? auth.state : null;
   }
 
   start(): void {
@@ -432,7 +388,6 @@ export class FeishuLongConnClient {
 
   private sendOutcomeToast(lifecycle: CallbackLifecycle, toast: FeishuCardActionToast): void {
     if (this.stopped || this.ws?.readyState !== WebSocket.OPEN) return;
-    // Official Feishu WS SDK expects HTTP-style code: 200 for handled callbacks.
     const response: FeishuWsDataResponse = { code: 200, data: { toast } };
     const bizRtMs = Math.max(0, this.nowMs() - lifecycle.firstReceivedAtMs);
     this.sendBinary(buildFeishuDataResponseFrame(lifecycle.firstFrame, response, bizRtMs));
@@ -636,7 +591,7 @@ export class FeishuLongConnClient {
   ): Promise<void> {
     let diskState: HostBridgeState | null;
     try {
-      diskState = await this.readAuthoritativeState();
+      diskState = await this.readVerifiedAuthoritativeState();
     } catch {
       this.failWithToast(lifecycle, key, cb.eventId, attemptId, '状态不可用，请重试');
       return;
@@ -645,11 +600,7 @@ export class FeishuLongConnClient {
       if (!lifecycle.settled) this.settleTimeout(lifecycle, key);
       return;
     }
-    if (
-      !diskState ||
-      diskState.hostId !== this.options.hostId ||
-      diskState.hostKeyPair.publicKey !== this.options.hostPublicKey
-    ) {
+    if (!diskState) {
       this.failWithToast(lifecycle, key, cb.eventId, attemptId, '状态不可用，请重试');
       return;
     }
@@ -660,6 +611,16 @@ export class FeishuLongConnClient {
         status: 403,
         code: 'device_revoked_or_unauthorized',
         toast: buildFeishuCardActionToast('error', '设备已吊销或无审批权限').toast,
+      };
+      this.commitOutcome(lifecycle, key, cb.eventId, attemptId, outcome);
+      return;
+    }
+    if (!isProjectAllowed(cb.projectId, device.allowedProjects)) {
+      const outcome: FeishuActionOutcome = {
+        ok: false,
+        status: 403,
+        code: 'project_scope_forbidden',
+        toast: buildFeishuCardActionToast('error', '无该项目的审批权限').toast,
       };
       this.commitOutcome(lifecycle, key, cb.eventId, attemptId, outcome);
       return;

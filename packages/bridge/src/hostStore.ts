@@ -11,18 +11,22 @@ import {
   writeFileSync,
   writeSync,
 } from 'node:fs';
-import { randomBytes } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import path from 'node:path';
 import {
+  assertUsableX25519PublicKey,
   channelWatermarkKey,
   fromBase64Url,
   generateX25519KeyPair,
+  normalizeAllowedProjects,
   type DeviceRole,
   type ExportedX25519KeyPair,
+  type RevokeChannelReason,
 } from '@synodx/protocol';
 
 const DEVICE_ID_RE = /^[A-Za-z0-9._-]{1,64}$/;
 const VALID_ROLES = new Set<DeviceRole>(['viewer', 'operator', 'owner']);
+const VALID_REVOKE_REASONS = new Set<RevokeChannelReason>(['channel_revoked', 'key_rotation_required']);
 
 let bridgeStateReadHook: (() => void) | undefined;
 
@@ -39,14 +43,27 @@ export interface PairedRemoteDevice {
   keyEpoch: number;
   revoked: boolean;
   pairedAt: number;
+  allowedProjects?: string[];
+}
+
+export type PairedDeviceRecord = PairedRemoteDevice;
+
+export interface PendingChannelReset {
+  reason: RevokeChannelReason;
+  upToKeyEpoch: number;
+  resetId: string;
+  createdAt: number;
 }
 
 export interface HostBridgeState {
   schema: 'synodx-bridge-state/1';
   hostId: string;
   hostKeyPair: ExportedX25519KeyPair;
+  hostKeyEpoch?: number;
   devices: Record<string, PairedRemoteDevice>;
   revision?: number;
+  pendingChannelResets?: Record<string, PendingChannelReset>;
+  pendingWebPushPurges?: Record<string, number>;
 }
 
 export interface StateLockOptions {
@@ -68,6 +85,7 @@ export interface PairContext {
   hostId: string;
   hostPublicKey: string;
   hostPrivateKeyPkcs8: string;
+  hostKeyEpoch: number;
   nextKeyEpoch: number;
   revision: number;
 }
@@ -77,6 +95,7 @@ export interface RegisterDeviceParams {
   deviceToken: string;
   clientPublicKey: string;
   role: DeviceRole;
+  allowedProjects?: string[];
 }
 
 export interface CommitPairedDeviceParams {
@@ -86,8 +105,81 @@ export interface CommitPairedDeviceParams {
   clientPublicKey: string;
   role: DeviceRole;
   expectedKeyEpoch: number;
+  allowedProjects?: string[];
   lockOptions?: StateLockOptions;
 }
+
+export interface HostRotationDraft {
+  prevState: HostBridgeState;
+  nextState: HostBridgeState;
+  previousHostKeyPair: ExportedX25519KeyPair;
+  rotatedDevices: PairedRemoteDevice[];
+  revokedDevices: PairedRemoteDevice[];
+}
+
+export interface RotateHostKeyOptions {
+  revokeAllDevices?: boolean;
+  nextHostKeyPair?: ExportedX25519KeyPair;
+  beforeCommit?: (draft: HostRotationDraft) => Promise<void> | void;
+  lockOptions?: StateLockOptions;
+}
+
+export interface RotateHostKeyResult {
+  hostId: string;
+  previousHostKeyPair: ExportedX25519KeyPair;
+  previousHostKeyEpoch: number;
+  hostKeyPair: ExportedX25519KeyPair;
+  hostKeyEpoch: number;
+  revision: number;
+  revokedAll: boolean;
+  rotatedDevices: PairedRemoteDevice[];
+  revokedDevices: PairedRemoteDevice[];
+  pendingChannelResets: Record<string, PendingChannelReset>;
+  pendingWebPushPurges: Record<string, number>;
+}
+
+export interface DeviceRotationDraft {
+  prevState: HostBridgeState;
+  nextState: HostBridgeState;
+  prevDevice: PairedRemoteDevice;
+  nextDevice: PairedRemoteDevice;
+  mode: 'epoch_advance' | 'client_key_replace';
+}
+
+export interface RotateDeviceKeyOptions {
+  clientPublicKey?: string;
+  deviceToken?: string;
+  beforeCommit?: (draft: DeviceRotationDraft) => Promise<void> | void;
+  lockOptions?: StateLockOptions;
+}
+
+export interface RotateDeviceKeyResult {
+  hostId: string;
+  mode: 'epoch_advance' | 'client_key_replace';
+  device: PairedRemoteDevice;
+  previousKeyEpoch: number;
+  hostKeyEpoch: number;
+  revision: number;
+  pendingReset: PendingChannelReset;
+}
+
+export interface UpdateDeviceAccessParams {
+  role?: DeviceRole;
+  allowedProjects?: string[];
+  clearAllowedProjects?: boolean;
+  deviceToken?: string;
+}
+
+export interface UpdateDeviceAccessResult {
+  device: PairedRemoteDevice;
+  revision: number;
+  changed: boolean;
+}
+
+export type ClearChannelResetMatcher =
+  | string
+  | number
+  | { resetId?: string; supersededByKeyEpoch?: number };
 
 export interface ChannelWatermark {
   sendSeq: number;
@@ -111,6 +203,72 @@ interface LockInspection {
   parsed: Record<string, unknown> | null;
   age: number;
   isStale: boolean;
+}
+
+export type StateTransitionResult = { ok: true } | { ok: false; reason: string };
+
+export type AuthoritativeHostStateResult =
+  | { ok: true; state: HostBridgeState }
+  | {
+      ok: false;
+      reason: 'missing' | 'corrupt' | 'unreadable' | 'host_mismatch' | 'invalid_transition';
+      detail?: string;
+    };
+
+export interface AuthoritativeHostStateMonitorOptions {
+  stateFilePath: string;
+  expectedHostId: string;
+  initialState?: HostBridgeState;
+  initialHostPublicKey?: string;
+}
+
+export function checkedIncrement(value: number, errorCode = 'state_counter_overflow'): number {
+  if (!Number.isSafeInteger(value) || value < 0 || value >= Number.MAX_SAFE_INTEGER - 1) {
+    throw new Error(errorCode);
+  }
+  return value + 1;
+}
+
+export function effectiveHostKeyEpoch(state: Pick<HostBridgeState, 'hostKeyEpoch'>): number {
+  return state.hostKeyEpoch ?? 1;
+}
+
+export function effectiveRevision(state: Pick<HostBridgeState, 'revision'>): number {
+  return state.revision ?? 0;
+}
+
+function isBoundedSafeInt(value: number, min: number): boolean {
+  return Number.isSafeInteger(value) && value >= min && value < Number.MAX_SAFE_INTEGER;
+}
+
+function cloneDevice(device: PairedRemoteDevice): PairedRemoteDevice {
+  return {
+    ...device,
+    ...(device.allowedProjects !== undefined ? { allowedProjects: [...device.allowedProjects] } : {}),
+  };
+}
+
+export function cloneBridgeState(state: HostBridgeState): HostBridgeState {
+  const devices: Record<string, PairedRemoteDevice> = {};
+  for (const [k, v] of Object.entries(state.devices)) devices[k] = cloneDevice(v);
+  const pendingChannelResets: Record<string, PendingChannelReset> = {};
+  if (state.pendingChannelResets) {
+    for (const [k, v] of Object.entries(state.pendingChannelResets)) pendingChannelResets[k] = { ...v };
+  }
+  const pendingWebPushPurges: Record<string, number> = {};
+  if (state.pendingWebPushPurges) {
+    for (const [k, v] of Object.entries(state.pendingWebPushPurges)) pendingWebPushPurges[k] = v;
+  }
+  return {
+    schema: 'synodx-bridge-state/1',
+    hostId: state.hostId,
+    hostKeyPair: { ...state.hostKeyPair },
+    ...(state.hostKeyEpoch !== undefined ? { hostKeyEpoch: state.hostKeyEpoch } : {}),
+    devices,
+    ...(state.revision !== undefined ? { revision: state.revision } : {}),
+    ...(Object.keys(pendingChannelResets).length > 0 ? { pendingChannelResets } : {}),
+    ...(Object.keys(pendingWebPushPurges).length > 0 ? { pendingWebPushPurges } : {}),
+  };
 }
 
 function defaultIsProcessAlive(pid: number): boolean {
@@ -359,6 +517,10 @@ function normalizeHostId(value?: string): string | undefined {
   return trimmed.length > 0 ? trimmed : undefined;
 }
 
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return !!value && typeof value === 'object' && !Array.isArray(value);
+}
+
 function decodeKeyMaterial(value: unknown, exactBytes?: number): void {
   if (typeof value !== 'string' || value.length === 0 || !/^[A-Za-z0-9_-]+$/.test(value)) {
     throw new Error('state_corrupt');
@@ -374,66 +536,271 @@ function decodeKeyMaterial(value: unknown, exactBytes?: number): void {
   }
 }
 
-function validateBridgeState(raw: unknown): HostBridgeState {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error('state_corrupt');
-  const obj = raw as Record<string, unknown>;
-  if (obj.schema !== 'synodx-bridge-state/1') throw new Error('state_corrupt');
-  if (typeof obj.hostId !== 'string' || obj.hostId.length === 0) throw new Error('state_corrupt');
-  const kp = obj.hostKeyPair;
-  if (!kp || typeof kp !== 'object' || Array.isArray(kp)) throw new Error('state_corrupt');
-  const kpObj = kp as Record<string, unknown>;
-  decodeKeyMaterial(kpObj.publicKey, 32);
-  decodeKeyMaterial(kpObj.privateKeyPkcs8);
-  if (!obj.devices || typeof obj.devices !== 'object' || Array.isArray(obj.devices)) {
+function parseDeviceEntry(key: string, value: unknown): PairedRemoteDevice {
+  if (!isPlainRecord(value)) throw new Error('state_corrupt');
+  if (
+    typeof value.deviceId !== 'string' ||
+    value.deviceId !== key ||
+    !DEVICE_ID_RE.test(value.deviceId) ||
+    !VALID_ROLES.has(value.role as DeviceRole) ||
+    typeof value.deviceToken !== 'string' ||
+    value.deviceToken.length === 0 ||
+    typeof value.clientPublicKey !== 'string' ||
+    typeof value.keyEpoch !== 'number' ||
+    !isBoundedSafeInt(value.keyEpoch, 1) ||
+    typeof value.revoked !== 'boolean' ||
+    typeof value.pairedAt !== 'number' ||
+    !Number.isFinite(value.pairedAt) ||
+    value.pairedAt < 0
+  ) {
     throw new Error('state_corrupt');
   }
-  let revision = 0;
-  if (obj.revision !== undefined) {
-    if (typeof obj.revision !== 'number' || !Number.isSafeInteger(obj.revision) || obj.revision < 0) {
+  decodeKeyMaterial(value.clientPublicKey, 32);
+  let allowedProjects: string[] | undefined;
+  if (value.allowedProjects !== undefined) {
+    try {
+      allowedProjects = normalizeAllowedProjects(value.allowedProjects);
+    } catch {
       throw new Error('state_corrupt');
     }
-    revision = obj.revision;
   }
-  const devices: Record<string, PairedRemoteDevice> = {};
-  for (const [key, value] of Object.entries(obj.devices as Record<string, unknown>)) {
-    if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('state_corrupt');
-    const entry = value as Record<string, unknown>;
+  return {
+    deviceId: value.deviceId,
+    deviceToken: value.deviceToken,
+    clientPublicKey: value.clientPublicKey,
+    role: value.role as DeviceRole,
+    keyEpoch: value.keyEpoch,
+    revoked: value.revoked,
+    pairedAt: value.pairedAt,
+    ...(allowedProjects !== undefined ? { allowedProjects } : {}),
+  };
+}
+
+function parsePendingChannelResets(raw: unknown): Record<string, PendingChannelReset> | undefined {
+  if (raw === undefined) return undefined;
+  if (!isPlainRecord(raw)) throw new Error('state_corrupt');
+  const resets: Record<string, PendingChannelReset> = {};
+  for (const [key, value] of Object.entries(raw)) {
+    if (!DEVICE_ID_RE.test(key) || !isPlainRecord(value)) throw new Error('state_corrupt');
     if (
-      typeof entry.deviceId !== 'string' ||
-      entry.deviceId !== key ||
-      !DEVICE_ID_RE.test(entry.deviceId) ||
-      !VALID_ROLES.has(entry.role as DeviceRole) ||
-      typeof entry.deviceToken !== 'string' ||
-      entry.deviceToken.length === 0 ||
-      typeof entry.clientPublicKey !== 'string' ||
-      typeof entry.keyEpoch !== 'number' ||
-      !Number.isSafeInteger(entry.keyEpoch) ||
-      entry.keyEpoch < 1 ||
-      typeof entry.revoked !== 'boolean' ||
-      typeof entry.pairedAt !== 'number' ||
-      !Number.isFinite(entry.pairedAt) ||
-      entry.pairedAt < 0
+      !VALID_REVOKE_REASONS.has(value.reason as RevokeChannelReason) ||
+      typeof value.upToKeyEpoch !== 'number' ||
+      !isBoundedSafeInt(value.upToKeyEpoch, 1) ||
+      typeof value.resetId !== 'string' ||
+      value.resetId.trim().length === 0 ||
+      typeof value.createdAt !== 'number' ||
+      !Number.isFinite(value.createdAt) ||
+      value.createdAt < 0
     ) {
       throw new Error('state_corrupt');
     }
-    decodeKeyMaterial(entry.clientPublicKey, 32);
-    devices[key] = {
-      deviceId: entry.deviceId,
-      deviceToken: entry.deviceToken,
-      clientPublicKey: entry.clientPublicKey,
-      role: entry.role as DeviceRole,
-      keyEpoch: entry.keyEpoch,
-      revoked: entry.revoked,
-      pairedAt: entry.pairedAt,
+    resets[key] = {
+      reason: value.reason as RevokeChannelReason,
+      upToKeyEpoch: value.upToKeyEpoch,
+      resetId: value.resetId,
+      createdAt: value.createdAt,
     };
   }
+  return Object.keys(resets).length > 0 ? resets : undefined;
+}
+
+function parsePendingWebPushPurges(raw: unknown): Record<string, number> | undefined {
+  if (raw === undefined) return undefined;
+  if (!isPlainRecord(raw)) throw new Error('state_corrupt');
+  const purges: Record<string, number> = {};
+  for (const [key, value] of Object.entries(raw)) {
+    if (!DEVICE_ID_RE.test(key) || typeof value !== 'number' || !isBoundedSafeInt(value, 1)) {
+      throw new Error('state_corrupt');
+    }
+    purges[key] = value;
+  }
+  return Object.keys(purges).length > 0 ? purges : undefined;
+}
+
+export function validateBridgeState(raw: unknown): HostBridgeState {
+  if (!isPlainRecord(raw) || raw.schema !== 'synodx-bridge-state/1') throw new Error('state_corrupt');
+  if (typeof raw.hostId !== 'string' || raw.hostId.length === 0) throw new Error('state_corrupt');
+  if (!isPlainRecord(raw.hostKeyPair)) throw new Error('state_corrupt');
+  decodeKeyMaterial(raw.hostKeyPair.publicKey, 32);
+  decodeKeyMaterial(raw.hostKeyPair.privateKeyPkcs8);
+  let hostKeyEpoch = 1;
+  if (raw.hostKeyEpoch !== undefined) {
+    if (typeof raw.hostKeyEpoch !== 'number' || !isBoundedSafeInt(raw.hostKeyEpoch, 1)) {
+      throw new Error('state_corrupt');
+    }
+    hostKeyEpoch = raw.hostKeyEpoch;
+  }
+  if (!isPlainRecord(raw.devices)) throw new Error('state_corrupt');
+  let revision = 0;
+  if (raw.revision !== undefined) {
+    if (typeof raw.revision !== 'number' || !isBoundedSafeInt(raw.revision, 0)) {
+      throw new Error('state_corrupt');
+    }
+    revision = raw.revision;
+  }
+  const devices: Record<string, PairedRemoteDevice> = {};
+  for (const [key, value] of Object.entries(raw.devices)) {
+    devices[key] = parseDeviceEntry(key, value);
+  }
+  const pendingChannelResets = parsePendingChannelResets(raw.pendingChannelResets);
+  const pendingWebPushPurges = parsePendingWebPushPurges(raw.pendingWebPushPurges);
   return {
     schema: 'synodx-bridge-state/1',
-    hostId: obj.hostId,
-    hostKeyPair: { publicKey: kpObj.publicKey as string, privateKeyPkcs8: kpObj.privateKeyPkcs8 as string },
+    hostId: raw.hostId,
+    hostKeyPair: {
+      publicKey: raw.hostKeyPair.publicKey as string,
+      privateKeyPkcs8: raw.hostKeyPair.privateKeyPkcs8 as string,
+    },
+    hostKeyEpoch,
     devices,
     revision,
+    ...(pendingChannelResets ? { pendingChannelResets } : {}),
+    ...(pendingWebPushPurges ? { pendingWebPushPurges } : {}),
   };
+}
+
+function sameStringArray(a?: readonly string[], b?: readonly string[]): boolean {
+  if (a === undefined && b === undefined) return true;
+  if (!a || !b || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+function samePendingResets(
+  a?: Record<string, PendingChannelReset>,
+  b?: Record<string, PendingChannelReset>,
+): boolean {
+  const keysA = Object.keys(a ?? {});
+  const keysB = Object.keys(b ?? {});
+  if (keysA.length !== keysB.length) return false;
+  for (const k of keysA) {
+    const va = a?.[k];
+    const vb = b?.[k];
+    if (!va || !vb) return false;
+    if (
+      va.reason !== vb.reason ||
+      va.upToKeyEpoch !== vb.upToKeyEpoch ||
+      va.resetId !== vb.resetId ||
+      va.createdAt !== vb.createdAt
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function samePendingPurges(a?: Record<string, number>, b?: Record<string, number>): boolean {
+  const keysA = Object.keys(a ?? {});
+  const keysB = Object.keys(b ?? {});
+  if (keysA.length !== keysB.length) return false;
+  for (const k of keysA) {
+    if (a?.[k] !== b?.[k]) return false;
+  }
+  return true;
+}
+
+function sameDeviceRecord(a: PairedRemoteDevice, b: PairedRemoteDevice): boolean {
+  return (
+    a.deviceId === b.deviceId &&
+    a.deviceToken === b.deviceToken &&
+    a.clientPublicKey === b.clientPublicKey &&
+    a.role === b.role &&
+    a.keyEpoch === b.keyEpoch &&
+    a.revoked === b.revoked &&
+    a.pairedAt === b.pairedAt &&
+    sameStringArray(a.allowedProjects, b.allowedProjects)
+  );
+}
+
+function areStatesCanonicallyEqual(prev: HostBridgeState, next: HostBridgeState): boolean {
+  if (
+    prev.hostId !== next.hostId ||
+    effectiveHostKeyEpoch(prev) !== effectiveHostKeyEpoch(next) ||
+    prev.hostKeyPair.publicKey !== next.hostKeyPair.publicKey ||
+    prev.hostKeyPair.privateKeyPkcs8 !== next.hostKeyPair.privateKeyPkcs8
+  ) {
+    return false;
+  }
+  const prevKeys = Object.keys(prev.devices);
+  const nextKeys = Object.keys(next.devices);
+  if (prevKeys.length !== nextKeys.length) return false;
+  for (const key of prevKeys) {
+    const a = prev.devices[key];
+    const b = next.devices[key];
+    if (!a || !b || !sameDeviceRecord(a, b)) return false;
+  }
+  return (
+    samePendingResets(prev.pendingChannelResets, next.pendingChannelResets) &&
+    samePendingPurges(prev.pendingWebPushPurges, next.pendingWebPushPurges)
+  );
+}
+
+function checkStateSafeIntegerBounds(state: HostBridgeState): boolean {
+  if (!isBoundedSafeInt(effectiveHostKeyEpoch(state), 1)) return false;
+  if (!isBoundedSafeInt(effectiveRevision(state), 0)) return false;
+  for (const dev of Object.values(state.devices)) {
+    if (!isBoundedSafeInt(dev.keyEpoch, 1)) return false;
+  }
+  for (const reset of Object.values(state.pendingChannelResets ?? {})) {
+    if (!isBoundedSafeInt(reset.upToKeyEpoch, 1)) return false;
+  }
+  for (const epoch of Object.values(state.pendingWebPushPurges ?? {})) {
+    if (!isBoundedSafeInt(epoch, 1)) return false;
+  }
+  return true;
+}
+
+/** Enforces all 6 canonical state-transition invariants from S7 plan §2.3. */
+export function validateStateTransition(
+  prev: HostBridgeState,
+  next: HostBridgeState,
+): StateTransitionResult {
+  if (next.hostId !== prev.hostId) return { ok: false, reason: 'host_id_changed' };
+  if (!checkStateSafeIntegerBounds(prev) || !checkStateSafeIntegerBounds(next)) {
+    return { ok: false, reason: 'unsafe_integer_bound' };
+  }
+  const prevHostEpoch = effectiveHostKeyEpoch(prev);
+  const nextHostEpoch = effectiveHostKeyEpoch(next);
+  const prevRev = effectiveRevision(prev);
+  const nextRev = effectiveRevision(next);
+  if (nextHostEpoch < prevHostEpoch || nextRev < prevRev) {
+    return { ok: false, reason: 'epoch_or_revision_regressed' };
+  }
+  if (nextRev === prevRev && !areStatesCanonicallyEqual(prev, next)) {
+    return { ok: false, reason: 'equal_revision_state_mutated' };
+  }
+  if (nextHostEpoch === prevHostEpoch) {
+    if (
+      next.hostKeyPair.publicKey !== prev.hostKeyPair.publicKey ||
+      next.hostKeyPair.privateKeyPkcs8 !== prev.hostKeyPair.privateKeyPkcs8
+    ) {
+      return { ok: false, reason: 'host_key_changed_without_epoch_bump' };
+    }
+  } else {
+    if (next.hostKeyPair.publicKey === prev.hostKeyPair.publicKey) {
+      return { ok: false, reason: 'host_rotation_key_unchanged' };
+    }
+    if (nextRev <= prevRev) return { ok: false, reason: 'host_rotation_revision_unchanged' };
+  }
+  for (const [deviceId, prevDev] of Object.entries(prev.devices)) {
+    const nextDev = next.devices[deviceId];
+    if (!nextDev) return { ok: false, reason: 'device_deleted' };
+    if (nextDev.keyEpoch < prevDev.keyEpoch) return { ok: false, reason: 'device_epoch_regressed' };
+    if (nextHostEpoch > prevHostEpoch && !nextDev.revoked && nextDev.keyEpoch <= prevDev.keyEpoch) {
+      return { ok: false, reason: 'host_rotation_active_device_epoch_not_bumped' };
+    }
+    if (nextDev.keyEpoch === prevDev.keyEpoch) {
+      if (nextDev.clientPublicKey !== prevDev.clientPublicKey) {
+        return { ok: false, reason: 'device_key_changed_without_epoch_bump' };
+      }
+      if (prevDev.revoked && !nextDev.revoked) {
+        return { ok: false, reason: 'device_unrevoked_without_epoch_bump' };
+      }
+    }
+  }
+  return { ok: true };
 }
 
 /** Reads state and its stat signature from the exact same open file descriptor. */
@@ -464,9 +831,86 @@ export function readBridgeStateWithSig(filePath: string): { state: HostBridgeSta
   return result;
 }
 
-export type AuthoritativeHostStateResult =
-  | { ok: true; state: HostBridgeState }
-  | { ok: false; reason: 'missing' | 'corrupt' | 'unreadable' | 'host_mismatch' };
+/** Single live high-water-mark reader shared across bridge, WebPush, Feishu, and WeCom. */
+export class AuthoritativeHostStateMonitor {
+  private readonly stateFilePath: string;
+  private readonly expectedHostId: string;
+  private readonly initialHostPublicKey?: string;
+  private highWaterState: HostBridgeState | null;
+
+  constructor(options: AuthoritativeHostStateMonitorOptions) {
+    this.stateFilePath = options.stateFilePath;
+    this.expectedHostId = options.expectedHostId;
+    this.initialHostPublicKey = options.initialHostPublicKey;
+    this.highWaterState = options.initialState ? cloneBridgeState(options.initialState) : null;
+  }
+
+  get currentHighWaterState(): HostBridgeState | null {
+    return this.highWaterState ? cloneBridgeState(this.highWaterState) : null;
+  }
+
+  private evaluateParsedState(raw: string): AuthoritativeHostStateResult {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      return { ok: false, reason: 'corrupt' };
+    }
+    let state: HostBridgeState;
+    try {
+      state = validateBridgeState(parsed);
+    } catch {
+      return { ok: false, reason: 'corrupt' };
+    }
+    if (state.hostId !== this.expectedHostId) return { ok: false, reason: 'host_mismatch' };
+    if (this.highWaterState === null) {
+      if (
+        this.initialHostPublicKey &&
+        effectiveHostKeyEpoch(state) === 1 &&
+        state.hostKeyPair.publicKey !== this.initialHostPublicKey
+      ) {
+        return { ok: false, reason: 'host_mismatch' };
+      }
+      const selfCheck = validateStateTransition(state, state);
+      if (!selfCheck.ok) return { ok: false, reason: 'invalid_transition', detail: selfCheck.reason };
+      this.highWaterState = cloneBridgeState(state);
+      return { ok: true, state: cloneBridgeState(state) };
+    }
+    const transition = validateStateTransition(this.highWaterState, state);
+    if (!transition.ok) {
+      return { ok: false, reason: 'invalid_transition', detail: transition.reason };
+    }
+    this.highWaterState = cloneBridgeState(state);
+    return { ok: true, state: cloneBridgeState(state) };
+  }
+
+  readSync(): AuthoritativeHostStateResult {
+    let fd: number;
+    try {
+      fd = openSync(this.stateFilePath, 'r');
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') return { ok: false, reason: 'missing' };
+      return { ok: false, reason: 'unreadable' };
+    }
+    let raw: string;
+    try {
+      raw = readFileSync(fd, 'utf-8');
+    } catch {
+      return { ok: false, reason: 'unreadable' };
+    } finally {
+      closeSync(fd);
+    }
+    bridgeStateReadHook?.();
+    return this.evaluateParsedState(raw);
+  }
+
+  async read(): Promise<AuthoritativeHostStateResult> {
+    // Yield once so async callers never starve timers, then perform a single-turn
+    // synchronous open/read/close so Windows atomic renameSync never collides with an open fd.
+    await Promise.resolve();
+    return this.readSync();
+  }
+}
 
 /** Fresh authoritative disk read; never returns in-memory cached state. */
 export async function readAuthoritativeHostState(
@@ -522,50 +966,166 @@ function writeJsonAtomic(filePath: string, value: unknown, assertLockOwned: () =
   const tmp = `${filePath}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`;
   writeFileSync(tmp, JSON.stringify(value, null, 2) + '\n', { encoding: 'utf-8', mode: 0o600 });
   assertLockOwned();
-  renameSync(tmp, filePath);
+  let lastErr: unknown;
+  for (let attempt = 0; attempt < 8; attempt += 1) {
+    try {
+      renameSync(tmp, filePath);
+      return;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      lastErr = err;
+      if ((code === 'EPERM' || code === 'EBUSY') && attempt < 7) {
+        sleepSync(5);
+        assertLockOwned();
+        continue;
+      }
+      safeUnlink(tmp);
+      throw err;
+    }
+  }
+  safeUnlink(tmp);
+  throw lastErr;
+}
+
+function buildNextHostState(
+  prev: HostBridgeState,
+  patch: {
+    hostKeyPair?: ExportedX25519KeyPair;
+    hostKeyEpoch?: number;
+    devices?: Record<string, PairedRemoteDevice>;
+    pendingChannelResets?: Record<string, PendingChannelReset>;
+    pendingWebPushPurges?: Record<string, number>;
+  },
+): HostBridgeState {
+  const nextResets = patch.pendingChannelResets ?? prev.pendingChannelResets;
+  const nextPurges = patch.pendingWebPushPurges ?? prev.pendingWebPushPurges;
+  const candidate: HostBridgeState = {
+    schema: 'synodx-bridge-state/1',
+    hostId: prev.hostId,
+    hostKeyPair: patch.hostKeyPair ? { ...patch.hostKeyPair } : { ...prev.hostKeyPair },
+    hostKeyEpoch: patch.hostKeyEpoch ?? effectiveHostKeyEpoch(prev),
+    devices: patch.devices ?? prev.devices,
+    revision: checkedIncrement(effectiveRevision(prev)),
+    ...(nextResets && Object.keys(nextResets).length > 0 ? { pendingChannelResets: nextResets } : {}),
+    ...(nextPurges && Object.keys(nextPurges).length > 0 ? { pendingWebPushPurges: nextPurges } : {}),
+  };
+  const validated = validateBridgeState(candidate);
+  const transition = validateStateTransition(prev, validated);
+  if (!transition.ok) throw new Error(`invalid_state_transition:${transition.reason}`);
+  return validated;
 }
 
 function mergeRegisteredDevice(
   disk: HostBridgeState,
   params: RegisterDeviceParams,
 ): { next: HostBridgeState; record: PairedRemoteDevice } {
+  const allowedProjects = normalizeAllowedProjects(params.allowedProjects);
   const existing = disk.devices[params.deviceId];
+  const nextEpoch = existing ? checkedIncrement(existing.keyEpoch) : 1;
   const record: PairedRemoteDevice = {
     deviceId: params.deviceId,
     deviceToken: params.deviceToken,
     clientPublicKey: params.clientPublicKey,
     role: params.role,
-    keyEpoch: existing ? existing.keyEpoch + 1 : 1,
+    keyEpoch: nextEpoch,
     revoked: false,
     pairedAt: Math.floor(Date.now() / 1000),
+    ...(allowedProjects !== undefined ? { allowedProjects } : {}),
   };
-  return {
-    record,
-    next: {
-      schema: 'synodx-bridge-state/1',
-      hostId: disk.hostId,
-      hostKeyPair: { ...disk.hostKeyPair },
-      devices: { ...disk.devices, [params.deviceId]: record },
-      revision: (disk.revision ?? 0) + 1,
-    },
-  };
+  const pendingChannelResets = { ...(disk.pendingChannelResets ?? {}) };
+  const pendingWebPushPurges = { ...(disk.pendingWebPushPurges ?? {}) };
+  if (existing) {
+    // Re-pairing supersedes any stale channel reset from an older epoch.
+    const priorReset = pendingChannelResets[params.deviceId];
+    if (priorReset && priorReset.upToKeyEpoch < nextEpoch) {
+      delete pendingChannelResets[params.deviceId];
+    }
+    pendingWebPushPurges[params.deviceId] = Math.max(pendingWebPushPurges[params.deviceId] ?? 0, existing.keyEpoch);
+  }
+  const next = buildNextHostState(disk, {
+    devices: { ...disk.devices, [params.deviceId]: record },
+    pendingChannelResets,
+    pendingWebPushPurges,
+  });
+  return { record, next };
 }
 
 function mergeRevokedDevice(
   disk: HostBridgeState,
   deviceId: string,
-): { next: HostBridgeState; found: boolean } {
+): { next: HostBridgeState; found: boolean; revokedKeyEpoch?: number } {
   const existing = disk.devices[deviceId];
   if (!existing) return { next: disk, found: false };
+  const pendingChannelResets = { ...(disk.pendingChannelResets ?? {}) };
+  pendingChannelResets[deviceId] = {
+    reason: 'channel_revoked',
+    upToKeyEpoch: existing.keyEpoch,
+    resetId: randomUUID(),
+    createdAt: Date.now(),
+  };
+  const pendingWebPushPurges = { ...(disk.pendingWebPushPurges ?? {}) };
+  pendingWebPushPurges[deviceId] = Math.max(pendingWebPushPurges[deviceId] ?? 0, existing.keyEpoch);
+  const next = buildNextHostState(disk, {
+    devices: { ...disk.devices, [deviceId]: { ...existing, revoked: true } },
+    pendingChannelResets,
+    pendingWebPushPurges,
+  });
+  return { found: true, revokedKeyEpoch: existing.keyEpoch, next };
+}
+
+function computeHostRotationDraft(
+  disk: HostBridgeState,
+  nextHostKeyPair: ExportedX25519KeyPair,
+  revokeAllDevices: boolean,
+): HostRotationDraft {
+  const nextHostKeyEpoch = checkedIncrement(effectiveHostKeyEpoch(disk));
+  const nextDevices: Record<string, PairedRemoteDevice> = {};
+  const pendingChannelResets = { ...(disk.pendingChannelResets ?? {}) };
+  const pendingWebPushPurges = { ...(disk.pendingWebPushPurges ?? {}) };
+  const rotatedDevices: PairedRemoteDevice[] = [];
+  const revokedDevices: PairedRemoteDevice[] = [];
+  const nowMs = Date.now();
+  for (const [deviceId, prevDev] of Object.entries(disk.devices)) {
+    if (revokeAllDevices) {
+      const revokedDev: PairedRemoteDevice = { ...cloneDevice(prevDev), revoked: true };
+      nextDevices[deviceId] = revokedDev;
+      revokedDevices.push(cloneDevice(revokedDev));
+      pendingChannelResets[deviceId] = {
+        reason: 'channel_revoked',
+        upToKeyEpoch: prevDev.keyEpoch,
+        resetId: randomUUID(),
+        createdAt: nowMs,
+      };
+      pendingWebPushPurges[deviceId] = Math.max(pendingWebPushPurges[deviceId] ?? 0, prevDev.keyEpoch);
+    } else if (prevDev.revoked) {
+      nextDevices[deviceId] = cloneDevice(prevDev);
+    } else {
+      const bumpedEpoch = checkedIncrement(prevDev.keyEpoch);
+      const bumpedDev: PairedRemoteDevice = { ...cloneDevice(prevDev), keyEpoch: bumpedEpoch };
+      nextDevices[deviceId] = bumpedDev;
+      rotatedDevices.push(cloneDevice(bumpedDev));
+      pendingChannelResets[deviceId] = {
+        reason: 'key_rotation_required',
+        upToKeyEpoch: bumpedEpoch - 1,
+        resetId: randomUUID(),
+        createdAt: nowMs,
+      };
+      pendingWebPushPurges[deviceId] = Math.max(pendingWebPushPurges[deviceId] ?? 0, prevDev.keyEpoch);
+    }
+  }
+  const nextState = buildNextHostState(disk, {
+    hostKeyPair: nextHostKeyPair,
+    hostKeyEpoch: nextHostKeyEpoch,
+    devices: nextDevices,
+    pendingChannelResets,
+    pendingWebPushPurges,
+  });
   return {
-    found: true,
-    next: {
-      schema: 'synodx-bridge-state/1',
-      hostId: disk.hostId,
-      hostKeyPair: { ...disk.hostKeyPair },
-      devices: { ...disk.devices, [deviceId]: { ...existing, revoked: true } },
-      revision: (disk.revision ?? 0) + 1,
-    },
+    prevState: cloneBridgeState(disk),
+    nextState,
+    previousHostKeyPair: { ...disk.hostKeyPair },
+    rotatedDevices,
+    revokedDevices,
   };
 }
 
@@ -583,27 +1143,23 @@ function readBridgeSeqState(seqPath: string): BridgeSeqState | null {
   } catch {
     throw new Error('state_corrupt');
   }
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error('state_corrupt');
-  const obj = raw as Record<string, unknown>;
-  if (obj.schema !== 'synodx-bridge-seq/1') throw new Error('state_corrupt');
-  if (!obj.channels || typeof obj.channels !== 'object' || Array.isArray(obj.channels)) {
+  if (!isPlainRecord(raw) || raw.schema !== 'synodx-bridge-seq/1' || !isPlainRecord(raw.channels)) {
     throw new Error('state_corrupt');
   }
   const channels: Record<string, ChannelWatermark> = {};
-  for (const [key, value] of Object.entries(obj.channels as Record<string, unknown>)) {
-    if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('state_corrupt');
-    const entry = value as Record<string, unknown>;
+  for (const [key, value] of Object.entries(raw.channels)) {
+    if (!isPlainRecord(value)) throw new Error('state_corrupt');
     if (
-      typeof entry.sendSeq !== 'number' ||
-      !Number.isSafeInteger(entry.sendSeq) ||
-      entry.sendSeq < 0 ||
-      typeof entry.lastRecvSeq !== 'number' ||
-      !Number.isSafeInteger(entry.lastRecvSeq) ||
-      entry.lastRecvSeq < 0
+      typeof value.sendSeq !== 'number' ||
+      !Number.isSafeInteger(value.sendSeq) ||
+      value.sendSeq < 0 ||
+      typeof value.lastRecvSeq !== 'number' ||
+      !Number.isSafeInteger(value.lastRecvSeq) ||
+      value.lastRecvSeq < 0
     ) {
       throw new Error('state_corrupt');
     }
-    channels[key] = { sendSeq: entry.sendSeq, lastRecvSeq: entry.lastRecvSeq };
+    channels[key] = { sendSeq: value.sendSeq, lastRecvSeq: value.lastRecvSeq };
   }
   return { schema: 'synodx-bridge-seq/1', channels };
 }
@@ -666,6 +1222,7 @@ export class HostBridgeStore {
           schema: 'synodx-bridge-state/1',
           hostId: explicitHostId ?? fallbackHostId,
           hostKeyPair,
+          hostKeyEpoch: 1,
           devices: {},
           revision: 1,
         };
@@ -713,8 +1270,9 @@ export class HostBridgeStore {
         hostId: state.hostId,
         hostPublicKey: state.hostKeyPair.publicKey,
         hostPrivateKeyPkcs8: state.hostKeyPair.privateKeyPkcs8,
-        nextKeyEpoch: existingDevice ? existingDevice.keyEpoch + 1 : 1,
-        revision: state.revision ?? 0,
+        hostKeyEpoch: effectiveHostKeyEpoch(state),
+        nextKeyEpoch: existingDevice ? checkedIncrement(existingDevice.keyEpoch) : 1,
+        revision: effectiveRevision(state),
       };
     }
     const hostKeyPair = await generateX25519KeyPair();
@@ -723,6 +1281,7 @@ export class HostBridgeStore {
       hostId: explicit ?? normalizeHostId(fallbackHostId) ?? 'synodx-host',
       hostPublicKey: hostKeyPair.publicKey,
       hostPrivateKeyPkcs8: hostKeyPair.privateKeyPkcs8,
+      hostKeyEpoch: 1,
       nextKeyEpoch: 1,
       revision: 0,
     };
@@ -732,6 +1291,7 @@ export class HostBridgeStore {
     stateDir: string,
     params: CommitPairedDeviceParams,
   ): Promise<PairedRemoteDevice> {
+    const allowedProjects = normalizeAllowedProjects(params.allowedProjects);
     mkdirSync(stateDir, { recursive: true });
     const filePath = path.join(stateDir, 'bridge-state.json');
     const lockPath = path.join(stateDir, 'bridge-state.lock');
@@ -749,46 +1309,37 @@ export class HostBridgeStore {
             keyEpoch: 1,
             revoked: false,
             pairedAt: Math.floor(Date.now() / 1000),
+            ...(allowedProjects !== undefined ? { allowedProjects } : {}),
           };
-          const fresh: HostBridgeState = {
+          const fresh = validateBridgeState({
             schema: 'synodx-bridge-state/1',
             hostId: params.ctx.hostId,
             hostKeyPair: {
               publicKey: params.ctx.hostPublicKey,
               privateKeyPkcs8: params.ctx.hostPrivateKeyPkcs8,
             },
+            hostKeyEpoch: 1,
             devices: { [params.deviceId]: record },
             revision: 1,
-          };
-          const validatedFresh = validateBridgeState(fresh);
-          writeJsonAtomic(filePath, validatedFresh, assertLockOwned);
-          return { ...record };
+          });
+          writeJsonAtomic(filePath, fresh, assertLockOwned);
+          return cloneDevice(record);
         }
         const disk = readBridgeStateRequired(filePath);
         if (disk.hostId !== params.ctx.hostId) throw new Error('host_id_mismatch');
         if (disk.hostKeyPair.publicKey !== params.ctx.hostPublicKey) throw new Error('host_key_mismatch');
         const existing = disk.devices[params.deviceId];
-        const actualNextEpoch = existing ? existing.keyEpoch + 1 : 1;
+        const actualNextEpoch = existing ? checkedIncrement(existing.keyEpoch) : 1;
         if (actualNextEpoch !== params.expectedKeyEpoch) throw new Error('epoch_conflict');
-        const record: PairedRemoteDevice = {
+        const merged = mergeRegisteredDevice(disk, {
           deviceId: params.deviceId,
           deviceToken: params.deviceToken,
           clientPublicKey: params.clientPublicKey,
           role: params.role,
-          keyEpoch: params.expectedKeyEpoch,
-          revoked: false,
-          pairedAt: Math.floor(Date.now() / 1000),
-        };
-        const next: HostBridgeState = {
-          schema: 'synodx-bridge-state/1',
-          hostId: disk.hostId,
-          hostKeyPair: { ...disk.hostKeyPair },
-          devices: { ...disk.devices, [params.deviceId]: record },
-          revision: (disk.revision ?? 0) + 1,
-        };
-        const validatedNext = validateBridgeState(next);
-        writeJsonAtomic(filePath, validatedNext, assertLockOwned);
-        return { ...record };
+          allowedProjects,
+        });
+        writeJsonAtomic(filePath, merged.next, assertLockOwned);
+        return cloneDevice(merged.record);
       },
       params.lockOptions ?? undefined,
     );
@@ -810,6 +1361,29 @@ export class HostBridgeStore {
     return this.state.hostKeyPair.privateKeyPkcs8;
   }
 
+  get hostKeyEpoch(): number {
+    return effectiveHostKeyEpoch(this.state);
+  }
+
+  get revision(): number {
+    return effectiveRevision(this.state);
+  }
+
+  get pendingChannelResets(): Record<string, PendingChannelReset> {
+    this.syncFromDisk();
+    return cloneBridgeState(this.state).pendingChannelResets ?? {};
+  }
+
+  get pendingWebPushPurges(): Record<string, number> {
+    this.syncFromDisk();
+    return cloneBridgeState(this.state).pendingWebPushPurges ?? {};
+  }
+
+  snapshot(): HostBridgeState {
+    this.syncFromDisk();
+    return cloneBridgeState(this.state);
+  }
+
   syncFromDisk(): void {
     let read: { state: HostBridgeState; sig: string } | null;
     try {
@@ -824,35 +1398,29 @@ export class HostBridgeStore {
       return;
     }
     if (read.sig === this.lastStatSig) return;
-    const disk = read.state;
-    if (disk.hostId !== this.state.hostId || disk.hostKeyPair.publicKey !== this.state.hostKeyPair.publicKey) {
-      console.warn('[synodx-bridge] refusing to reload state with mismatched host identity');
+    const transition = validateStateTransition(this.state, read.state);
+    if (!transition.ok) {
+      console.warn(`[synodx-bridge] refusing to reload state: ${transition.reason}`);
       return;
     }
-    this.state = {
-      schema: 'synodx-bridge-state/1',
-      hostId: this.state.hostId,
-      hostKeyPair: this.state.hostKeyPair,
-      devices: disk.devices,
-      revision: disk.revision ?? 0,
-    };
+    this.state = read.state;
     this.lastStatSig = read.sig;
   }
 
   getDevice(deviceId: string): PairedRemoteDevice | undefined {
     this.syncFromDisk();
     const device = this.state.devices[deviceId];
-    return device ? { ...device } : undefined;
+    return device ? cloneDevice(device) : undefined;
   }
 
   listActiveDevices(): PairedRemoteDevice[] {
     this.syncFromDisk();
-    return Object.values(this.state.devices).filter((d) => !d.revoked).map((d) => ({ ...d }));
+    return Object.values(this.state.devices).filter((d) => !d.revoked).map(cloneDevice);
   }
 
   listAllDevices(): PairedRemoteDevice[] {
     this.syncFromDisk();
-    return Object.values(this.state.devices).map((d) => ({ ...d }));
+    return Object.values(this.state.devices).map(cloneDevice);
   }
 
   registerDevice(params: RegisterDeviceParams): PairedRemoteDevice {
@@ -861,10 +1429,9 @@ export class HostBridgeStore {
       (assertLockOwned) => {
         const disk = this.requireAuthoritativeDiskState();
         const merged = mergeRegisteredDevice(disk, params);
-        const next = validateBridgeState(merged.next);
-        writeJsonAtomic(this.filePath, next, assertLockOwned);
-        this.applyWrittenState(next);
-        return { ...merged.record };
+        writeJsonAtomic(this.filePath, merged.next, assertLockOwned);
+        this.applyWrittenState(merged.next);
+        return cloneDevice(merged.record);
       },
       this.lockOptions,
     );
@@ -879,10 +1446,9 @@ export class HostBridgeStore {
       (assertLockOwned) => {
         const disk = this.requireAuthoritativeDiskState();
         const merged = mergeRegisteredDevice(disk, params);
-        const next = validateBridgeState(merged.next);
-        writeJsonAtomic(this.filePath, next, assertLockOwned);
-        this.applyWrittenState(next);
-        return { ...merged.record };
+        writeJsonAtomic(this.filePath, merged.next, assertLockOwned);
+        this.applyWrittenState(merged.next);
+        return cloneDevice(merged.record);
       },
       lockOptions ?? this.lockOptions,
     );
@@ -942,28 +1508,232 @@ export class HostBridgeStore {
     );
   }
 
+  async rotateHostKeyAsync(options?: RotateHostKeyOptions): Promise<RotateHostKeyResult> {
+    const generated = options?.nextHostKeyPair ?? (await generateX25519KeyPair());
+    return withStateLock(
+      this.stateLockPath,
+      async (assertLockOwned) => {
+        const disk = this.requireAuthoritativeDiskState();
+        const revokeAll = options?.revokeAllDevices === true;
+        const draft = computeHostRotationDraft(disk, generated, revokeAll);
+        await options?.beforeCommit?.(draft);
+        writeJsonAtomic(this.filePath, draft.nextState, assertLockOwned);
+        this.applyWrittenState(draft.nextState);
+        return {
+          hostId: draft.nextState.hostId,
+          previousHostKeyPair: draft.previousHostKeyPair,
+          previousHostKeyEpoch: effectiveHostKeyEpoch(disk),
+          hostKeyPair: { ...draft.nextState.hostKeyPair },
+          hostKeyEpoch: effectiveHostKeyEpoch(draft.nextState),
+          revision: effectiveRevision(draft.nextState),
+          revokedAll: revokeAll,
+          rotatedDevices: draft.rotatedDevices,
+          revokedDevices: draft.revokedDevices,
+          pendingChannelResets: cloneBridgeState(draft.nextState).pendingChannelResets ?? {},
+          pendingWebPushPurges: cloneBridgeState(draft.nextState).pendingWebPushPurges ?? {},
+        };
+      },
+      options?.lockOptions ?? this.lockOptions,
+    );
+  }
+
+  async rotateDeviceKeyEpochAsync(
+    deviceId: string,
+    options?: RotateDeviceKeyOptions,
+  ): Promise<RotateDeviceKeyResult> {
+    return withStateLock(
+      this.stateLockPath,
+      async (assertLockOwned) => {
+        const disk = this.requireAuthoritativeDiskState();
+        const prevDev = disk.devices[deviceId];
+        if (!prevDev) throw new Error('device_not_found');
+        if (prevDev.revoked) throw new Error('device_revoked');
+        const nextClientKey = options?.clientPublicKey?.trim() || prevDev.clientPublicKey;
+        const mode: 'epoch_advance' | 'client_key_replace' =
+          options?.clientPublicKey && nextClientKey !== prevDev.clientPublicKey
+            ? 'client_key_replace'
+            : 'epoch_advance';
+        if (mode === 'client_key_replace') {
+          await assertUsableX25519PublicKey(disk.hostKeyPair.privateKeyPkcs8, nextClientKey);
+        }
+        const nextToken = options?.deviceToken?.trim() || prevDev.deviceToken;
+        const nextEpoch = checkedIncrement(prevDev.keyEpoch);
+        const nextDev: PairedRemoteDevice = {
+          ...cloneDevice(prevDev),
+          clientPublicKey: nextClientKey,
+          deviceToken: nextToken,
+          keyEpoch: nextEpoch,
+          revoked: false,
+        };
+        const pendingReset: PendingChannelReset = {
+          reason: 'key_rotation_required',
+          upToKeyEpoch: nextEpoch - 1,
+          resetId: randomUUID(),
+          createdAt: Date.now(),
+        };
+        const pendingChannelResets = { ...(disk.pendingChannelResets ?? {}), [deviceId]: pendingReset };
+        const pendingWebPushPurges = {
+          ...(disk.pendingWebPushPurges ?? {}),
+          [deviceId]: Math.max(disk.pendingWebPushPurges?.[deviceId] ?? 0, prevDev.keyEpoch),
+        };
+        const nextState = buildNextHostState(disk, {
+          devices: { ...disk.devices, [deviceId]: nextDev },
+          pendingChannelResets,
+          pendingWebPushPurges,
+        });
+        await options?.beforeCommit?.({
+          prevState: cloneBridgeState(disk),
+          nextState: cloneBridgeState(nextState),
+          prevDevice: cloneDevice(prevDev),
+          nextDevice: cloneDevice(nextDev),
+          mode,
+        });
+        writeJsonAtomic(this.filePath, nextState, assertLockOwned);
+        this.applyWrittenState(nextState);
+        return {
+          hostId: nextState.hostId,
+          mode,
+          device: cloneDevice(nextDev),
+          previousKeyEpoch: prevDev.keyEpoch,
+          hostKeyEpoch: effectiveHostKeyEpoch(nextState),
+          revision: effectiveRevision(nextState),
+          pendingReset: { ...pendingReset },
+        };
+      },
+      options?.lockOptions ?? this.lockOptions,
+    );
+  }
+
+  async updateDeviceAccessAsync(
+    deviceId: string,
+    params: UpdateDeviceAccessParams,
+    lockOptions?: StateLockOptions,
+  ): Promise<UpdateDeviceAccessResult> {
+    if (params.role !== undefined && !VALID_ROLES.has(params.role)) throw new Error('invalid_role');
+    if (params.allowedProjects !== undefined && params.clearAllowedProjects === true) {
+      throw new Error('invalid_allowed_projects');
+    }
+    const normalizedProjects =
+      params.allowedProjects !== undefined ? normalizeAllowedProjects(params.allowedProjects) : undefined;
+    const nextTokenParam = params.deviceToken !== undefined ? params.deviceToken.trim() : undefined;
+    if (params.deviceToken !== undefined && !nextTokenParam) throw new Error('missing_device_token');
+    return withStateLock(
+      this.stateLockPath,
+      (assertLockOwned) => {
+        const disk = this.requireAuthoritativeDiskState();
+        const prevDev = disk.devices[deviceId];
+        if (!prevDev) throw new Error('device_not_found');
+        if (prevDev.revoked) throw new Error('device_revoked');
+        const nextRole = params.role ?? prevDev.role;
+        const nextProjects = params.clearAllowedProjects
+          ? undefined
+          : normalizedProjects !== undefined
+            ? normalizedProjects
+            : prevDev.allowedProjects;
+        const nextToken = nextTokenParam ?? prevDev.deviceToken;
+        const nextDev: PairedRemoteDevice = {
+          deviceId: prevDev.deviceId,
+          deviceToken: nextToken,
+          clientPublicKey: prevDev.clientPublicKey,
+          role: nextRole,
+          keyEpoch: prevDev.keyEpoch,
+          revoked: prevDev.revoked,
+          pairedAt: prevDev.pairedAt,
+          ...(nextProjects !== undefined ? { allowedProjects: [...nextProjects] } : {}),
+        };
+        if (sameDeviceRecord(prevDev, nextDev)) {
+          this.applyWrittenState(disk);
+          return { device: cloneDevice(prevDev), revision: effectiveRevision(disk), changed: false };
+        }
+        const nextState = buildNextHostState(disk, {
+          devices: { ...disk.devices, [deviceId]: nextDev },
+        });
+        writeJsonAtomic(this.filePath, nextState, assertLockOwned);
+        this.applyWrittenState(nextState);
+        return { device: cloneDevice(nextDev), revision: effectiveRevision(nextState), changed: true };
+      },
+      lockOptions ?? this.lockOptions,
+    );
+  }
+
+  async clearPendingChannelResetAsync(
+    deviceId: string,
+    matcher: ClearChannelResetMatcher,
+    lockOptions?: StateLockOptions,
+  ): Promise<boolean> {
+    const resetId = typeof matcher === 'string' ? matcher : typeof matcher === 'object' ? matcher.resetId : undefined;
+    const supersededEpoch =
+      typeof matcher === 'number' ? matcher : typeof matcher === 'object' ? matcher.supersededByKeyEpoch : undefined;
+    return withStateLock(
+      this.stateLockPath,
+      (assertLockOwned) => {
+        const disk = this.requireAuthoritativeDiskState();
+        const pending = disk.pendingChannelResets?.[deviceId];
+        if (!pending) return false;
+        const dev = disk.devices[deviceId];
+        const matchesResetId = resetId !== undefined && pending.resetId === resetId;
+        const matchesSuperseded =
+          supersededEpoch !== undefined &&
+          supersededEpoch > pending.upToKeyEpoch &&
+          Boolean(dev && !dev.revoked && dev.keyEpoch >= supersededEpoch);
+        if (!matchesResetId && !matchesSuperseded) return false;
+        const nextResets = { ...(disk.pendingChannelResets ?? {}) };
+        delete nextResets[deviceId];
+        const nextState = buildNextHostState(disk, { pendingChannelResets: nextResets });
+        writeJsonAtomic(this.filePath, nextState, assertLockOwned);
+        this.applyWrittenState(nextState);
+        return true;
+      },
+      lockOptions ?? this.lockOptions,
+    );
+  }
+
+  async clearPendingWebPushPurgeAsync(
+    deviceId: string,
+    upToEpoch: number,
+    lockOptions?: StateLockOptions,
+  ): Promise<boolean> {
+    return withStateLock(
+      this.stateLockPath,
+      (assertLockOwned) => {
+        const disk = this.requireAuthoritativeDiskState();
+        const pendingEpoch = disk.pendingWebPushPurges?.[deviceId];
+        if (pendingEpoch === undefined || pendingEpoch > upToEpoch) return false;
+        const nextPurges = { ...(disk.pendingWebPushPurges ?? {}) };
+        delete nextPurges[deviceId];
+        const nextState = buildNextHostState(disk, { pendingWebPushPurges: nextPurges });
+        writeJsonAtomic(this.filePath, nextState, assertLockOwned);
+        this.applyWrittenState(nextState);
+        return true;
+      },
+      lockOptions ?? this.lockOptions,
+    );
+  }
+
   private applyRevokeLocked(
     deviceId: string,
     assertLockOwned: () => void,
   ): { revoked: boolean; revokedKeyEpoch?: number } {
     const disk = this.requireAuthoritativeDiskState();
-    const target = disk.devices[deviceId];
     const merged = mergeRevokedDevice(disk, deviceId);
-    if (!merged.found || !target) {
+    if (!merged.found || merged.revokedKeyEpoch === undefined) {
       this.applyWrittenState(disk);
       return { revoked: false };
     }
-    const next = validateBridgeState(merged.next);
-    writeJsonAtomic(this.filePath, next, assertLockOwned);
-    this.applyWrittenState(next);
-    return { revoked: true, revokedKeyEpoch: target.keyEpoch };
+    writeJsonAtomic(this.filePath, merged.next, assertLockOwned);
+    this.applyWrittenState(merged.next);
+    return { revoked: true, revokedKeyEpoch: merged.revokedKeyEpoch };
   }
 
   private requireAuthoritativeDiskState(): HostBridgeState {
     const disk = readBridgeStateRequired(this.filePath);
     if (disk.hostId !== this.state.hostId) throw new Error('host_id_mismatch');
-    if (disk.hostKeyPair.publicKey !== this.state.hostKeyPair.publicKey) {
-      throw new Error('host_key_mismatch');
+    const transition = validateStateTransition(this.state, disk);
+    if (!transition.ok) {
+      if (transition.reason === 'host_key_changed_without_epoch_bump') {
+        throw new Error('host_key_mismatch');
+      }
+      throw new Error(`invalid_state_transition:${transition.reason}`);
     }
     return disk;
   }
@@ -977,12 +1747,13 @@ export class HostBridgeStore {
     deviceId: string,
     clientPublicKey: string,
     keyEpoch: number,
+    hostPublicKeyOverride?: string,
   ): ChannelWatermark {
     const state = readBridgeSeqState(this.seqPath);
     if (!state) return { sendSeq: 0, lastRecvSeq: 0 };
     const key = channelWatermarkKey({
       hostId: this.hostId,
-      hostPublicKey: this.hostPublicKey,
+      hostPublicKey: hostPublicKeyOverride ?? this.hostPublicKey,
       deviceId,
       clientPublicKey,
       keyEpoch,
@@ -996,11 +1767,12 @@ export class HostBridgeStore {
     clientPublicKey: string,
     keyEpoch: number,
     update: { sendSeq?: number; lastRecvSeq?: number },
+    hostPublicKeyOverride?: string,
   ): Promise<void> {
     mkdirSync(path.dirname(this.seqPath), { recursive: true });
     const key = channelWatermarkKey({
       hostId: this.hostId,
-      hostPublicKey: this.hostPublicKey,
+      hostPublicKey: hostPublicKeyOverride ?? this.hostPublicKey,
       deviceId,
       clientPublicKey,
       keyEpoch,
