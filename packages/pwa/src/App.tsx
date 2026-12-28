@@ -2076,6 +2076,7 @@ interface S7SessionBridge {
     writeKind: 'approval' | 'voice_intake' | 'voice_transcribe' | 'webpush_manage';
   }) => Promise<{ ok: true } | { ok: false; notice: string }>;
   resetForProfile: (profile: ConnectionProfile | null) => void;
+  onTransportReset: () => void;
   applyRenewedMetadata: (
     res: RemoteTicketRenewResponse,
     profile: ConnectionProfile,
@@ -2726,12 +2727,11 @@ function useRemoteSession(
     options.onSessionEstablished?.();
     return () => {
       generationRef.current.advance();
+      options.s7?.onTransportReset();
       dispose();
       options.liveFeedRef.current = null;
       setSessionBinding(null);
-      if (options.decisionAuthRef.current.generation === gen) {
-        options.decisionAuthRef.current.liveFeedNonce = null;
-      }
+      if (options.decisionAuthRef.current.generation === gen) options.decisionAuthRef.current.liveFeedNonce = null;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [profile, sessionEpoch, canOpen, takeoverEpoch]);
@@ -4340,6 +4340,11 @@ function useAppLocalState(storage?: StorageLike, windowTarget?: WindowLike) {
   const deferredStorageSyncRef = useRef(false);
   const clearFeedUiRef = useRef<(() => void) | null>(null);
   const triggerFeedRef = useRef<((transport: RemoteTransport, gen: number, projectId?: string | null) => void) | null>(null);
+  const activeSessionRef = useRef<{
+    transport: RemoteTransport | null;
+    gen: number;
+    connStateRef: React.RefObject<ConnectionStatus> | null;
+  }>({ transport: null, gen: 0, connStateRef: null });
   const [activeProjectId, setActiveProjectIdState] = useState<string | null>(initialDeepLink.activeProjectId);
   const activeProjectIdRef = useRef<string | null>(initialDeepLink.activeProjectId);
   const [highlightedApprovalId, setHighlightedApprovalId] = useState<string | null>(initialDeepLink.highlightedApprovalId);
@@ -4355,7 +4360,7 @@ function useAppLocalState(storage?: StorageLike, windowTarget?: WindowLike) {
     commitHostBook, hostBookRef, disambiguatedChoiceRef,
     profile, profileRef, setProfileState, localActiveEntryId, setLocalActiveEntryIdState,
     localActiveEntryIdRef, draft, setDraft, deviceKeys, setDeviceKeysState, deviceKeysRef,
-    liveFeedRef, deferredStorageSyncRef, clearFeedUiRef, triggerFeedRef, activeProjectId, setActiveProjectIdState,
+    liveFeedRef, deferredStorageSyncRef, clearFeedUiRef, triggerFeedRef, activeSessionRef, activeProjectId, setActiveProjectIdState,
     activeProjectIdRef, highlightedApprovalId, setHighlightedApprovalId,
     ambiguousDeepLink, setAmbiguousDeepLinkState, ambiguousDeepLinkRef,
     missingHostId, setMissingHostIdState, missingHostIdRef, sessionEpoch, setSessionEpoch,
@@ -5098,7 +5103,7 @@ async function handleS7AccessUpdated(
   if (core.accessRevisionRef.current !== null && payload.access_revision < core.accessRevisionRef.current) {
     return;
   }
-  core.projectReconcileGenRef.current.advance();
+  const capturedAccessReconcileGen = core.projectReconcileGenRef.current.advance();
   if (payload.allowed_projects !== null) {
     core.setEffectiveVisibleProjects([]);
     core.setEmptyIntersection(false);
@@ -5143,7 +5148,12 @@ async function handleS7AccessUpdated(
       { role: payload.role, allowedProjects: payload.allowed_projects, accessRevision: payload.access_revision },
       fenceKey,
     );
-    if (!guardHandlers.guard.generationRef.current.isCurrent(gen)) return;
+    if (!guardHandlers.guard.generationRef.current.isCurrent(gen)) {
+      if (core.projectReconcileGenRef.current.isCurrent(capturedAccessReconcileGen)) {
+        core.setProjectsReconciling(false);
+      }
+      return;
+    }
     if (reconciled.storageWriteFailed) core.setFenceStorageError(true);
     core.setActiveFence(reconciled.fence);
   }
@@ -5283,6 +5293,59 @@ function useS7TabLeadershipEffect(env: S7BridgeEnv): boolean {
   return webLocks === null;
 }
 
+function handleExternalNonTerminalFence(
+  env: S7BridgeEnv,
+  actions: ReturnType<typeof createS7FenceActions>,
+  entry: AccessFenceEntry,
+  wasReconciling: boolean,
+): void {
+  const { core, local, guardHandlers, freeze } = env;
+  core.projectReconcileGenRef.current.advance();
+  actions.bumpAuthGen();
+  freeze.refreshGenRef.current.advanceProfile();
+  clearLiveScreenForFence(env);
+  if (entry.role !== undefined) core.setSessionRole(entry.role);
+  if (entry.allowedProjects !== undefined) core.setAllowedProjects(entry.allowedProjects);
+  const nextAllowed = core.allowedProjectsRef.current;
+  const activeProj = local.activeProjectIdRef.current;
+  if (
+    entry.kind === 'project_forbidden'
+    && activeProj !== null
+    && ((nextAllowed !== null && !nextAllowed.includes(activeProj)) || entry.forbiddenProjects.includes(activeProj))
+  ) {
+    guardHandlers.setActiveProjectId(null);
+    core.setPendingManualProjectSwitch(true);
+  }
+  guardHandlers.guard.syncDerivedDecisionBlock();
+  const sess = local.activeSessionRef.current;
+  const activeOpen = Boolean(
+    sess.transport
+    && sess.connStateRef?.current.connected
+    && sess.connStateRef?.current.hostOnline
+    && guardHandlers.guard.generationRef.current.isCurrent(sess.gen),
+  );
+  const needsReconcile = nextAllowed !== null && (
+    wasReconciling
+    || entry.kind === 'project_forbidden'
+    || local.activeProjectIdRef.current === null
+    || !nextAllowed.includes(local.activeProjectIdRef.current)
+  );
+  if (needsReconcile && activeOpen && sess.transport) {
+    const activeTransport = sess.transport;
+    const activeGen = sess.gen;
+    void reconcileS7RestrictedProjects(
+      env,
+      activeTransport,
+      activeGen,
+      nextAllowed,
+      (proj) => { local.triggerFeedRef.current?.(activeTransport, activeGen, proj); },
+      actions.applyNonTerminalFence,
+    );
+    return;
+  }
+  core.setProjectsReconciling(false);
+}
+
 function useS7FenceSyncEffect(
   env: S7BridgeEnv,
   actions: ReturnType<typeof createS7FenceActions>,
@@ -5296,6 +5359,8 @@ function useS7FenceSyncEffect(
     const read = core.fenceCoordinator.readEffectiveFence(key);
     if (read.corruptOrUnreadable || read.storageWriteFailed) core.setFenceStorageError(true);
     if (read.corruptOrUnreadable) {
+      core.projectReconcileGenRef.current.advance();
+      core.setProjectsReconciling(false);
       clearLiveScreenForFence(env);
       return;
     }
@@ -5305,6 +5370,7 @@ function useS7FenceSyncEffect(
       return;
     }
     const prev = core.activeFenceRef.current;
+    const wasReconciling = core.projectsReconcilingRef.current;
     core.setActiveFence(entry);
     if (isTerminalAccessFence(entry.kind)) {
       if (!prev || prev.kind !== entry.kind) {
@@ -5313,13 +5379,7 @@ function useS7FenceSyncEffect(
       return;
     }
     if (!prev || prev.updatedAt < entry.updatedAt || prev.kind !== entry.kind) {
-      core.projectReconcileGenRef.current.advance();
-      actionsRef.current.bumpAuthGen();
-      env.freeze.refreshGenRef.current.advanceProfile();
-      clearLiveScreenForFence(env);
-      if (entry.role !== undefined) core.setSessionRole(entry.role);
-      if (entry.allowedProjects !== undefined) core.setAllowedProjects(entry.allowedProjects);
-      env.guardHandlers.guard.syncDerivedDecisionBlock();
+      handleExternalNonTerminalFence(env, actionsRef.current, entry, wasReconciling);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [core]);
@@ -5664,6 +5724,10 @@ function useS7SessionBridge(args: Omit<S7BridgeEnv, 'core'>): S7SessionBridge {
       core.accessRevisionRef.current = null;
       core.inFlightReconcileRef.current = null;
     },
+    onTransportReset: () => {
+      core.projectReconcileGenRef.current.advance();
+      core.setProjectsReconciling(false);
+    },
     applyRenewedMetadata: methods.applyRenewedMetadata,
   };
 }
@@ -5893,6 +5957,11 @@ export function App(props: AppProps = {}) {
   local.clearFeedUiRef.current = () => { session.setFeedState(null); };
   local.triggerFeedRef.current = (t, gen, proj) => {
     void session.refreshFeed(t, gen, proj !== undefined ? proj : local.activeProjectIdRef.current);
+  };
+  local.activeSessionRef.current = {
+    transport: session.transport,
+    gen: session.sessionGen,
+    connStateRef: session.connStateRef,
   };
   const webPush = useAppWebPushExtras({ ...wiring, session, appActions, writeFreeze });
   const effectiveDraft = draft ?? buildDefaultProfileForKeys(deviceKeys ?? { publicKey: '', privateKeyPkcs8: '' });

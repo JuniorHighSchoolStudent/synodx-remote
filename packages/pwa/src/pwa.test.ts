@@ -12916,5 +12916,297 @@ describe('S7 Wave 2C (WP-S7-4): tabLeadership, accessFence, ticketRenewal, conti
         }
       });
     });
+
+    describe('S7 R5->R6 audit regressions (R5-01a, R5-01b, R5-01c)', () => {
+      it('R5-01a: [A]->[B] deferred /projects interrupted by peer BroadcastChannel non-terminal fence launches replacement /projects and settles to Project B switch', async () => {
+        const { storage, profile } = await seedS7Storage();
+        const hub = createMockBroadcastHub();
+        const peerFence = createAccessFenceCoordinator({ storage, locks: null, broadcastChannelFactory: hub });
+        let allowed = ['proj-a'];
+        let rev = 1;
+        let projectsFetches = 0;
+        const gate2 = deferred<void>();
+        const gate3 = deferred<void>();
+        const mock = createS7RemoteTransport(async (method, path, init) => {
+          if (method === 'GET' && path === REMOTE_SESSION_PATH) {
+            return {
+              status: 200,
+              body: {
+                ok: true, host_id: 'host-s7', device_id: 'dev-s7', role: 'operator',
+                allowed_projects: allowed, key_epoch: 1, host_key_epoch: 1,
+                access_revision: rev, ticket_renewal_enabled: false,
+              } satisfies RemoteSessionInfoResponse,
+            };
+          }
+          if (method === 'GET' && path === '/api/v1/projects') {
+            projectsFetches += 1;
+            const callNum = projectsFetches;
+            if (callNum === 2) {
+              await gate2.promise;
+              // Stale response that must be ignored once superseded by replacement #3!
+              return {
+                status: 200,
+                body: { ok: true, schema: 'synodx-projects-list/2', data: { active_project_id: 'proj-a', projects: [{ project_id: 'proj-a' }] } },
+              };
+            }
+            if (callNum === 3) {
+              await gate3.promise;
+            }
+            return {
+              status: 200,
+              body: {
+                ok: true, schema: 'synodx-projects-list/2',
+                data: { active_project_id: 'proj-a', projects: [{ project_id: 'proj-a' }, { project_id: 'proj-b' }] },
+              },
+            };
+          }
+          if (method === 'GET' && path === '/api/v1/mobile/feed') {
+            const pid = init?.query?.project ?? 'proj-a';
+            return {
+              status: 200,
+              body: {
+                schema: MOBILE_FEED_SCHEMA, host_id: 'host-s7', project_id: pid, dispatch_state: 'idle',
+                inbox_revision: 1, pending_approvals: [makeItem({ id: `h-r501a-${pid}`, title: `R501A-${pid}`, expected_revision: 1 })],
+                active_tasks: [], latest_cursor: '1',
+              } satisfies MobileFeedSnapshot,
+            };
+          }
+          return { status: 200, body: { ok: true } };
+        });
+
+        const env = createS7MiniEnv(storage, '#/approvals');
+        try {
+          await env.render({ leaderLocks: null, broadcastChannelFactory: hub, transportFactory: () => mock.transport });
+          await React.act(async () => { mock.emitStatus(ONLINE); await flushMicrotasks(6); });
+          expect(projectsFetches).toBe(1);
+
+          // Server removes proj-a -> [proj-b]; user clicks Approve -> starts deferred /projects #2
+          allowed = ['proj-b'];
+          rev = 2;
+          await React.act(async () => { env.clickButton('批准'); await flushMicrotasks(6); });
+          expect(projectsFetches).toBe(2);
+          expect(findFirstAttr(env.container, 'data-projects-reconciling')).toBe('true');
+
+          // Peer tab broadcasts a cross-tab non-terminal fence carrying the same access_revision & allowedProjects
+          const fenceKey = accessFenceKey(profile);
+          await React.act(async () => {
+            await peerFence.recordFence({
+              key: fenceKey,
+              kind: 'project_forbidden',
+              projectId: 'proj-a',
+              role: 'operator',
+              allowedProjects: ['proj-b'],
+              accessRevision: 2,
+              nowMs: Date.now() + 500,
+            }, fenceKey);
+            await flushMicrotasks(6);
+          });
+          // Replacement /projects #3 MUST have been scheduled!
+          expect(projectsFetches).toBe(3);
+          expect(findFirstAttr(env.container, 'data-projects-reconciling')).toBe('true');
+
+          // Resolving old superseded /projects #2 FIRST must NOT prematurely clear reconciling or apply stale data!
+          await React.act(async () => {
+            gate2.resolve();
+            await flushMicrotasks(6);
+          });
+          expect(findFirstAttr(env.container, 'data-projects-reconciling')).toBe('true');
+          expect(env.findButtons('proj-a')).toHaveLength(0);
+
+          // Resolving replacement /projects #3 settles reconciling latch and renders Project B switch!
+          await React.act(async () => {
+            gate3.resolve();
+            await flushMicrotasks(8);
+          });
+          expect(findFirstAttr(env.container, 'data-projects-reconciling')).toBeNull();
+          expect(env.findButtons('proj-b').length).toBeGreaterThan(0);
+          expect(mock.calls.filter((c) => c.path === '/api/v1/intents')).toHaveLength(0);
+        } finally {
+          gate2.resolve();
+          gate3.resolve();
+          peerFence.dispose();
+          await env.dispose();
+        }
+      });
+
+      it('R5-01b: [A]->empty Core intersection deferred /projects interrupted by peer BroadcastChannel non-terminal fence settles to recovery banner', async () => {
+        const { storage, profile } = await seedS7Storage();
+        const hub = createMockBroadcastHub();
+        const peerFence = createAccessFenceCoordinator({ storage, locks: null, broadcastChannelFactory: hub });
+        let allowed = ['proj-a'];
+        let rev = 1;
+        let projectsFetches = 0;
+        const gate2 = deferred<void>();
+        const gate3 = deferred<void>();
+        const mock = createS7RemoteTransport(async (method, path) => {
+          if (method === 'GET' && path === REMOTE_SESSION_PATH) {
+            return {
+              status: 200,
+              body: {
+                ok: true, host_id: 'host-s7', device_id: 'dev-s7', role: 'operator',
+                allowed_projects: allowed, key_epoch: 1, host_key_epoch: 1,
+                access_revision: rev, ticket_renewal_enabled: false,
+              } satisfies RemoteSessionInfoResponse,
+            };
+          }
+          if (method === 'GET' && path === '/api/v1/projects') {
+            projectsFetches += 1;
+            const callNum = projectsFetches;
+            if (callNum === 2) await gate2.promise;
+            if (callNum === 3) await gate3.promise;
+            return {
+              status: 200,
+              body: {
+                ok: true, schema: 'synodx-projects-list/2',
+                data: { active_project_id: 'proj-a', projects: [{ project_id: 'proj-a' }] },
+              },
+            };
+          }
+          if (method === 'GET' && path === '/api/v1/mobile/feed') {
+            return {
+              status: 200,
+              body: {
+                schema: MOBILE_FEED_SCHEMA, host_id: 'host-s7', project_id: 'proj-a', dispatch_state: 'idle',
+                inbox_revision: 1, pending_approvals: [makeItem({ id: 'h-r501b', title: 'R501B-proj-a', expected_revision: 1 })],
+                active_tasks: [], latest_cursor: '1',
+              } satisfies MobileFeedSnapshot,
+            };
+          }
+          return { status: 200, body: { ok: true } };
+        });
+
+        const env = createS7MiniEnv(storage, '#/approvals');
+        try {
+          await env.render({ leaderLocks: null, broadcastChannelFactory: hub, transportFactory: () => mock.transport });
+          await React.act(async () => { mock.emitStatus(ONLINE); await flushMicrotasks(6); });
+          expect(projectsFetches).toBe(1);
+
+          allowed = ['proj-orphan'];
+          rev = 2;
+          await React.act(async () => { env.clickButton('批准'); await flushMicrotasks(6); });
+          expect(projectsFetches).toBe(2);
+          expect(findFirstAttr(env.container, 'data-projects-reconciling')).toBe('true');
+
+          const fenceKey = accessFenceKey(profile);
+          await React.act(async () => {
+            await peerFence.recordFence({
+              key: fenceKey,
+              kind: 'project_forbidden',
+              projectId: 'proj-a',
+              role: 'operator',
+              allowedProjects: ['proj-orphan'],
+              accessRevision: 2,
+              nowMs: Date.now() + 500,
+            }, fenceKey);
+            await flushMicrotasks(6);
+          });
+          expect(projectsFetches).toBe(3);
+
+          await React.act(async () => {
+            gate2.resolve();
+            await flushMicrotasks(4);
+            gate3.resolve();
+            await flushMicrotasks(8);
+          });
+          expect(findFirstAttr(env.container, 'data-projects-reconciling')).toBeNull();
+          expect(findFirstAttr(env.container, 'data-empty-intersection')).toBe('true');
+          expect(String(env.container.textContent)).toContain('当前无可用授权项目（宿主机未注册或无可见项目），请检查宿主机项目配置或联系管理员');
+          expect(env.findButtons('重新拉取项目列表').length).toBeGreaterThan(0);
+          expect(mock.calls.filter((c) => c.path === '/api/v1/intents')).toHaveLength(0);
+        } finally {
+          gate2.resolve();
+          gate3.resolve();
+          peerFence.dispose();
+          await env.dispose();
+        }
+      });
+
+      it('R5-01c: cross-tab non-terminal fence arriving while transport is offline settles projectsReconciling to null instead of hanging', async () => {
+        const { storage, profile } = await seedS7Storage();
+        const hub = createMockBroadcastHub();
+        const peerFence = createAccessFenceCoordinator({ storage, locks: null, broadcastChannelFactory: hub });
+        let allowed = ['proj-a'];
+        let rev = 1;
+        let projectsFetches = 0;
+        const gate2 = deferred<void>();
+        const mock = createS7RemoteTransport(async (method, path) => {
+          if (method === 'GET' && path === REMOTE_SESSION_PATH) {
+            return {
+              status: 200,
+              body: {
+                ok: true, host_id: 'host-s7', device_id: 'dev-s7', role: 'operator',
+                allowed_projects: allowed, key_epoch: 1, host_key_epoch: 1,
+                access_revision: rev, ticket_renewal_enabled: false,
+              } satisfies RemoteSessionInfoResponse,
+            };
+          }
+          if (method === 'GET' && path === '/api/v1/projects') {
+            projectsFetches += 1;
+            if (projectsFetches === 2) await gate2.promise;
+            return {
+              status: 200,
+              body: {
+                ok: true, schema: 'synodx-projects-list/2',
+                data: { active_project_id: 'proj-a', projects: [{ project_id: 'proj-a' }, { project_id: 'proj-b' }] },
+              },
+            };
+          }
+          if (method === 'GET' && path === '/api/v1/mobile/feed') {
+            return {
+              status: 200,
+              body: {
+                schema: MOBILE_FEED_SCHEMA, host_id: 'host-s7', project_id: 'proj-a', dispatch_state: 'idle',
+                inbox_revision: 1, pending_approvals: [makeItem({ id: 'h-r501c', title: 'R501C-proj-a', expected_revision: 1 })],
+                active_tasks: [], latest_cursor: '1',
+              } satisfies MobileFeedSnapshot,
+            };
+          }
+          return { status: 200, body: { ok: true } };
+        });
+
+        const env = createS7MiniEnv(storage, '#/approvals');
+        try {
+          await env.render({ leaderLocks: null, broadcastChannelFactory: hub, transportFactory: () => mock.transport });
+          await React.act(async () => { mock.emitStatus(ONLINE); await flushMicrotasks(6); });
+
+          allowed = ['proj-b'];
+          rev = 2;
+          await React.act(async () => { env.clickButton('批准'); await flushMicrotasks(6); });
+          expect(projectsFetches).toBe(2);
+          expect(findFirstAttr(env.container, 'data-projects-reconciling')).toBe('true');
+
+          // Transport drops offline before cross-tab fence arrives!
+          await React.act(async () => {
+            mock.emitStatus({ connected: false, hostOnline: false, note: '已断开', phase: 'disconnected' });
+            await flushMicrotasks(4);
+          });
+
+          const fenceKey = accessFenceKey(profile);
+          await React.act(async () => {
+            await peerFence.recordFence({
+              key: fenceKey,
+              kind: 'project_forbidden',
+              projectId: 'proj-a',
+              role: 'operator',
+              allowedProjects: ['proj-b'],
+              accessRevision: 2,
+              nowMs: Date.now() + 500,
+            }, fenceKey);
+            await flushMicrotasks(6);
+          });
+
+          // No replacement /projects could run while offline, AND latch MUST settle to null (never hang!)
+          expect(projectsFetches).toBe(2);
+          expect(findFirstAttr(env.container, 'data-projects-reconciling')).toBeNull();
+          await React.act(async () => { gate2.resolve(); await flushMicrotasks(6); });
+          expect(findFirstAttr(env.container, 'data-projects-reconciling')).toBeNull();
+          expect(mock.calls.filter((c) => c.path === '/api/v1/intents')).toHaveLength(0);
+        } finally {
+          gate2.resolve();
+          peerFence.dispose();
+          await env.dispose();
+        }
+      });
+    });
   });
 });
