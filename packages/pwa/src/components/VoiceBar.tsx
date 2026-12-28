@@ -27,8 +27,83 @@ async function transcribeClip(
   return { transcript: '', notice: `离线 STT 不可用 (${res.status})，请使用输入法语音` };
 }
 
+interface VoiceControllersArgs {
+  effectGen: number;
+  generationRef: React.MutableRefObject<number>;
+  frozenRef: React.RefObject<boolean>;
+  transport: RemoteTransport | null;
+  setText: (text: string) => void;
+  setSource: (source: VoiceSource) => void;
+  setBusy: (busy: boolean) => void;
+  noticeRef: React.MutableRefObject<(notice: string) => void>;
+  setRecording: (recording: boolean) => void;
+  setSpeechListening: (listening: boolean) => void;
+}
+
+function createVoiceControllers(args: VoiceControllersArgs): {
+  recorder: VoiceRecorderController;
+  speech: SpeechRecognitionController;
+} {
+  const { effectGen, generationRef, frozenRef, transport } = args;
+  const isActive = () => generationRef.current === effectGen && !frozenRef.current;
+  const handleClipReady = async (bytes: Uint8Array) => {
+    if (!isActive() || !transport) return;
+    args.setBusy(true);
+    try {
+      const result = await transcribeClip(transport, bytes);
+      if (!isActive()) return;
+      if (result.transcript) {
+        args.setText(result.transcript);
+        args.setSource('local_stt');
+      }
+      args.noticeRef.current(result.notice);
+    } catch (err) {
+      if (!isActive()) return;
+      args.noticeRef.current(err instanceof Error ? err.message : '离线 STT 转写失败');
+    } finally {
+      if (generationRef.current === effectGen) args.setBusy(false);
+    }
+  };
+  const recorder = createVoiceRecorderController({
+    getUserMedia: () => {
+      if (!isActive()) return Promise.reject(new Error('voice_generation_stale'));
+      if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
+        return Promise.reject(new Error('media_devices_unavailable'));
+      }
+      return navigator.mediaDevices.getUserMedia({ audio: true });
+    },
+    createRecorder: (stream) => new MediaRecorder(stream as MediaStream) as unknown as MediaRecorderLike,
+    onClipReady: (bytes) => handleClipReady(bytes),
+    onStateChange: (next) => {
+      if (!isActive()) args.setRecording(false);
+      else args.setRecording(next);
+    },
+    onError: (message) => {
+      if (isActive()) args.noticeRef.current(message);
+    },
+  });
+  const speech = createSpeechRecognitionController({
+    locale: 'zh-CN',
+    onTranscript: (transcript) => {
+      if (!isActive() || !transcript) return;
+      args.setText(transcript);
+      args.setSource('browser_speech_recognition');
+    },
+    onStateChange: (next) => {
+      if (!isActive()) args.setSpeechListening(false);
+      else args.setSpeechListening(next);
+    },
+    onError: (message) => {
+      if (isActive()) args.noticeRef.current(message);
+    },
+  });
+  return { recorder, speech };
+}
+
 function useVoiceRuntime(
   transport: RemoteTransport | null,
+  frozenRef: React.RefObject<boolean>,
+  frozen: boolean,
   setText: (text: string) => void,
   setSource: (source: VoiceSource) => void,
   setBusy: (busy: boolean) => void,
@@ -43,55 +118,28 @@ function useVoiceRuntime(
   noticeRef.current = onNotice;
 
   useEffect(() => {
-    const gen = ++generationRef.current;
-    const isCurrent = () => generationRef.current === gen;
-    const handleClipReady = async (bytes: Uint8Array) => {
-      if (!transport || !isCurrent()) return;
-      setBusy(true);
-      try {
-        const result = await transcribeClip(transport, bytes);
-        if (!isCurrent()) return;
-        if (result.transcript) {
-          setText(result.transcript);
-          setSource('local_stt');
-        }
-        noticeRef.current(result.notice);
-      } catch (err) {
-        if (!isCurrent()) return;
-        noticeRef.current(err instanceof Error ? err.message : '离线 STT 转写失败');
-      } finally {
-        if (isCurrent()) setBusy(false);
-      }
-    };
-    const recorder = createVoiceRecorderController({
-      getUserMedia: () => {
-        if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
-          return Promise.reject(new Error('media_devices_unavailable'));
-        }
-        return navigator.mediaDevices.getUserMedia({ audio: true });
-      },
-      createRecorder: (stream) => new MediaRecorder(stream as MediaStream) as unknown as MediaRecorderLike,
-      onClipReady: (bytes) => handleClipReady(bytes),
-      onStateChange: (next) => {
-        if (isCurrent()) setRecording(next);
-      },
-      onError: (message) => {
-        if (isCurrent()) noticeRef.current(message);
-      },
-    });
-    const speech = createSpeechRecognitionController({
-      locale: 'zh-CN',
-      onTranscript: (transcript) => {
-        if (!isCurrent() || !transcript) return;
-        setText(transcript);
-        setSource('browser_speech_recognition');
-      },
-      onStateChange: (next) => {
-        if (isCurrent()) setSpeechListening(next);
-      },
-      onError: (message) => {
-        if (isCurrent()) noticeRef.current(message);
-      },
+    if (!frozen) return;
+    generationRef.current += 1;
+    recorderRef.current?.stop();
+    speechRef.current?.stop();
+    setRecording(false);
+    setSpeechListening(false);
+    setBusy(false);
+  }, [frozen, setBusy]);
+
+  useEffect(() => {
+    const effectGen = ++generationRef.current;
+    if (frozen) {
+      recorderRef.current = null;
+      speechRef.current = null;
+      setRecording(false);
+      setSpeechListening(false);
+      setBusy(false);
+      return;
+    }
+    const { recorder, speech } = createVoiceControllers({
+      effectGen, generationRef, frozenRef, transport, setText, setSource,
+      setBusy, noticeRef, setRecording, setSpeechListening,
     });
     recorderRef.current = recorder;
     speechRef.current = speech;
@@ -105,9 +153,9 @@ function useVoiceRuntime(
       setSpeechListening(false);
       setBusy(false);
     };
-    // Setters are stable React state setters; only transport should rebuild controllers.
+    // Setters are stable React state setters; controllers are rebuilt on transport/freeze changes.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [transport]);
+  }, [transport, frozen]);
 
   return { generationRef, recorderRef, speechRef, recording, speechListening };
 }
@@ -116,21 +164,26 @@ export function VoiceBar({
   transport,
   projectId,
   onDispatched,
+  frozen = false,
 }: {
   transport: RemoteTransport | null;
   projectId: string;
   onDispatched: (notice: string) => void;
+  frozen?: boolean;
 }) {
   const [text, setText] = useState('');
   const [busy, setBusy] = useState(false);
   const [source, setSource] = useState<VoiceSource>('keyboard_dictation');
+  const frozenRef = useRef(frozen);
+  frozenRef.current = frozen;
   const speechSupported = isBrowserSpeechSupported();
-  const runtime = useVoiceRuntime(transport, setText, setSource, setBusy, onDispatched);
+  const runtime = useVoiceRuntime(transport, frozenRef, frozen, setText, setSource, setBusy, onDispatched);
+  const controlsDisabled = frozen || !transport || busy;
 
   const sendText = async () => {
     const prompt = text.trim();
-    if (!prompt || !transport || busy) return;
-    const gen = runtime.generationRef.current;
+    if (frozenRef.current || !prompt || !transport || busy) return;
+    const opGen = runtime.generationRef.current;
     setBusy(true);
     try {
       const res = await transport.request('POST', '/api/v1/voice/intake', {
@@ -144,7 +197,7 @@ export function VoiceBar({
           mode: 'ask',
         },
       });
-      if (runtime.generationRef.current !== gen) return;
+      if (runtime.generationRef.current !== opGen || frozenRef.current) return;
       if (res.status >= 200 && res.status < 300) {
         setText('');
         onDispatched('已加密下发指令');
@@ -152,44 +205,44 @@ export function VoiceBar({
         onDispatched(`下发失败 (${res.status})`);
       }
     } catch (err) {
-      if (runtime.generationRef.current === gen) {
+      if (runtime.generationRef.current === opGen && !frozenRef.current) {
         onDispatched(err instanceof Error ? err.message : '发送失败');
       }
     } finally {
-      if (runtime.generationRef.current === gen) setBusy(false);
+      if (runtime.generationRef.current === opGen) setBusy(false);
     }
   };
 
   const toggleRecording = () => {
     const controller = runtime.recorderRef.current;
-    if (!controller || !transport) return;
+    if (frozenRef.current || !controller || !transport) return;
     if (runtime.recording) controller.stop();
     else void controller.start();
   };
 
   const toggleSpeech = () => {
     const controller = runtime.speechRef.current;
-    if (!controller) return;
+    if (frozenRef.current || !controller) return;
     if (controller.isListening()) controller.stop();
     else controller.start();
   };
 
   return (
-    <div className="voice-dock">
+    <div className="voice-dock" data-frozen={frozen ? 'true' : 'false'}>
       <div className="voice-dock-inner">
         {speechSupported && (
-          <button className="btn" disabled={!transport || busy} onClick={toggleSpeech}>
+          <button className="btn" disabled={controlsDisabled} onClick={toggleSpeech}>
             {runtime.speechListening ? '停止口述' : '口述'}
           </button>
         )}
-        <button className="btn" disabled={!transport || busy} onClick={toggleRecording}>
+        <button className="btn" disabled={controlsDisabled} onClick={toggleRecording}>
           {runtime.recording ? '停止' : '录音'}
         </button>
         <input
           className="input"
           placeholder="输入法语音口述或输入指令…"
           value={text}
-          disabled={!transport || busy}
+          disabled={controlsDisabled}
           onChange={(e) => {
             setText(e.target.value);
             setSource('keyboard_dictation');
@@ -198,7 +251,7 @@ export function VoiceBar({
             if (e.key === 'Enter') void sendText();
           }}
         />
-        <button className="btn btn-primary" disabled={!transport || busy || !text.trim()} onClick={() => void sendText()}>
+        <button className="btn btn-primary" disabled={controlsDisabled || !text.trim()} onClick={() => void sendText()}>
           派活
         </button>
       </div>

@@ -1,6 +1,7 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   parsePairingInput,
+  WEBPUSH_UNSUBSCRIBE_PATH,
   type ExportedX25519KeyPair,
   type MobileApprovalItem,
   type MobileFeedSnapshot,
@@ -54,6 +55,32 @@ import {
   type ProfileGenerationGuard,
 } from './lib/feedState.js';
 import {
+  createApprovalSubmissionTracker,
+  createRefreshGenerationGuard,
+  deriveWriteFreezeState,
+  effectiveItemRevision,
+  isStructurallyValidFeed,
+  submissionKey,
+  type ApprovalSubmissionSnapshot,
+  type ApprovalSubmissionTracker,
+  type RefreshGenerationGuard,
+  type RefreshGenerationToken,
+  type WriteFreezeState,
+} from './lib/offlineState.js';
+import {
+  clearWebPushOwnerIfMatching,
+  disableWebPushForProfile,
+  enableWebPushForProfile,
+  getExistingSubscription,
+  readWebPushOwner,
+  reconcileWebPushOwnerOnLoad,
+  safeUnsubscribe,
+  type EnableWebPushResult,
+  type PushRegistrationLike,
+  type PushSubscriptionLike,
+  type WebPushOwnerRecord,
+} from './lib/webpushClient.js';
+import {
   DirectHttpTransport,
   E2eeWssTransport,
   type ConnectionProfile,
@@ -82,8 +109,23 @@ export interface WindowLike {
     origin?: string;
   };
   history?: { replaceState?: (data: unknown, title: string, url?: string) => void };
+  navigator?: { onLine?: boolean };
   addEventListener?: (type: string, listener: (event: WindowStorageEventLike) => void) => void;
   removeEventListener?: (type: string, listener: (event: WindowStorageEventLike) => void) => void;
+}
+
+export interface ServiceWorkerMessageEventLike {
+  data?: unknown;
+  source?: unknown;
+  origin?: string;
+}
+
+export interface ServiceWorkerMessageTargetLike {
+  controller?: unknown;
+  ready?: unknown;
+  getRegistration?: () => Promise<{ active?: unknown } | null | undefined>;
+  addEventListener?: (type: 'message', listener: (event: ServiceWorkerMessageEventLike) => void) => void;
+  removeEventListener?: (type: 'message', listener: (event: ServiceWorkerMessageEventLike) => void) => void;
 }
 
 export interface DecisionAuthState {
@@ -304,8 +346,209 @@ function resolveWindowTarget(explicit?: WindowLike): WindowLike | undefined {
     : undefined;
 }
 
+function readBrowserOnline(windowTarget?: WindowLike): boolean {
+  const nav = windowTarget?.navigator ?? (typeof navigator !== 'undefined' ? navigator : null);
+  return typeof nav?.onLine === 'boolean' ? nav.onLine : true;
+}
+
+function resolveServiceWorkerTarget(
+  explicit?: ServiceWorkerMessageTargetLike | null,
+): ServiceWorkerMessageTargetLike | null {
+  if (explicit !== undefined) return explicit;
+  const nav = typeof navigator !== 'undefined' ? navigator : null;
+  return (nav?.serviceWorker as unknown as ServiceWorkerMessageTargetLike | undefined) ?? null;
+}
+
+function isPushRegistrationLike(value: unknown): value is PushRegistrationLike {
+  return Boolean(value && typeof value === 'object' && 'pushManager' in value
+    && (value as PushRegistrationLike).pushManager);
+}
+
+function isThenable(value: unknown): value is PromiseLike<unknown> {
+  return Boolean(value && (typeof value === 'object' || typeof value === 'function')
+    && typeof (value as PromiseLike<unknown>).then === 'function');
+}
+
+function useResolvedPushRegistration(
+  explicit: PushRegistrationLike | null | undefined,
+  swTarget: ServiceWorkerMessageTargetLike | null,
+): { registration: PushRegistrationLike | null; readySettled: boolean } {
+  const [resolved, setResolved] = useState<{ registration: PushRegistrationLike | null; readySettled: boolean }>({
+    registration: null, readySettled: false,
+  });
+  const navReady = (globalThis as unknown as {
+    navigator?: { serviceWorker?: { ready?: unknown } };
+  }).navigator?.serviceWorker?.ready;
+  const ready = swTarget?.ready ?? navReady;
+  useEffect(() => {
+    if (explicit !== undefined) return;
+    let cancelled = false;
+    if (!isThenable(ready)) {
+      setResolved({ registration: null, readySettled: true });
+      return;
+    }
+    void Promise.resolve(ready).then((value) => {
+      if (!cancelled) setResolved({
+        registration: isPushRegistrationLike(value) ? value : null, readySettled: true,
+      });
+    }).catch(() => {
+      if (!cancelled) setResolved({ registration: null, readySettled: true });
+    });
+    return () => { cancelled = true; };
+  }, [explicit, ready]);
+  return explicit !== undefined
+    ? { registration: explicit, readySettled: true }
+    : resolved;
+}
+
+function useWebPushOpQueue() {
+  const reconcileSeqRef = useRef(0);
+  const tailRef = useRef<Promise<unknown>>(Promise.resolve());
+  const enqueueWebPushOp = useCallback(<T,>(op: (seq: number) => Promise<T>): Promise<T | undefined> => {
+    const run = tailRef.current.then(() => op(reconcileSeqRef.current));
+    tailRef.current = run.then(() => undefined, () => undefined);
+    return run;
+  }, []);
+  const coalesceReconcile = useCallback(<T,>(op: (seq: number) => Promise<T>): Promise<T | undefined> => {
+    const seq = ++reconcileSeqRef.current;
+    const run = tailRef.current.then(() => (seq === reconcileSeqRef.current ? op(seq) : undefined));
+    tailRef.current = run.then(() => undefined, () => undefined);
+    return run;
+  }, []);
+  return { reconcileSeqRef, enqueueWebPushOp, coalesceReconcile };
+}
+
+type WebPushOpQueue = ReturnType<typeof useWebPushOpQueue>;
+
+function useWebPushRuntime(
+  explicitRegistration: PushRegistrationLike | null | undefined,
+  serviceWorkerTarget: ServiceWorkerMessageTargetLike | null | undefined,
+  storage?: StorageLike,
+) {
+  const swTarget = resolveServiceWorkerTarget(serviceWorkerTarget);
+  const pushRegistrationState = useResolvedPushRegistration(explicitRegistration, swTarget);
+  const queue = useWebPushOpQueue();
+  const [webPushOwner, setWebPushOwner] = useState<WebPushOwnerRecord | null>(() => readWebPushOwner(storage));
+  const [webPushBusy, setWebPushBusy] = useState<boolean>(!pushRegistrationState.readySettled);
+  const pendingRemovalCleanupsRef = useRef<PendingRemovalCleanup[]>([]);
+  const syncWebPushOwner = useCallback(() => {
+    setWebPushOwner(readWebPushOwner(storage));
+  }, [storage]);
+  return {
+    swTarget, pushRegistrationState, queue, webPushOwner, webPushBusy, setWebPushBusy,
+    pendingRemovalCleanupsRef, syncWebPushOwner,
+  };
+}
+
+function isValidSwNavData(data: unknown): data is { fragment: string } {
+  if (!data || typeof data !== 'object' || Array.isArray(data)) return false;
+  const rec = data as Record<string, unknown>;
+  return rec.schema === 'synodx-sw-nav/1'
+    && rec.type === 'synodx_navigate'
+    && typeof rec.fragment === 'string';
+}
+
+async function isAuthorizedSwSender(
+  event: ServiceWorkerMessageEventLike,
+  swTarget: ServiceWorkerMessageTargetLike,
+  windowTarget?: WindowLike,
+): Promise<boolean> {
+  if (typeof event.origin === 'string' && event.origin.length > 0
+    && event.origin !== windowTarget?.location?.origin) return false;
+  if (!event.source) return false;
+  if (swTarget.controller && event.source === swTarget.controller) return true;
+  if (typeof swTarget.getRegistration !== 'function') return false;
+  try {
+    const reg = await swTarget.getRegistration();
+    return Boolean(reg?.active && event.source === reg.active);
+  } catch {
+    return false;
+  }
+}
+
+function decisionDisabledByTracker(
+  tracker: ApprovalSubmissionTracker,
+  args: {
+    entryId: string | null;
+    projectId: string;
+    feed?: MobileFeedSnapshot | null;
+    item: MobileApprovalItem;
+    decision: 'approve' | 'reject';
+  },
+): boolean {
+  if (!args.entryId) return false;
+  const snapshot = tracker.getState(submissionKey({
+    entryId: args.entryId,
+    projectId: args.projectId,
+    itemId: args.item.id,
+    kind: args.item.kind,
+  }));
+  if (snapshot.state === 'idle') return false;
+  if (snapshot.state === 'retry_eligible_same_decision') {
+    if (args.feed && effectiveItemRevision(args.item, args.feed) !== snapshot.submittedRevision) return true;
+    return snapshot.decision !== args.decision;
+  }
+  return true;
+}
+
 function hashForWindow(target: WindowLike | undefined): string {
   return typeof target?.location?.hash === 'string' ? target.location.hash : '';
+}
+
+export interface FreezeCoordinator {
+  isBrowserOnline: boolean;
+  isBrowserOnlineRef: React.RefObject<boolean>;
+  setBrowserOnline: (online: boolean) => void;
+  feedIsStale: boolean;
+  feedIsStaleRef: React.RefObject<boolean>;
+  setFeedIsStale: (stale: boolean) => void;
+  refreshGenRef: React.RefObject<RefreshGenerationGuard>;
+  approvalTrackerRef: React.RefObject<ApprovalSubmissionTracker>;
+  writeFreezeRef: React.RefObject<WriteFreezeState>;
+  primaryAuthBlockedRef: React.RefObject<boolean>;
+  bumpTracker: () => void;
+  onProfileScopeChange: () => void;
+  onConnFreezeChange: () => void;
+}
+
+function useFreezeCoordinator(windowTarget?: WindowLike): FreezeCoordinator {
+  const [isBrowserOnline, setBrowserOnlineState] = useState(() => readBrowserOnline(windowTarget));
+  const isBrowserOnlineRef = useRef(isBrowserOnline);
+  isBrowserOnlineRef.current = isBrowserOnline;
+  const [feedIsStale, setFeedIsStaleState] = useState(false);
+  const feedIsStaleRef = useRef(false);
+  const refreshGenRef = useRef(createRefreshGenerationGuard());
+  const approvalTrackerRef = useRef(createApprovalSubmissionTracker());
+  const writeFreezeRef = useRef<WriteFreezeState>({
+    frozen: true, stale: false, reason: 'no_profile', banner: null,
+  });
+  const primaryAuthBlockedRef = useRef(false);
+  const [, setTrackerVersion] = useState(0);
+  const setBrowserOnline = (online: boolean) => {
+    isBrowserOnlineRef.current = online;
+    setBrowserOnlineState((prev) => (prev === online ? prev : online));
+  };
+  const setFeedIsStale = (stale: boolean) => {
+    feedIsStaleRef.current = stale;
+    setFeedIsStaleState((prev) => (prev === stale ? prev : stale));
+  };
+  const bumpTracker = () => setTrackerVersion((v) => v + 1);
+  const onProfileScopeChange = () => {
+    refreshGenRef.current.advanceProfile();
+    approvalTrackerRef.current.resetAll();
+    setFeedIsStale(true);
+    bumpTracker();
+  };
+  const onConnFreezeChange = () => {
+    refreshGenRef.current.advanceConn();
+    setFeedIsStale(true);
+  };
+  return {
+    isBrowserOnline, isBrowserOnlineRef, setBrowserOnline,
+    feedIsStale, feedIsStaleRef, setFeedIsStale,
+    refreshGenRef, approvalTrackerRef, writeFreezeRef, primaryAuthBlockedRef, bumpTracker,
+    onProfileScopeChange, onConnFreezeChange,
+  };
 }
 
 export function projectQueryFor(projectId: string | null): { query: { project: string } } | undefined {
@@ -763,6 +1006,79 @@ export async function executeGuardedFeedRefresh(args: GuardedFeedRefreshArgs): P
   return applied && provenanceOk;
 }
 
+function resolveValidRefreshFeed(
+  body: unknown,
+  profile: ConnectionProfile | null,
+  activeProjectId: string | null,
+): { ok: true; feed: MobileFeedSnapshot }
+  | { ok: false; reason: 'host_mismatch' | 'project_mismatch' | 'invalid' | 'missing_profile' } {
+  if (!profile) return { ok: false, reason: 'missing_profile' };
+  if (!body || typeof body !== 'object' || Array.isArray(body)) return { ok: false, reason: 'invalid' };
+  const candidate = body as Record<string, unknown>;
+  const expectedHostId = profile.hostId;
+  if (candidate.host_id !== expectedHostId) return { ok: false, reason: 'host_mismatch' };
+  if (activeProjectId !== null && candidate.project_id !== activeProjectId) {
+    return { ok: false, reason: 'project_mismatch' };
+  }
+  const expectedProjectId = activeProjectId ?? (typeof candidate.project_id === 'string' ? candidate.project_id : '');
+  if (!isStructurallyValidFeed(body, expectedHostId, expectedProjectId)) return { ok: false, reason: 'invalid' };
+  const provenance = validateFeedProvenance(body as MobileFeedSnapshot, profile, activeProjectId);
+  if (!provenance.ok) {
+    return { ok: false, reason: provenance.reason === 'host_mismatch' ? 'host_mismatch' : 'project_mismatch' };
+  }
+  return { ok: true, feed: body as MobileFeedSnapshot };
+}
+
+interface FreezeGuardedRefreshArgs {
+  transport: RemoteTransport;
+  profileGenGuard: ProfileGenerationGuard;
+  profileGen: number;
+  refreshGen: RefreshGenerationGuard;
+  profile: ConnectionProfile | null;
+  activeProjectId: string | null;
+  onApply: (body: MobileFeedSnapshot) => void;
+  onClear: () => void;
+  onNotice: (notice: string) => void;
+  onSettled: (token: RefreshGenerationToken, ok: boolean, feed: MobileFeedSnapshot | null) => void;
+}
+
+async function executeFreezeGuardedFeedRefresh(args: FreezeGuardedRefreshArgs): Promise<boolean> {
+  const token = args.refreshGen.beginRefresh();
+  const isCurrent = () => args.refreshGen.isCurrent(token)
+    && args.profileGenGuard.isCurrent(args.profileGen);
+  let appliedFeed: MobileFeedSnapshot | null = null;
+  try {
+    const res = await args.transport.request<unknown>('GET', '/api/v1/mobile/feed', projectQueryFor(args.activeProjectId));
+    if (!isCurrent()) return false;
+    if (res.status !== 200 || !res.body) {
+      args.onNotice('拉取进度失败');
+      return false;
+    }
+    const resolved = resolveValidRefreshFeed(res.body, args.profile, args.activeProjectId);
+    if (!resolved.ok) {
+      if (resolved.reason === 'host_mismatch' || resolved.reason === 'project_mismatch'
+        || resolved.reason === 'missing_profile') {
+        args.onClear();
+        args.onNotice(resolved.reason === 'host_mismatch'
+          ? '主机来源不匹配，已拒绝显示进度'
+          : '进度来源不匹配，已拒绝显示进度');
+      } else {
+        // Malformed current-gen feed: keep last valid same-scope feed read-only and freeze writes.
+        args.onNotice('进度数据无效，已拒绝显示进度');
+      }
+      return false;
+    }
+    appliedFeed = resolved.feed;
+    args.onApply(resolved.feed);
+    return true;
+  } catch (err) {
+    if (isCurrent()) args.onNotice(err instanceof Error ? err.message : '拉取进度失败');
+    return false;
+  } finally {
+    if (isCurrent()) args.onSettled(token, appliedFeed !== null, appliedFeed);
+  }
+}
+
 export function isLiveDecisionAuthorized(args: {
   live: DecisionAuthState;
   guard: ProfileGenerationGuard;
@@ -806,6 +1122,7 @@ export interface GuardedApprovalDecisionArgs {
   onRefresh: () => Promise<boolean>;
   feedState?: BoundFeedState | null;
   hasAmbiguousDeepLink?: boolean;
+  writeFrozen?: boolean;
   liveAuth?: {
     live: DecisionAuthState;
     entryId: string | null;
@@ -828,8 +1145,9 @@ function decisionStillBoundToLiveFeed(args: GuardedApprovalDecisionArgs): boolea
   return true;
 }
 
-export async function executeGuardedApprovalDecision(args: GuardedApprovalDecisionArgs): Promise<boolean> {
+function canDispatchGuardedDecision(args: GuardedApprovalDecisionArgs): boolean {
   // Generation must already be current before any dispatch or side effect.
+  if (args.writeFrozen) return false;
   if (!args.guard.isCurrent(args.gen)) return false;
   if (args.routeAgreement === false) return false;
   const eligibility = canSubmitApprovalDecision({
@@ -861,10 +1179,13 @@ export async function executeGuardedApprovalDecision(args: GuardedApprovalDecisi
     profile: args.profile,
     activeProjectId: args.activeProjectId,
   })) return false;
-  if (!decisionStillBoundToLiveFeed(args)) return false;
+  return decisionStillBoundToLiveFeed(args);
+}
+
+export async function executeGuardedApprovalDecision(args: GuardedApprovalDecisionArgs): Promise<boolean> {
+  if (!canDispatchGuardedDecision(args)) return false;
   const req = buildApprovalRequest(args.item, args.decision, args.feed!.inbox_revision ?? 1, `pwa-${args.item.id}-${Date.now()}`);
-  if (!req) return false;
-  if (!decisionStillBoundToLiveFeed(args)) return false;
+  if (!req || !decisionStillBoundToLiveFeed(args)) return false;
   try {
     const res = await args.transport.request(req.method, req.path, decisionRequestOptions(args.activeProjectId, req.body));
     if (!args.guard.isCurrent(args.gen)) return false;
@@ -873,6 +1194,60 @@ export async function executeGuardedApprovalDecision(args: GuardedApprovalDecisi
     return res.status === 200;
   } catch (err) {
     if (args.guard.isCurrent(args.gen)) args.onNotice(err instanceof Error ? err.message : '审批失败');
+    return false;
+  }
+}
+
+interface TrackedDecisionArgs {
+  active: RemoteTransport;
+  capturedGen: number;
+  guard: ProfileGenerationGuard;
+  tracker: ApprovalSubmissionTracker;
+  entryId: string | null;
+  bumpTracker: () => void;
+  item: MobileApprovalItem;
+  decision: 'approve' | 'reject';
+  feed: MobileFeedSnapshot;
+  activeProjectId: string | null;
+  onNotice: (text: string) => void;
+  onRefresh: () => Promise<boolean>;
+}
+
+async function submitTrackedDecision(args: TrackedDecisionArgs): Promise<boolean> {
+  const begun = args.tracker.beginSubmit({
+    entryId: args.entryId ?? '',
+    hostId: args.feed.host_id,
+    projectId: args.feed.project_id,
+    itemId: args.item.id,
+    kind: args.item.kind,
+    decision: args.decision,
+    expectedRevision: effectiveItemRevision(args.item, args.feed),
+  });
+  if (!begun.ok) {
+    args.bumpTracker();
+    args.onNotice(begun.notice);
+    return false;
+  }
+  const req = buildApprovalRequest(args.item, args.decision, args.feed.inbox_revision, begun.idempotencyKey);
+  if (!req) return false;
+  args.bumpTracker();
+  try {
+    const res = await args.active.request(req.method, req.path, decisionRequestOptions(args.activeProjectId, req.body));
+    if (!args.guard.isCurrent(args.capturedGen)) return false;
+    const snap = args.tracker.recordResult(begun.key, { ok: true, status: res.status, body: res.body });
+    args.bumpTracker();
+    if (res.status === 200) {
+      args.onNotice(`已提交：${args.decision === 'approve' ? '批准' : '打回'}`);
+    } else if (snap.notice) args.onNotice(snap.notice);
+    if (snap.needsAutoRefresh) void args.onRefresh();
+    return res.status === 200;
+  } catch (err) {
+    if (args.guard.isCurrent(args.capturedGen)) {
+      const snap = args.tracker.recordResult(begun.key, { ok: false, error: err });
+      args.bumpTracker();
+      args.onNotice(snap.notice ?? (err instanceof Error ? err.message : '审批失败'));
+      if (snap.needsAutoRefresh) void args.onRefresh();
+    }
     return false;
   }
 }
@@ -906,10 +1281,11 @@ function FeedPanel({ feed, approvalsCount, onRefresh }: {
   );
 }
 
-function ApprovalsPanel({ approvals, highlightedApprovalId, onDecision }: {
+function ApprovalsPanel({ approvals, highlightedApprovalId, onDecision, isDecisionDisabled }: {
   approvals: MobileApprovalItem[];
   highlightedApprovalId?: string | null;
   onDecision: (item: MobileApprovalItem, decision: 'approve' | 'reject') => void;
+  isDecisionDisabled: (item: MobileApprovalItem, decision: 'approve' | 'reject') => boolean;
 }) {
   return (
     <div className="card">
@@ -934,8 +1310,16 @@ function ApprovalsPanel({ approvals, highlightedApprovalId, onDecision }: {
             <div style={{ fontSize: 13, color: 'var(--muted)' }}>{item.summary}</div>
             {item.kind === 'help_request' && (
               <div style={{ display: 'flex', gap: 8 }}>
-                <button className="btn btn-primary" onClick={() => onDecision(item, 'approve')}>批准</button>
-                <button className="btn btn-danger" onClick={() => onDecision(item, 'reject')}>打回</button>
+                <button
+                  className="btn btn-primary"
+                  disabled={isDecisionDisabled(item, 'approve')}
+                  onClick={() => onDecision(item, 'approve')}
+                >批准</button>
+                <button
+                  className="btn btn-danger"
+                  disabled={isDecisionDisabled(item, 'reject')}
+                  onClick={() => onDecision(item, 'reject')}
+                >打回</button>
               </div>
             )}
             {item.kind === 'turn_approval' && (
@@ -1019,7 +1403,7 @@ function SavedHostsPanel({ hosts, activeId, onSwitch, onRemove, onAddHost }: {
   );
 }
 
-function ConnectPanel({ draft, deviceKey, savedHosts, activeHostId, onDraftChange, onApply, onImportPairing, onCopyPublicKey, onResetKeys, onSwitchHost, onRemoveHost, onAddHost }: {
+function ConnectPanel({ draft, deviceKey, savedHosts, activeHostId, onDraftChange, onApply, onImportPairing, onCopyPublicKey, onResetKeys, onSwitchHost, onRemoveHost, onAddHost, webPushEnabled, webPushDisabled, webPushHint, onToggleWebPush }: {
   draft: ConnectionProfile;
   deviceKey: string;
   savedHosts: SavedHostEntry[];
@@ -1032,6 +1416,10 @@ function ConnectPanel({ draft, deviceKey, savedHosts, activeHostId, onDraftChang
   onSwitchHost: (entryId: string) => void;
   onRemoveHost: (entryId: string) => void;
   onAddHost: () => void;
+  webPushEnabled: boolean;
+  webPushDisabled: boolean;
+  webPushHint: string | null;
+  onToggleWebPush: () => void;
 }) {
   return (
     <div className="card">
@@ -1043,6 +1431,12 @@ function ConnectPanel({ draft, deviceKey, savedHosts, activeHostId, onDraftChang
         onRemove={onRemoveHost}
         onAddHost={onAddHost}
       />
+      <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+        <button className="btn" disabled={webPushDisabled} onClick={onToggleWebPush}>
+          {webPushEnabled ? '关闭 WebPush 通知' : '开启 WebPush 通知'}
+        </button>
+        {webPushHint && <div style={{ fontSize: 12, color: 'var(--muted)' }}>{webPushHint}</div>}
+      </div>
       <DeviceKeyRow deviceKey={deviceKey} onCopy={onCopyPublicKey} />
       <PairingImportBox onImport={onImportPairing} />
       <select
@@ -1148,12 +1542,24 @@ interface AppViewProps {
   onSwitchHost: (entryId: string) => void;
   onRemoveHost: (entryId: string) => void;
   onAddHost: () => void;
+  writeFreeze: WriteFreezeState;
+  isDecisionDisabled: (item: MobileApprovalItem, decision: 'approve' | 'reject') => boolean;
+  webPushEnabled: boolean;
+  webPushDisabled: boolean;
+  webPushHint: string | null;
+  onToggleWebPush: () => void;
 }
 
 function AppView(props: AppViewProps) {
   const { tab, setTab, title, connState, notice, feed, approvalsCount } = props;
   return (
-    <div className="app-shell" data-active-entry-id={props.localActiveEntryId ?? ''} data-missing-host-id={props.missingHostId ?? ''}>
+    <div
+      className="app-shell"
+      data-active-entry-id={props.localActiveEntryId ?? ''}
+      data-missing-host-id={props.missingHostId ?? ''}
+      data-write-frozen={props.writeFreeze.frozen ? 'true' : 'false'}
+      data-feed-stale={props.writeFreeze.stale ? 'true' : 'false'}
+    >
       <header className="topbar">
         <div>
           <strong style={{ fontSize: 16 }}>SynodX Remote</strong>
@@ -1173,6 +1579,11 @@ function AppView(props: AppViewProps) {
             {notice}
           </div>
         )}
+        {props.writeFreeze.banner && (
+          <div role="status" className="freeze-banner" data-freeze-reason={props.writeFreeze.reason}>
+            {props.writeFreeze.banner}
+          </div>
+        )}
         {props.ambiguousDeepLink && (
           <AmbiguousHostPicker ambiguous={props.ambiguousDeepLink} onPick={props.onPickAmbiguousHost} />
         )}
@@ -1184,6 +1595,7 @@ function AppView(props: AppViewProps) {
             approvals={feed?.pending_approvals ?? []}
             highlightedApprovalId={props.highlightedApprovalId}
             onDecision={props.onDecision}
+            isDecisionDisabled={props.isDecisionDisabled}
           />
         )}
         {tab === 'connect' && (
@@ -1200,10 +1612,19 @@ function AppView(props: AppViewProps) {
             onSwitchHost={props.onSwitchHost}
             onRemoveHost={props.onRemoveHost}
             onAddHost={props.onAddHost}
+            webPushEnabled={props.webPushEnabled}
+            webPushDisabled={props.webPushDisabled}
+            webPushHint={props.webPushHint}
+            onToggleWebPush={props.onToggleWebPush}
           />
         )}
       </main>
-      <VoiceBar transport={props.transport} projectId={feed?.project_id ?? 'default'} onDispatched={props.onNotice} />
+      <VoiceBar
+        transport={props.transport}
+        projectId={feed?.project_id ?? 'default'}
+        onDispatched={props.onNotice}
+        frozen={props.writeFreeze.frozen}
+      />
       <nav className="bottom-nav">
         <div className="bottom-nav-inner">
           <button className={`nav-tab ${tab === 'feed' ? 'active' : ''}`} onClick={() => setTab('feed')}>进度</button>
@@ -1221,6 +1642,9 @@ interface RemoteSessionOptions {
   transportFactory?: (profile: ConnectionProfile) => RemoteTransport;
   storage?: StorageLike;
   locks?: LockManagerLike;
+  windowTarget?: WindowLike;
+  freeze: FreezeCoordinator;
+  writeFreezeRef: React.RefObject<WriteFreezeState>;
   generationRef: React.RefObject<ProfileGenerationGuard>;
   decisionAuthRef: React.RefObject<DecisionAuthState>;
   liveFeedRef: React.RefObject<BoundFeedState | null>;
@@ -1236,11 +1660,20 @@ interface RemoteSessionOptions {
   onDecisionHandlerChange?: (handler: ((item: MobileApprovalItem, decision: 'approve' | 'reject') => Promise<void>) | null) => void;
 }
 
-function createSessionTransport(profile: ConnectionProfile, options: RemoteSessionOptions): RemoteTransport {
-  if (options.transportFactory) return options.transportFactory(profile);
+function createSessionTransportForProfile(
+  profile: ConnectionProfile,
+  transportFactory: ((profile: ConnectionProfile) => RemoteTransport) | undefined,
+  storage?: StorageLike,
+  locks?: LockManagerLike,
+): RemoteTransport {
+  if (transportFactory) return transportFactory(profile);
   return profile.mode === 'direct_http'
     ? new DirectHttpTransport(profile.directBaseUrl, profile.directToken)
-    : new E2eeWssTransport(profile, { storage: options.storage, locks: options.locks });
+    : new E2eeWssTransport(profile, { storage, locks });
+}
+
+function createSessionTransport(profile: ConnectionProfile, options: RemoteSessionOptions): RemoteTransport {
+  return createSessionTransportForProfile(profile, options.transportFactory, options.storage, options.locks);
 }
 
 function syncSessionDecisionAuth(
@@ -1380,6 +1813,9 @@ function dispatchSessionDecision(args: {
   liveFeedRef: React.RefObject<BoundFeedState | null>;
   localActiveEntryIdRef: React.RefObject<string | null>;
   activeProjectIdRef: React.RefObject<string | null>;
+  writeFreezeRef: React.RefObject<WriteFreezeState>;
+  tracker: ApprovalSubmissionTracker;
+  bumpTracker: () => void;
   onNotice: (text: string) => void;
   onRefresh: () => Promise<boolean>;
 }): Promise<boolean> {
@@ -1388,7 +1824,9 @@ function dispatchSessionDecision(args: {
   const localEntryId = args.localActiveEntryIdRef.current;
   const activeProjectId = args.activeProjectIdRef.current;
   if (
-    live === null || bound === null
+    args.writeFreezeRef.current.frozen
+    || args.decisionAuthRef.current.blocked
+    || live === null || bound === null
     || live.feedNonce !== bound.feedNonce
     || live.generation !== bound.generation
     || live.entryId !== localEntryId
@@ -1398,19 +1836,20 @@ function dispatchSessionDecision(args: {
     || args.routeAgreement === false
     || !(args.currentRouteAgreement?.() ?? true)
   ) return Promise.resolve(false);
-  return executeGuardedApprovalDecision({
+  const decisionArgs: GuardedApprovalDecisionArgs = {
     transport: args.active,
     guard: args.guard,
     gen: args.capturedGen,
     item: args.item,
     decision: args.decision,
-    feed: args.feedState?.feed ?? null,
+    feed: bound.feed,
     profile: args.profile,
     activeProjectId: args.activeProjectId,
     ambiguousDeepLink: args.ambiguousDeepLink,
     routeAgreement: args.routeAgreement,
-    feedState: args.feedState,
+    feedState: bound,
     hasAmbiguousDeepLink: Boolean(args.ambiguousDeepLink),
+    writeFrozen: args.writeFreezeRef.current.frozen,
     liveAuth: {
       live: args.decisionAuthRef.current,
       entryId: args.profile ? deriveHostEntryId(args.profile) : null,
@@ -1419,6 +1858,13 @@ function dispatchSessionDecision(args: {
     },
     onNotice: args.onNotice,
     onRefresh: args.onRefresh,
+  };
+  if (!canDispatchGuardedDecision(decisionArgs)) return Promise.resolve(false);
+  return submitTrackedDecision({
+    active: args.active, capturedGen: args.capturedGen, guard: args.guard,
+    tracker: args.tracker, entryId: localEntryId, bumpTracker: args.bumpTracker,
+    item: args.item, decision: args.decision, feed: bound.feed,
+    activeProjectId: args.activeProjectId, onNotice: args.onNotice, onRefresh: args.onRefresh,
   });
 }
 
@@ -1431,7 +1877,7 @@ function createSessionDecisionHandler(args: {
   activeProjectId: string | null;
   ambiguousDeepLink: AmbiguousDeepLink | null;
   setNotice: (notice: string | null) => void;
-  refreshFeed: (active: RemoteTransport | null, gen?: number, projectId?: string | null) => Promise<boolean>;
+  refreshFeed: (active: RemoteTransport | null, gen?: number, projectId?: string | null, manual?: boolean) => Promise<boolean>;
 }): (item: MobileApprovalItem, decision: 'approve' | 'reject') => Promise<void> {
   return async (item, decision) => {
     const active = args.sessionBinding?.transport ?? null;
@@ -1446,8 +1892,11 @@ function createSessionDecisionHandler(args: {
       decisionAuthRef: args.options.decisionAuthRef, liveFeedRef: args.options.liveFeedRef,
       localActiveEntryIdRef: args.options.localActiveEntryIdRef ?? { current: null },
       activeProjectIdRef: args.options.activeProjectIdRef ?? { current: args.activeProjectId },
+      writeFreezeRef: args.options.writeFreezeRef,
+      tracker: args.options.freeze.approvalTrackerRef.current,
+      bumpTracker: args.options.freeze.bumpTracker,
       onNotice: (text) => args.setNotice(text),
-      onRefresh: () => args.refreshFeed(active, capturedGen, args.activeProjectId),
+      onRefresh: () => args.refreshFeed(active, capturedGen, args.activeProjectId, false),
     });
   };
 }
@@ -1462,7 +1911,7 @@ function rebindSessionGeneration(args: {
   refreshFeed: (active: RemoteTransport | null, gen?: number, projectId?: string | null) => Promise<boolean>;
 }): void {
   const active = args.sessionBinding?.transport ?? null;
-  if (!active || args.options.decisionAuthRef.current.blocked) return;
+  if (!active || args.options.freeze.primaryAuthBlockedRef.current) return;
   const currentProfile = args.options.profileRef?.current ?? args.profile;
   if (!sameConnectionProfile(currentProfile, args.profile)
     || (args.options.activeProjectIdRef?.current ?? args.activeProjectId) !== args.activeProjectId) return;
@@ -1471,6 +1920,145 @@ function rebindSessionGeneration(args: {
   args.setSessionBinding({ transport: active, gen });
   args.options.syncDerivedDecisionBlock?.();
   void args.refreshFeed(active, gen, args.activeProjectId);
+}
+
+interface ConnStatusSinkArgs {
+  freeze: FreezeCoordinator;
+  writeFreezeRef: React.RefObject<WriteFreezeState>;
+  decisionAuthRef: React.RefObject<DecisionAuthState>;
+  liveFeedRef: React.RefObject<BoundFeedState | null>;
+  profile: ConnectionProfile | null;
+  connStateRef: React.RefObject<ConnectionStatus>;
+  setConnState: (state: ConnectionStatus) => void;
+  syncDerivedDecisionBlock?: () => void;
+}
+
+function applySessionConnStatus(args: ConnStatusSinkArgs, next: ConnectionStatus): void {
+  const prev = args.connStateRef.current;
+  args.setConnState(next);
+  args.connStateRef.current = next;
+  const wasOnline = prev.connected && prev.hostOnline && prev.phase !== 'revoked';
+  const isOnline = next.connected && next.hostOnline && next.phase !== 'revoked';
+  const freezeTrigger = !next.connected || !next.hostOnline || next.phase === 'revoked'
+    || (!wasOnline && isOnline);
+  if (!freezeTrigger) return;
+  args.freeze.onConnFreezeChange();
+  args.liveFeedRef.current = null;
+  args.decisionAuthRef.current.liveFeedNonce = null;
+  args.decisionAuthRef.current.feedGeneration = null;
+  args.writeFreezeRef.current = deriveWriteFreezeState({
+    isBrowserOnline: args.freeze.isBrowserOnlineRef.current,
+    connState: next,
+    feedIsStale: args.freeze.feedIsStaleRef.current,
+    authBlocked: args.freeze.primaryAuthBlockedRef.current,
+    hasProfile: args.profile !== null,
+  });
+  args.syncDerivedDecisionBlock?.();
+}
+
+function useBrowserOnlineFreeze(args: {
+  windowTarget?: WindowLike;
+  freeze: FreezeCoordinator;
+  decisionAuthRef: React.RefObject<DecisionAuthState>;
+  liveFeedRef: React.RefObject<BoundFeedState | null>;
+  onOnline: () => void;
+  onOffline?: () => void;
+}): void {
+  const onOnlineRef = useRef(args.onOnline);
+  onOnlineRef.current = args.onOnline;
+  const onOfflineRef = useRef(args.onOffline);
+  onOfflineRef.current = args.onOffline;
+  useEffect(() => {
+    if (!args.windowTarget?.addEventListener) return;
+    const onOnline = () => {
+      args.freeze.setBrowserOnline(true);
+      args.freeze.onConnFreezeChange();
+      args.liveFeedRef.current = null;
+      args.decisionAuthRef.current.liveFeedNonce = null;
+      onOnlineRef.current();
+    };
+    const onOffline = () => {
+      args.freeze.setBrowserOnline(false);
+      args.freeze.onConnFreezeChange();
+      args.liveFeedRef.current = null;
+      args.decisionAuthRef.current.liveFeedNonce = null;
+      onOfflineRef.current?.();
+    };
+    args.windowTarget.addEventListener('online', onOnline);
+    args.windowTarget.addEventListener('offline', onOffline);
+    return () => {
+      args.windowTarget?.removeEventListener?.('online', onOnline);
+      args.windowTarget?.removeEventListener?.('offline', onOffline);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [args.windowTarget]);
+}
+
+interface SessionRefreshArgs {
+  transport: RemoteTransport | null;
+  gen: number;
+  projectId: string | null;
+  manual: boolean;
+  profile: ConnectionProfile | null;
+  generationRef: React.RefObject<ProfileGenerationGuard>;
+  options: RemoteSessionOptions;
+  feedAcceptNonceRef: React.MutableRefObject<number>;
+  feedState: BoundFeedState | null;
+  setFeedState: (state: BoundFeedState | null) => void;
+  setNotice: (notice: string) => void;
+  syncFreezeState: (nextConn?: ConnectionStatus) => void;
+}
+
+function settleSessionFeedRefresh(
+  args: SessionRefreshArgs,
+  token: RefreshGenerationToken,
+  refreshOk: boolean,
+  feed: MobileFeedSnapshot | null,
+): void {
+  const freeze = args.options.freeze;
+  if (!freeze.refreshGenRef.current.isCurrent(token)) return;
+  if (refreshOk) {
+    freeze.setFeedIsStale(false);
+  } else {
+    args.options.liveFeedRef.current = null;
+    args.options.decisionAuthRef.current.feedGeneration = null;
+    args.options.decisionAuthRef.current.liveFeedNonce = null;
+    freeze.setFeedIsStale(true);
+    args.syncFreezeState();
+  }
+  const notices = freeze.approvalTrackerRef.current.reconcileWithFeed(
+    args.options.localActiveEntryIdRef?.current ?? '',
+    feed ?? args.feedState?.feed ?? null,
+    { manual: args.manual, refreshOk },
+  );
+  if (notices.length > 0) {
+    freeze.bumpTracker();
+    const text = notices.find((n) => n.notice)?.notice;
+    if (text && args.generationRef.current.isCurrent(args.gen)) args.setNotice(text);
+  }
+  args.syncFreezeState();
+}
+
+async function runSessionFeedRefresh(args: SessionRefreshArgs): Promise<boolean> {
+  if (!args.transport) return false;
+  return executeFreezeGuardedFeedRefresh({
+    transport: args.transport,
+    profileGenGuard: args.generationRef.current,
+    profileGen: args.gen,
+    refreshGen: args.options.freeze.refreshGenRef.current,
+    profile: args.profile,
+    activeProjectId: args.projectId,
+    onApply: (body) => acceptBoundFeed({
+      body, gen: args.gen, projectId: args.projectId, profile: args.profile,
+      feedAcceptNonceRef: args.feedAcceptNonceRef,
+      decisionAuthRef: args.options.decisionAuthRef,
+      liveFeedRef: args.options.liveFeedRef,
+      setFeedState: args.setFeedState,
+    }),
+    onClear: () => clearBoundFeed(args.options.decisionAuthRef, args.options.liveFeedRef, args.setFeedState),
+    onNotice: (text) => { if (args.generationRef.current.isCurrent(args.gen)) args.setNotice(text); },
+    onSettled: (token, ok, feed) => settleSessionFeedRefresh(args, token, ok, feed),
+  });
 }
 
 function useRemoteSession(
@@ -1484,54 +2072,58 @@ function useRemoteSession(
 ) {
   const [sessionBinding, setSessionBinding] = useState<{ transport: RemoteTransport; gen: number } | null>(null);
   const [connState, setConnState] = useState<ConnectionStatus>(INITIAL_CONN_STATE);
+  const connStateRef = useRef(connState);
+  connStateRef.current = connState;
   const [feedState, setFeedState] = useState<BoundFeedState | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const feedAcceptNonceRef = useRef(0);
   const generationRef = options.generationRef;
   const transport = sessionBinding?.transport ?? null;
   const sessionGen = sessionBinding?.gen ?? 0;
-  const refreshFeed = async (
+  const syncFreezeState = (nextConn: ConnectionStatus = connStateRef.current) => {
+    options.writeFreezeRef.current = deriveWriteFreezeState({
+      isBrowserOnline: options.freeze.isBrowserOnlineRef.current,
+      connState: nextConn,
+      feedIsStale: options.freeze.feedIsStaleRef.current,
+      authBlocked: options.freeze.primaryAuthBlockedRef.current,
+      hasProfile: profile !== null,
+    });
+    options.syncDerivedDecisionBlock?.();
+  };
+  const applyConnStatus = (next: ConnectionStatus) => applySessionConnStatus({
+    freeze: options.freeze, writeFreezeRef: options.writeFreezeRef,
+    decisionAuthRef: options.decisionAuthRef, liveFeedRef: options.liveFeedRef,
+    profile, connStateRef, setConnState, syncDerivedDecisionBlock: options.syncDerivedDecisionBlock,
+  }, next);
+  const refreshFeed = (
     active: RemoteTransport | null = transport,
     gen = generationRef.current.current(),
     projectId: string | null = activeProjectId,
-  ) => {
-    if (!active) return false;
-    const applied = await executeGuardedFeedRefresh({
-      transport: active,
-      guard: generationRef.current,
-      gen,
-      profile,
-      activeProjectId: projectId,
-      onApply: (body) => acceptBoundFeed({
-        body, gen, projectId, profile, feedAcceptNonceRef,
-        decisionAuthRef: options.decisionAuthRef, liveFeedRef: options.liveFeedRef, setFeedState,
-      }),
-      onClear: () => clearBoundFeed(options.decisionAuthRef, options.liveFeedRef, setFeedState),
-      onNotice: (text) => {
-        if (generationRef.current.isCurrent(gen)) {
-          options.liveFeedRef.current = null;
-          options.decisionAuthRef.current.feedGeneration = null;
-          options.decisionAuthRef.current.liveFeedNonce = null;
-        }
-        setNotice(text);
-      },
-    });
-    if (!applied && generationRef.current.isCurrent(gen)) {
-      options.liveFeedRef.current = null;
-      options.decisionAuthRef.current.feedGeneration = null;
-      options.decisionAuthRef.current.liveFeedNonce = null;
-    }
-    return applied;
-  };
+    manual = false,
+  ): Promise<boolean> => runSessionFeedRefresh({
+    transport: active, gen, projectId, manual, profile, generationRef, options,
+    feedAcceptNonceRef, feedState, setFeedState, setNotice, syncFreezeState,
+  });
+  const refreshFeedWithOptions = (opts: { manual?: boolean } = {}) =>
+    refreshFeed(undefined, undefined, undefined, opts.manual ?? false);
+  useBrowserOnlineFreeze({
+    windowTarget: options.windowTarget, freeze: options.freeze,
+    decisionAuthRef: options.decisionAuthRef, liveFeedRef: options.liveFeedRef,
+    onOnline: () => { syncFreezeState(); void refreshFeed(); },
+    onOffline: () => { syncFreezeState(); },
+  });
   useEffect(() => {
     const gen = generationRef.current.advance();
+    options.freeze.onProfileScopeChange();
     syncSessionDecisionAuth(options.decisionAuthRef, profile, activeProjectId, gen);
-    options.syncDerivedDecisionBlock?.();
+    setConnState(INITIAL_CONN_STATE);
+    connStateRef.current = INITIAL_CONN_STATE;
+    syncFreezeState(INITIAL_CONN_STATE);
     options.liveFeedRef.current = null;
     setFeedState(null);
     setSessionBinding(null);
     const dispose = startSessionTransportBinding({
-      profile, gen, options, setTab, setDraft, setConnState, setSessionBinding,
+      profile, gen, options, setTab, setDraft, setConnState: applyConnStatus, setSessionBinding,
       refresh: (active, activeGen) => { void refreshFeed(active, activeGen); },
     });
     options.onSessionEstablished?.();
@@ -1559,7 +2151,10 @@ function useRemoteSession(
     return () => options.onDecisionHandlerChange?.(null);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [handleDecision, options.onDecisionHandlerChange]);
-  return { transport, sessionGen, connState, feedState, setFeedState, notice, setNotice, generationRef, refreshFeed, handleDecision };
+  return {
+    transport, sessionGen, connState, connStateRef, feedState, setFeedState, notice, setNotice,
+    generationRef, refreshFeed, refreshFeedWithOptions, handleDecision, applyConnStatus, syncFreezeState,
+  };
 }
 
 interface DeviceBootstrapArgs {
@@ -2040,10 +2635,166 @@ function useProfileActions(args: ProfileActionsArgs) {
   };
 }
 
+interface PendingRemovalCleanup {
+  owner: WebPushOwnerRecord;
+  endpoint: string;
+}
+
+interface OldHostCleanupContext {
+  hostBook: HostProfileBook;
+  activeTransport: RemoteTransport | null;
+  activeEntryId: string | null;
+  activeProfile: ConnectionProfile | null;
+  connStateRef: React.RefObject<ConnectionStatus>;
+  transportFactory?: (profile: ConnectionProfile) => RemoteTransport;
+  storage?: StorageLike;
+  locks?: LockManagerLike;
+  oldHostCleanupTimeoutMs?: number;
+}
+
+async function runAppBounded<T>(promise: Promise<T>, timeoutMs: number): Promise<T | undefined> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<undefined>((resolve) => {
+        timer = setTimeout(() => resolve(undefined), timeoutMs);
+      }),
+    ]);
+  } catch {
+    return undefined;
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
+function sameTransportScope(a: ConnectionProfile, b: ConnectionProfile): boolean {
+  return a.hostId === b.hostId
+    && a.deviceId === b.deviceId
+    && (a.keyEpoch ?? 1) === (b.keyEpoch ?? 1);
+}
+
+function canReuseActiveTransport(ctx: OldHostCleanupContext, entry: SavedHostEntry): boolean {
+  const conn = ctx.connStateRef.current;
+  if (!ctx.activeTransport || !conn.connected || !conn.hostOnline) return false;
+  if (ctx.activeEntryId === entry.id) return true;
+  return ctx.activeProfile !== null && sameTransportScope(ctx.activeProfile, entry.profile);
+}
+
+async function postViaTemporaryTransport(
+  ctx: OldHostCleanupContext,
+  entry: SavedHostEntry,
+  endpoint: string,
+): Promise<void> {
+  const timeoutMs = ctx.oldHostCleanupTimeoutMs ?? 1500;
+  const deadline = Date.now() + timeoutMs;
+  const temp = createSessionTransportForProfile(
+    entry.profile, ctx.transportFactory, ctx.storage, ctx.locks,
+  );
+  let offStatus: (() => void) | undefined;
+  try {
+    const ready = await new Promise<boolean>((resolve) => {
+      let done = false;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const finish = (ok: boolean) => {
+        if (done) return;
+        done = true;
+        if (timer !== undefined) clearTimeout(timer);
+        offStatus?.();
+        resolve(ok);
+      };
+      timer = setTimeout(() => finish(false), timeoutMs);
+      offStatus = temp.onStatus((status) => {
+        if (status.connected && status.hostOnline) finish(true);
+      });
+    });
+    if (!ready) return;
+    await runAppBounded(
+      temp.request('POST', WEBPUSH_UNSUBSCRIBE_PATH, { body: { endpoint } }),
+      Math.max(1, deadline - Date.now()),
+    );
+  } catch {
+    // Best-effort cleanup on an offline or removed old host.
+  } finally {
+    offStatus?.();
+    temp.close();
+  }
+}
+
+async function postRemoteUnsubscribeForEntry(
+  ctx: OldHostCleanupContext,
+  entry: SavedHostEntry | undefined,
+  endpoint: string,
+): Promise<void> {
+  if (!entry) return;
+  if (canReuseActiveTransport(ctx, entry)) {
+    await runAppBounded(
+      Promise.resolve().then(() => ctx.activeTransport!.request(
+        'POST', WEBPUSH_UNSUBSCRIBE_PATH, { body: { endpoint } },
+      )),
+      ctx.oldHostCleanupTimeoutMs ?? 1500,
+    );
+    return;
+  }
+  await postViaTemporaryTransport(ctx, entry, endpoint);
+}
+
+async function postRemoteOldHostUnsubscribe(
+  ctx: OldHostCleanupContext,
+  owner: { entryId: string; endpoint: string },
+): Promise<void> {
+  const entry = ctx.hostBook.hosts.find((h) => h.id === owner.entryId);
+  await postRemoteUnsubscribeForEntry(ctx, entry, owner.endpoint);
+}
+
+async function flushPendingRemovalCleanup(
+  registration: PushRegistrationLike | null | undefined,
+  storage: StorageLike | undefined,
+  pending: PendingRemovalCleanup,
+): Promise<void> {
+  const existing = await getExistingSubscription(registration ?? null);
+  if (existing?.endpoint === pending.endpoint) {
+    await safeUnsubscribe(existing);
+  }
+  clearWebPushOwnerIfMatching(pending.owner, storage);
+}
+
+async function cleanupWebPushForRemovedHost(args: {
+  entryId: string;
+  hostBook: HostProfileBook;
+  cleanupCtx: OldHostCleanupContext;
+  registration?: PushRegistrationLike | null;
+  storage?: StorageLike;
+  pendingRemovalCleanupsRef?: React.RefObject<PendingRemovalCleanup[]>;
+  syncWebPushOwner?: () => void;
+}): Promise<void> {
+  const owner = readWebPushOwner(args.storage);
+  if (!owner || owner.entryId !== args.entryId) return;
+  const pending: PendingRemovalCleanup = { owner, endpoint: owner.endpoint };
+  await postRemoteOldHostUnsubscribe(args.cleanupCtx, { entryId: owner.entryId, endpoint: pending.endpoint });
+  if (args.registration) {
+    const existing = await getExistingSubscription(args.registration);
+    if (existing?.endpoint === pending.endpoint) await safeUnsubscribe(existing);
+    clearWebPushOwnerIfMatching(owner, args.storage);
+  } else {
+    args.pendingRemovalCleanupsRef?.current.push(pending);
+  }
+  args.syncWebPushOwner?.();
+}
+
 interface HostControlsArgs {
   storage?: StorageLike;
   locks?: LockManagerLike;
   windowTarget?: WindowLike;
+  oldHostCleanupTimeoutMs?: number;
+  transportFactory?: (profile: ConnectionProfile) => RemoteTransport;
+  activeTransport?: RemoteTransport | null;
+  activeProfile?: ConnectionProfile | null;
+  connStateRef?: React.RefObject<ConnectionStatus>;
+  pendingRemovalCleanupsRef?: React.RefObject<PendingRemovalCleanup[]>;
+  syncWebPushOwner?: () => void;
+  pushRegistration?: PushRegistrationLike | null;
+  webPushOpQueue: WebPushOpQueue;
   hostBook: HostProfileBook;
   activeProjectId: string | null;
   activeProjectIdRef: React.RefObject<string | null>;
@@ -2237,6 +2988,14 @@ function useHostBookControls(args: HostControlsArgs) {
     if (guard.identityResetBarrierRef.current || guard.deviceKeysRef.current === null) return;
     const hadPendingNav = guard.pendingNavRef.current !== null;
     const start = beginGuardedWriter(guard, { incrementNav: false, block: true });
+    const cleanupCtx: OldHostCleanupContext = {
+      hostBook, activeTransport: args.activeTransport ?? null,
+      activeEntryId: guard.localActiveEntryIdRef.current,
+      activeProfile: args.activeProfile ?? null,
+      connStateRef: args.connStateRef ?? { current: INITIAL_CONN_STATE },
+      transportFactory: args.transportFactory, storage, locks,
+      oldHostCleanupTimeoutMs: args.oldHostCleanupTimeoutMs,
+    };
     try {
       await removeHostProfileLocked(hostBook, entryId, {
         storage, locks,
@@ -2254,6 +3013,11 @@ function useHostBookControls(args: HostControlsArgs) {
         args.disambiguatedChoiceRef.current = null;
       }
       setNotice('已移除已保存主机');
+      void args.webPushOpQueue.enqueueWebPushOp(() => cleanupWebPushForRemovedHost({
+        entryId, hostBook, cleanupCtx, registration: args.pushRegistration, storage,
+        pendingRemovalCleanupsRef: args.pendingRemovalCleanupsRef,
+        syncWebPushOwner: args.syncWebPushOwner,
+      }));
     } catch {
       if (isMutationStale(guard, start.startIdentityEpoch, start.navEpoch)) return;
       restoreFailedWriterBlock(guard);
@@ -2449,6 +3213,12 @@ interface AppControllerArgs {
   storage?: StorageLike;
   locks?: LockManagerLike;
   transportFactory?: (profile: ConnectionProfile) => RemoteTransport;
+  freeze: FreezeCoordinator;
+  connStateRef?: React.RefObject<ConnectionStatus>;
+  pendingRemovalCleanupsRef?: React.RefObject<PendingRemovalCleanup[]>;
+  syncWebPushOwner?: () => void;
+  pushRegistration?: PushRegistrationLike | null;
+  webPushOpQueue: WebPushOpQueue;
   generationRef: React.RefObject<ProfileGenerationGuard>;
   decisionAuthRef: React.RefObject<DecisionAuthState>;
   disposeLiveTransportRef: React.RefObject<(() => void) | null>;
@@ -2572,6 +3342,39 @@ function blockAppIdentityReset(args: AppControllerArgs): void {
   args.syncDerivedDecisionBlock();
 }
 
+function buildRemoteSessionOptions(args: AppControllerArgs): RemoteSessionOptions {
+  return {
+    transportFactory: args.transportFactory, storage: args.storage, locks: args.locks,
+    windowTarget: args.windowTarget, freeze: args.freeze, writeFreezeRef: args.freeze.writeFreezeRef,
+    generationRef: args.generationRef, decisionAuthRef: args.decisionAuthRef,
+    liveFeedRef: args.mutationGuard.liveFeedRef,
+    localActiveEntryIdRef: args.localActiveEntryIdRef,
+    activeProjectIdRef: args.activeProjectIdRef,
+    profileRef: args.profileRef,
+    navSettledHandlerRef: args.navSettledRef,
+    syncDerivedDecisionBlock: args.syncDerivedDecisionBlock,
+    routeAgreement: () => doesSelectionAgreeWithCurrentRoute(
+      hashForWindow(args.windowTarget),
+      args.hostBookRef.current,
+      args.localActiveEntryIdRef.current,
+      args.activeProjectIdRef.current,
+      args.missingHostIdRef.current,
+      args.ambiguousDeepLinkRef.current,
+      args.disambiguatedChoiceRef.current,
+    ),
+    disposeLiveTransportRef: args.disposeLiveTransportRef,
+    identityResetBarrierRef: args.mutationGuard.identityResetBarrierRef,
+    onSessionEstablished: () => {
+      const pending = args.mutationGuard.pendingNavRef.current;
+      if (!pending || pending.projectId === undefined) return;
+      if (pending.hostId !== undefined && pending.hostId !== args.profile?.hostId) return;
+      if (pending.projectId !== args.activeProjectId) return;
+      args.mutationGuard.completePendingNav(pending.epoch);
+    },
+    onDecisionHandlerChange: args.onDecisionHandlerChange,
+  };
+}
+
 function useAppController(args: AppControllerArgs) {
   const common = {
     setHostBook: args.setHostBook,
@@ -2587,35 +3390,7 @@ function useAppController(args: AppControllerArgs) {
   };
   const session = useRemoteSession(
     args.profile, args.activeProjectId, args.sessionEpoch, args.ambiguousDeepLink,
-    {
-      transportFactory: args.transportFactory, storage: args.storage, locks: args.locks,
-      generationRef: args.generationRef, decisionAuthRef: args.decisionAuthRef,
-      liveFeedRef: args.mutationGuard.liveFeedRef,
-      localActiveEntryIdRef: args.localActiveEntryIdRef,
-      activeProjectIdRef: args.activeProjectIdRef,
-      profileRef: args.profileRef,
-      navSettledHandlerRef: args.navSettledRef,
-      syncDerivedDecisionBlock: args.syncDerivedDecisionBlock,
-      routeAgreement: () => doesSelectionAgreeWithCurrentRoute(
-        hashForWindow(args.windowTarget),
-        args.hostBookRef.current,
-        args.localActiveEntryIdRef.current,
-        args.activeProjectIdRef.current,
-        args.missingHostIdRef.current,
-        args.ambiguousDeepLinkRef.current,
-        args.disambiguatedChoiceRef.current,
-      ),
-      disposeLiveTransportRef: args.disposeLiveTransportRef,
-      identityResetBarrierRef: args.mutationGuard.identityResetBarrierRef,
-      onSessionEstablished: () => {
-        const pending = args.mutationGuard.pendingNavRef.current;
-        if (!pending || pending.projectId === undefined) return;
-        if (pending.hostId !== undefined && pending.hostId !== args.profile?.hostId) return;
-        if (pending.projectId !== args.activeProjectId) return;
-        args.mutationGuard.completePendingNav(pending.epoch);
-      },
-      onDecisionHandlerChange: args.onDecisionHandlerChange,
-    },
+    buildRemoteSessionOptions(args),
     args.setTab, args.setDraft,
   );
   useDeviceBootstrap({
@@ -2642,6 +3417,11 @@ function useAppController(args: AppControllerArgs) {
   const appActions = makeAppActions(args, common, session.setNotice, clearFeedState);
   const controls = useHostBookControls({
     ...common, storage: args.storage, locks: args.locks, windowTarget: args.windowTarget,
+    transportFactory: args.transportFactory, activeTransport: session.transport,
+    activeProfile: args.profile, connStateRef: args.connStateRef ?? session.connStateRef,
+    pendingRemovalCleanupsRef: args.pendingRemovalCleanupsRef,
+    syncWebPushOwner: args.syncWebPushOwner,
+    pushRegistration: args.pushRegistration, webPushOpQueue: args.webPushOpQueue,
     hostBook: args.hostBook, activeProjectId: args.activeProjectId,
     activeProjectIdRef: args.activeProjectIdRef,
     ambiguousDeepLink: args.ambiguousDeepLink, deviceKeys: args.deviceKeys,
@@ -2667,7 +3447,7 @@ function useAppController(args: AppControllerArgs) {
     tryReleaseIdentityResetBarrier: args.tryReleaseIdentityResetBarrier,
     clearNotice: () => session.setNotice(null),
   });
-  return { session, actions, controls };
+  return { session, actions, controls, appActions };
 }
 
 export interface AppProps {
@@ -2675,7 +3455,10 @@ export interface AppProps {
   storage?: StorageLike;
   locks?: LockManagerLike;
   windowTarget?: WindowLike;
+  serviceWorkerTarget?: ServiceWorkerMessageTargetLike | null;
+  pushRegistration?: PushRegistrationLike | null;
   onDecisionHandlerChange?: (handler: ((item: MobileApprovalItem, decision: 'approve' | 'reject') => Promise<void>) | null) => void;
+  oldHostCleanupTimeoutMs?: number;
 }
 
 interface InitialDeepLinkState {
@@ -2751,18 +3534,51 @@ function loadInitialAppState(storage?: StorageLike, windowTarget?: WindowLike) {
   return { book, state, clearPending };
 }
 
+interface DerivedDecisionBlockRefs {
+  missingHostIdRef: React.RefObject<string | null>;
+  ambiguousDeepLinkRef: React.RefObject<AmbiguousDeepLink | null>;
+  localActiveEntryIdRef: React.RefObject<string | null>;
+  hostBookRef: React.RefObject<HostProfileBook>;
+  activeProjectIdRef: React.RefObject<string | null>;
+  disambiguatedChoiceRef: React.RefObject<DisambiguatedChoice | null>;
+  writeFreezeRef: React.RefObject<WriteFreezeState>;
+  primaryAuthBlockedRef: React.RefObject<boolean>;
+  windowTarget?: WindowLike;
+}
+
+function derivePrimaryDecisionBlocked(
+  refs: DerivedDecisionBlockRefs,
+  guards: { identityResetBarrier: boolean; pendingNav: boolean },
+): boolean {
+  const routeAgrees = doesSelectionAgreeWithCurrentRoute(
+    hashForWindow(refs.windowTarget),
+    refs.hostBookRef.current,
+    refs.localActiveEntryIdRef.current,
+    refs.activeProjectIdRef.current,
+    refs.missingHostIdRef.current,
+    refs.ambiguousDeepLinkRef.current,
+    refs.disambiguatedChoiceRef.current,
+  );
+  return guards.identityResetBarrier
+    || guards.pendingNav
+    || refs.missingHostIdRef.current !== null
+    || refs.ambiguousDeepLinkRef.current !== null
+    || refs.localActiveEntryIdRef.current === null
+    || !routeAgrees;
+}
+
+function deriveDecisionBlocked(
+  refs: DerivedDecisionBlockRefs,
+  guards: { identityResetBarrier: boolean; pendingNav: boolean },
+): boolean {
+  return derivePrimaryDecisionBlocked(refs, guards) || refs.writeFreezeRef.current.frozen;
+}
+
 function useDecisionAuthGuard(
   initialBlocked: boolean,
-  refs: {
-    missingHostIdRef: React.RefObject<string | null>;
-    ambiguousDeepLinkRef: React.RefObject<AmbiguousDeepLink | null>;
-    localActiveEntryIdRef: React.RefObject<string | null>;
+  refs: DerivedDecisionBlockRefs & {
     deviceKeysRef: React.RefObject<ExportedX25519KeyPair | null>;
     liveFeedRef: React.RefObject<BoundFeedState | null>;
-    hostBookRef: React.RefObject<HostProfileBook>;
-    activeProjectIdRef: React.RefObject<string | null>;
-    disambiguatedChoiceRef: React.RefObject<DisambiguatedChoice | null>;
-    windowTarget?: WindowLike;
     onNavTransition?: () => void;
     onNavSettled?: () => void;
   },
@@ -2780,22 +3596,15 @@ function useDecisionAuthGuard(
     ...BLOCKED_DECISION_AUTH,
     blocked: initialBlocked || initialIdentityResetBlocked,
   });
+  const deriveCurrentPrimaryBlocked = () => derivePrimaryDecisionBlocked(refs, {
+    identityResetBarrier: identityResetBarrierRef.current,
+    pendingNav: pendingNavRef.current !== null,
+  });
+  refs.primaryAuthBlockedRef.current = deriveCurrentPrimaryBlocked();
   const syncDerivedDecisionBlock = () => {
-    const routeAgrees = doesSelectionAgreeWithCurrentRoute(
-      hashForWindow(refs.windowTarget),
-      refs.hostBookRef.current,
-      refs.localActiveEntryIdRef.current,
-      refs.activeProjectIdRef.current,
-      refs.missingHostIdRef.current,
-      refs.ambiguousDeepLinkRef.current,
-      refs.disambiguatedChoiceRef.current,
-    );
-    const blocked = identityResetBarrierRef.current
-      || pendingNavRef.current !== null
-      || refs.missingHostIdRef.current !== null
-      || refs.ambiguousDeepLinkRef.current !== null
-      || refs.localActiveEntryIdRef.current === null
-      || !routeAgrees;
+    const primaryBlocked = deriveCurrentPrimaryBlocked();
+    refs.primaryAuthBlockedRef.current = primaryBlocked;
+    const blocked = primaryBlocked || refs.writeFreezeRef.current.frozen;
     decisionAuthRef.current = { ...decisionAuthRef.current, blocked };
   };
   const invalidateLiveFeedForNav = (target?: NavTarget) => {
@@ -2898,65 +3707,81 @@ function useAppLocalState(storage?: StorageLike, windowTarget?: WindowLike) {
   };
 }
 
+function reconcileAppBookFromStorage(args: {
+  local: ReturnType<typeof useAppLocalState>;
+  guard: AppMutationGuard;
+  storage?: StorageLike;
+  windowTarget?: WindowLike;
+}): HostProfileBook {
+  const { local, guard, storage, windowTarget } = args;
+  const {
+    hostBookRef, deferredStorageSyncRef, localActiveEntryIdRef, liveFeedRef,
+    clearFeedUiRef, ambiguousDeepLinkRef, activeProjectIdRef, disambiguatedChoiceRef,
+    commitHostBook, setMissingHostIdState, setAmbiguousDeepLinkState,
+    setActiveProjectIdState, setHighlightedApprovalId, setProfileState,
+  } = local;
+  const freshBook = loadHostProfileBook(storage);
+  commitHostBook(freshBook);
+  deferredStorageSyncRef.current = false;
+  const rawHash = hashForWindow(windowTarget);
+  const route = parseDeepLinkHash(rawHash);
+  let routeHostMissing = false;
+  if (route?.hostId && !disambiguatedCandidateMatches(
+    disambiguatedChoiceRef.current, rawHash, freshBook,
+    localActiveEntryIdRef.current, activeProjectIdRef.current,
+  )) {
+    const resolved = resolveDeepLinkForHostBook(route, freshBook);
+    if (resolved.kind === 'host_not_found') {
+      routeHostMissing = true;
+      setMissingHostIdState(route.hostId);
+    } else if (resolved.kind === 'ambiguous_host') {
+      setAmbiguousDeepLinkState({ ...resolved, explicitHostId: route.hostId });
+    }
+  }
+  const localEntryId = localActiveEntryIdRef.current;
+  const localEntryDeleted = localEntryId !== null
+    && !freshBook.hosts.some((host) => host.id === localEntryId);
+  if (disambiguatedChoiceRef.current
+    && !freshBook.hosts.some((host) => host.id === disambiguatedChoiceRef.current!.entryId)) {
+    disambiguatedChoiceRef.current = null;
+  }
+  if (routeHostMissing) {
+    setActiveProjectIdState(null);
+    setHighlightedApprovalId(null);
+    setAmbiguousDeepLinkState(null);
+  }
+  if (routeHostMissing || localEntryDeleted) {
+    liveFeedRef.current = null;
+    guard.decisionAuthRef.current.liveFeedNonce = null;
+    guard.decisionAuthRef.current.feedGeneration = null;
+    clearFeedUiRef.current?.();
+    setProfileState(null);
+  }
+  guard.syncDerivedDecisionBlock();
+  return freshBook;
+}
+
 function useAppGuardAndHandlers(
   local: ReturnType<typeof useAppLocalState>,
+  freeze: FreezeCoordinator,
   storage?: StorageLike,
   windowTarget?: WindowLike,
 ) {
   const {
-    initialDeepLink, clearPending, hostBookRef, deferredStorageSyncRef,
-    localActiveEntryIdRef, liveFeedRef, clearFeedUiRef, missingHostIdRef,
-    ambiguousDeepLinkRef, deviceKeysRef, activeProjectIdRef, profileRef,
-    disambiguatedChoiceRef, navSettledRef, commitHostBook, setMissingHostIdState, setAmbiguousDeepLinkState,
-    setActiveProjectIdState, setHighlightedApprovalId, setLocalActiveEntryIdState, setDeviceKeysState, setProfileState, setSessionEpoch,
+    initialDeepLink, clearPending, hostBookRef,
+    localActiveEntryIdRef, deviceKeysRef, activeProjectIdRef, profileRef,
+    missingHostIdRef, ambiguousDeepLinkRef, disambiguatedChoiceRef,
+    navSettledRef, setMissingHostIdState, setAmbiguousDeepLinkState,
+    setActiveProjectIdState, setDeviceKeysState, setProfileState, setLocalActiveEntryIdState,
+    setSessionEpoch,
   } = local;
-  const reconcileBookFromStorage = (): HostProfileBook => {
-    const freshBook = loadHostProfileBook(storage);
-    commitHostBook(freshBook);
-    deferredStorageSyncRef.current = false;
-    const rawHash = hashForWindow(windowTarget);
-    const route = parseDeepLinkHash(rawHash);
-    let routeHostMissing = false;
-    if (route?.hostId && !disambiguatedCandidateMatches(
-      disambiguatedChoiceRef.current, rawHash, freshBook, localActiveEntryIdRef.current, activeProjectIdRef.current,
-    )) {
-      const resolved = resolveDeepLinkForHostBook(route, freshBook);
-      if (resolved.kind === 'host_not_found') {
-        routeHostMissing = true;
-        setMissingHostId(route.hostId);
-      } else if (resolved.kind === 'ambiguous_host') {
-        setAmbiguousDeepLink({ ...resolved, explicitHostId: route.hostId });
-      }
-    }
-    const localEntryId = localActiveEntryIdRef.current;
-    const localEntryDeleted = localEntryId !== null
-      && !freshBook.hosts.some((host) => host.id === localEntryId);
-    if (disambiguatedChoiceRef.current
-      && !freshBook.hosts.some((host) => host.id === disambiguatedChoiceRef.current!.entryId)) {
-      disambiguatedChoiceRef.current = null;
-    }
-    if (routeHostMissing) {
-      setActiveProjectId(null);
-      setHighlightedApprovalId(null);
-      setAmbiguousDeepLink(null);
-    }
-    if (routeHostMissing || localEntryDeleted) {
-      liveFeedRef.current = null;
-      guard.decisionAuthRef.current.liveFeedNonce = null;
-      guard.decisionAuthRef.current.feedGeneration = null;
-      clearFeedUiRef.current?.();
-      setProfile(null);
-    }
-    guard.syncDerivedDecisionBlock();
-    return freshBook;
-  };
   const guard = useDecisionAuthGuard(
     clearPending || initialDeepLink.missingHostId !== null
       || initialDeepLink.ambiguousDeepLink !== null || initialDeepLink.entryId === null,
     {
-      missingHostIdRef, ambiguousDeepLinkRef, localActiveEntryIdRef,
-      deviceKeysRef, liveFeedRef, hostBookRef, activeProjectIdRef, disambiguatedChoiceRef,
-      windowTarget, onNavTransition: reconcileBookFromStorage,
+      ...local, writeFreezeRef: freeze.writeFreezeRef,
+      primaryAuthBlockedRef: freeze.primaryAuthBlockedRef, windowTarget,
+      onNavTransition: () => { reconcileAppBookFromStorage({ local, guard: guard.mutationGuard, storage, windowTarget }); },
       onNavSettled: () => {
         if (guard.decisionAuthRef.current.generation !== guard.generationRef.current.current()) {
           if (navSettledRef.current) navSettledRef.current(); else setSessionEpoch((epoch) => epoch + 1);
@@ -2965,7 +3790,10 @@ function useAppGuardAndHandlers(
     },
     clearPending,
   );
+  const reconcileBookFromStorage = (): HostProfileBook =>
+    reconcileAppBookFromStorage({ local, guard: guard.mutationGuard, storage, windowTarget });
   const setActiveProjectId = (projectId: string | null) => {
+    if (activeProjectIdRef.current !== projectId) freeze.onProfileScopeChange();
     activeProjectIdRef.current = projectId;
     setActiveProjectIdState(projectId);
     guard.syncDerivedDecisionBlock();
@@ -2990,8 +3818,10 @@ function useAppGuardAndHandlers(
       if (localActiveEntryIdRef.current !== nextEntryId) setLocalActiveEntryId(nextEntryId);
       return;
     }
+    freeze.onProfileScopeChange();
     setLocalActiveEntryId(next ? deriveHostEntryId(next) : null);
     setProfileState(next);
+    guard.syncDerivedDecisionBlock();
   };
   return {
     guard, reconcileBookFromStorage, setActiveProjectId, setDeviceKeys,
@@ -3042,40 +3872,329 @@ function useAppIdentityResetRelease(
   return tryReleaseIdentityResetBarrier;
 }
 
-export function App(props: AppProps = {}) {
-  const { transportFactory, storage, locks, windowTarget: explicitWindowTarget, onDecisionHandlerChange } = props;
-  const windowTarget = resolveWindowTarget(explicitWindowTarget);
-  const local = useAppLocalState(storage, windowTarget);
-  const {
-    tab, setTab, hostBook, hostBookRef, profile, profileRef, localActiveEntryId, localActiveEntryIdRef,
-    draft, deviceKeys, deferredStorageSyncRef, clearFeedUiRef, activeProjectId, activeProjectIdRef,
-    highlightedApprovalId, ambiguousDeepLink, ambiguousDeepLinkRef, disambiguatedChoiceRef,
-    missingHostIdRef, missingHostId, sessionEpoch, identityReloadSeq, navSettledRef, setHostBook, setDraft,
-    setHighlightedApprovalId, setSessionEpoch,
-  } = local;
-  const guardHandlers = useAppGuardAndHandlers(local, storage, windowTarget);
-  const {
-    guard, reconcileBookFromStorage, setActiveProjectId, setDeviceKeys, setMissingHostId,
-    setAmbiguousDeepLink, setLocalActiveEntryId, setProfile,
-  } = guardHandlers;
-  const tryReleaseIdentityResetBarrier = useAppIdentityResetRelease(local, guardHandlers, storage, windowTarget);
-  const { session, actions, controls } = useAppController({
-    windowTarget, storage, locks, transportFactory, generationRef: guard.generationRef,
-    decisionAuthRef: guard.decisionAuthRef, disposeLiveTransportRef: guard.disposeLiveTransportRef,
-    retiredPublicKeyRef: guard.retiredPublicKeyRef, pendingIdentityResetRef: guard.pendingIdentityResetRef,
-    deferredStorageSyncRef, mutationGuard: guard.mutationGuard,
-    onDecisionHandlerChange, hostBook, hostBookRef, profile, profileRef, draft, deviceKeys,
-    localActiveEntryId, localActiveEntryIdRef, missingHostIdRef, activeProjectId, activeProjectIdRef,
-    highlightedApprovalId, ambiguousDeepLink, ambiguousDeepLinkRef, disambiguatedChoiceRef,
-    sessionEpoch, identityReloadSeq, navSettledRef,
-    identityEpochRef: guard.identityEpochRef,
-    setHostBook, setProfile, setLocalActiveEntryId, syncDerivedDecisionBlock: guard.syncDerivedDecisionBlock,
-    setDeviceKeys, tryReleaseIdentityResetBarrier, reconcileBookFromStorage,
-    setDraft, setTab, setActiveProjectId, setHighlightedApprovalId,
-    setAmbiguousDeepLink, setMissingHostId, setSessionEpoch,
+function useServiceWorkerNavigation(args: {
+  target: ServiceWorkerMessageTargetLike | null;
+  windowTarget?: WindowLike;
+  hostBook: HostProfileBook;
+  actions: AppStateSetters;
+  storage?: StorageLike;
+  locks?: LockManagerLike;
+  guard?: AppMutationGuard;
+}): void {
+  const argsRef = useRef(args);
+  argsRef.current = args;
+  useEffect(() => {
+    const target = args.target;
+    if (!target?.addEventListener) return;
+    const onMessage = (event: ServiceWorkerMessageEventLike) => {
+      if (!isValidSwNavData(event.data)) return;
+      const { fragment } = event.data;
+      void (async () => {
+        const current = argsRef.current;
+        if (!(await isAuthorizedSwSender(event, target, current.windowTarget))) return;
+        if (!parseDeepLinkHash(fragment)) return;
+        if (current.windowTarget?.location) current.windowTarget.location.hash = fragment;
+        await applyDeepLinkHashForBook(
+          fragment, current.hostBook, current.actions,
+          current.storage, current.locks, current.guard,
+        );
+      })();
+    };
+    target.addEventListener('message', onMessage);
+    return () => target.removeEventListener?.('message', onMessage);
+  }, [args.target]);
+}
+
+function useWebPushOwnerReconciliation(args: {
+  hostBook: HostProfileBook;
+  registration?: PushRegistrationLike | null;
+  storage?: StorageLike;
+  webPushOpQueue: WebPushOpQueue;
+  onBusyChange: (busy: boolean) => void;
+  syncWebPushOwner: () => void;
+}): void {
+  const { coalesceReconcile, reconcileSeqRef } = args.webPushOpQueue;
+  const { onBusyChange, syncWebPushOwner, storage, registration, hostBook } = args;
+  useEffect(() => {
+    if (!registration) {
+      onBusyChange(false);
+      syncWebPushOwner();
+      return;
+    }
+    onBusyChange(true);
+    let cancelled = false;
+    void coalesceReconcile((seq) => reconcileWebPushOwnerOnLoad({
+      hostBook, registration, storage,
+    }).finally(() => {
+      if (!cancelled && seq === reconcileSeqRef.current) {
+        syncWebPushOwner();
+        onBusyChange(false);
+      }
+    })).catch(() => undefined);
+    return () => { cancelled = true; };
+  }, [hostBook, registration, storage, coalesceReconcile, reconcileSeqRef, onBusyChange, syncWebPushOwner]);
+}
+
+function usePendingWebPushRemovalCleanup(args: {
+  registration: PushRegistrationLike | null;
+  readySettled: boolean;
+  pendingRemovalCleanupsRef: React.RefObject<PendingRemovalCleanup[]>;
+  storage?: StorageLike;
+  webPushOpQueue: WebPushOpQueue;
+  onBusyChange: (busy: boolean) => void;
+  syncWebPushOwner: () => void;
+}): void {
+  const enqueue = args.webPushOpQueue.enqueueWebPushOp;
+  const { pendingRemovalCleanupsRef, onBusyChange, syncWebPushOwner, storage, registration } = args;
+  useEffect(() => {
+    if (!args.readySettled || pendingRemovalCleanupsRef.current.length === 0) return;
+    const pending = pendingRemovalCleanupsRef.current.splice(0);
+    void enqueue(async () => {
+      onBusyChange(true);
+      try {
+        for (const item of pending) await flushPendingRemovalCleanup(registration, storage, item);
+      } finally {
+        onBusyChange(false);
+        syncWebPushOwner();
+      }
+    });
+  }, [args.readySettled, registration, storage, enqueue, pendingRemovalCleanupsRef, onBusyChange, syncWebPushOwner]);
+}
+
+function webPushErrorNotice(error: Extract<EnableWebPushResult, { ok: false }>['error']): string {
+  if (error === 'webpush_unsupported_in_direct_mode') return '直连模式不支持 WebPush，请使用 E2EE Relay 模式';
+  if (error === 'notification_permission_denied') return '浏览器通知权限被拒绝，无法启用 WebPush';
+  if (error === 'vapid_key_unavailable') return '宿主机未启用 WebPush 或 VAPID 公钥不可用';
+  if (error === 'registration_unavailable') return '当前浏览器不支持 Service Worker Push 管理';
+  if (error === 'owner_persist_failed') return 'WebPush 状态保存失败，请稍后重试';
+  if (error === 'operation_aborted') return 'WebPush 操作已中断，请重试';
+  return 'WebPush 订阅失败，请稍后重试';
+}
+
+interface WebPushToggleArgs extends OldHostCleanupContext {
+  registration?: PushRegistrationLike | null;
+  readySettled: boolean;
+  pendingRemovalCleanupsRef: React.RefObject<PendingRemovalCleanup[]>;
+  profile: ConnectionProfile | null;
+  entryId: string | null;
+  webPushOpQueue: WebPushOpQueue;
+  webPushOwner: WebPushOwnerRecord | null;
+  webPushBusy: boolean;
+  frozen: boolean;
+  writeFreezeRef: React.RefObject<WriteFreezeState>;
+  generationRef: React.RefObject<ProfileGenerationGuard>;
+  bump: () => void;
+  setNotice: (notice: string) => void;
+  onBusyChange: (busy: boolean) => void;
+  syncWebPushOwner: () => void;
+}
+
+async function runWebPushToggle(args: WebPushToggleArgs, intent: 'disable' | 'enable'): Promise<void> {
+  const transport = args.activeTransport;
+  if (args.writeFreezeRef.current.frozen || !transport || transport.capabilities?.webPushManagement !== true) return;
+  if (!args.registration || !args.profile || !args.entryId) return;
+  const startGen = args.generationRef.current.current();
+  const isCurrent = () => !args.writeFreezeRef.current.frozen
+    && args.generationRef.current.current() === startGen;
+  if (intent === 'disable') {
+    const res = await disableWebPushForProfile({
+      transport, registration: args.registration, storage: args.storage,
+      entryId: args.entryId, profile: args.profile,
+    });
+    if (!isCurrent()) return;
+    args.bump();
+    args.setNotice(res.cleared ? '已关闭 WebPush 通知' : res.storageError
+      ? 'WebPush 状态清理失败，请重试' : 'WebPush 通知未启用');
+    return;
+  }
+  const res = await enableWebPushForProfile({
+    transport, registration: args.registration, entryId: args.entryId,
+    profile: args.profile, storage: args.storage,
+    unsubscribeOldHost: (oldOwner) => postRemoteOldHostUnsubscribe(args, oldOwner),
+    shouldAbort: () => args.writeFreezeRef.current.frozen
+      || args.generationRef.current.current() !== startGen,
   });
-  clearFeedUiRef.current = () => { session.setFeedState(null); };
+  if (!isCurrent()) return;
+  args.bump();
+  args.setNotice(res.ok ? '已开启 WebPush 通知' : webPushErrorNotice(res.error));
+}
+
+function useWebPushToggle(args: WebPushToggleArgs) {
+  const argsRef = useRef(args);
+  argsRef.current = args;
+  const enabled = Boolean(args.webPushOwner && args.entryId && args.webPushOwner.entryId === args.entryId);
+  const managed = args.activeTransport?.capabilities?.webPushManagement === true;
+  const disabled = args.frozen || args.webPushBusy || !managed
+    || !args.registration || !args.profile || !args.entryId;
+  const hint = args.activeTransport?.mode === 'direct_http' || args.profile?.mode === 'direct_http'
+    ? '直连模式不支持 WebPush，请使用 E2EE Relay 模式'
+    : !managed ? '当前连接不支持 WebPush 管理'
+      : args.frozen ? '连接已冻结，暂不可管理 WebPush' : null;
+  const enqueue = args.webPushOpQueue.enqueueWebPushOp;
+  return {
+    enabled, disabled, hint,
+    toggle: () => {
+      if (disabled) return;
+      const intent: 'disable' | 'enable' = enabled ? 'disable' : 'enable';
+      args.onBusyChange(true);
+      void enqueue(async () => {
+        const current = argsRef.current;
+        try {
+          await runWebPushToggle(current, intent);
+        } finally {
+          current.onBusyChange(false);
+          current.syncWebPushOwner();
+        }
+      });
+    },
+  };
+}
+
+function usePwaExtras(args: WebPushToggleArgs & {
+  windowTarget?: WindowLike;
+  serviceWorkerTarget?: ServiceWorkerMessageTargetLike | null;
+  actions: AppStateSetters;
+  guard?: AppMutationGuard;
+}) {
+  useServiceWorkerNavigation({
+    target: resolveServiceWorkerTarget(args.serviceWorkerTarget),
+    windowTarget: args.windowTarget, hostBook: args.hostBook,
+    actions: args.actions, storage: args.storage, locks: args.locks, guard: args.guard,
+  });
+  useWebPushOwnerReconciliation({
+    hostBook: args.hostBook, registration: args.registration,
+    storage: args.storage, webPushOpQueue: args.webPushOpQueue,
+    onBusyChange: args.onBusyChange, syncWebPushOwner: args.syncWebPushOwner,
+  });
+  usePendingWebPushRemovalCleanup({
+    registration: args.registration ?? null, readySettled: args.readySettled,
+    pendingRemovalCleanupsRef: args.pendingRemovalCleanupsRef,
+    storage: args.storage, webPushOpQueue: args.webPushOpQueue,
+    onBusyChange: args.onBusyChange, syncWebPushOwner: args.syncWebPushOwner,
+  });
+  return useWebPushToggle(args);
+}
+
+function makeDecisionDisabled(
+  frozen: boolean,
+  tracker: ApprovalSubmissionTracker,
+  entryId: string | null,
+  projectId: string,
+  feed: MobileFeedSnapshot | null,
+): (item: MobileApprovalItem, decision: 'approve' | 'reject') => boolean {
+  return (item, decision) => frozen || decisionDisabledByTracker(tracker, {
+    entryId, projectId, feed, item, decision,
+  });
+}
+
+interface AppControllerWiring {
+  props: AppProps;
+  windowTarget: WindowLike | undefined;
+  freeze: ReturnType<typeof useFreezeCoordinator>;
+  local: ReturnType<typeof useAppLocalState>;
+  guardHandlers: ReturnType<typeof useAppGuardAndHandlers>;
+  runtime: ReturnType<typeof useWebPushRuntime>;
+  tryReleaseIdentityResetBarrier: ReturnType<typeof useAppIdentityResetRelease>;
+}
+
+function useAppControllerForApp(args: AppControllerWiring) {
+  const { props, windowTarget, freeze, local, guardHandlers, runtime } = args;
+  const guard = guardHandlers.guard;
+  return useAppController({
+    windowTarget, storage: props.storage, locks: props.locks,
+    transportFactory: props.transportFactory, freeze,
+    pendingRemovalCleanupsRef: runtime.pendingRemovalCleanupsRef,
+    syncWebPushOwner: runtime.syncWebPushOwner,
+    pushRegistration: runtime.pushRegistrationState.registration,
+    webPushOpQueue: runtime.queue,
+    generationRef: guard.generationRef, decisionAuthRef: guard.decisionAuthRef,
+    disposeLiveTransportRef: guard.disposeLiveTransportRef,
+    retiredPublicKeyRef: guard.retiredPublicKeyRef, pendingIdentityResetRef: guard.pendingIdentityResetRef,
+    deferredStorageSyncRef: local.deferredStorageSyncRef, mutationGuard: guard.mutationGuard,
+    onDecisionHandlerChange: props.onDecisionHandlerChange,
+    hostBook: local.hostBook, hostBookRef: local.hostBookRef,
+    profile: local.profile, profileRef: local.profileRef, draft: local.draft, deviceKeys: local.deviceKeys,
+    localActiveEntryId: local.localActiveEntryId, localActiveEntryIdRef: local.localActiveEntryIdRef,
+    missingHostIdRef: local.missingHostIdRef, activeProjectId: local.activeProjectId,
+    activeProjectIdRef: local.activeProjectIdRef,
+    highlightedApprovalId: local.highlightedApprovalId,
+    ambiguousDeepLink: local.ambiguousDeepLink, ambiguousDeepLinkRef: local.ambiguousDeepLinkRef,
+    disambiguatedChoiceRef: local.disambiguatedChoiceRef,
+    sessionEpoch: local.sessionEpoch, identityReloadSeq: local.identityReloadSeq,
+    navSettledRef: local.navSettledRef, identityEpochRef: guard.identityEpochRef,
+    setHostBook: local.setHostBook, setProfile: guardHandlers.setProfile,
+    setLocalActiveEntryId: guardHandlers.setLocalActiveEntryId,
+    syncDerivedDecisionBlock: guard.syncDerivedDecisionBlock,
+    setDeviceKeys: guardHandlers.setDeviceKeys,
+    tryReleaseIdentityResetBarrier: args.tryReleaseIdentityResetBarrier,
+    reconcileBookFromStorage: guardHandlers.reconcileBookFromStorage,
+    setDraft: local.setDraft, setTab: local.setTab,
+    setActiveProjectId: guardHandlers.setActiveProjectId,
+    setHighlightedApprovalId: local.setHighlightedApprovalId,
+    setAmbiguousDeepLink: guardHandlers.setAmbiguousDeepLink,
+    setMissingHostId: guardHandlers.setMissingHostId, setSessionEpoch: local.setSessionEpoch,
+  });
+}
+
+interface AppWebPushExtrasWiring extends AppControllerWiring {
+  session: ReturnType<typeof useAppController>['session'];
+  appActions: ReturnType<typeof useAppController>['appActions'];
+  writeFreeze: WriteFreezeState;
+}
+
+function useAppWebPushExtras(args: AppWebPushExtrasWiring) {
+  const { props, windowTarget, freeze, local, guardHandlers, runtime, session } = args;
+  const guard = guardHandlers.guard;
+  return usePwaExtras({
+    storage: props.storage, locks: props.locks,
+    oldHostCleanupTimeoutMs: props.oldHostCleanupTimeoutMs,
+    registration: runtime.pushRegistrationState.registration,
+    readySettled: runtime.pushRegistrationState.readySettled,
+    webPushOpQueue: runtime.queue, transportFactory: props.transportFactory,
+    activeTransport: session.transport, hostBook: local.hostBook,
+    profile: local.profile, entryId: local.localActiveEntryId,
+    activeEntryId: local.localActiveEntryId, activeProfile: local.profile,
+    connStateRef: session.connStateRef,
+    pendingRemovalCleanupsRef: runtime.pendingRemovalCleanupsRef,
+    syncWebPushOwner: runtime.syncWebPushOwner, onBusyChange: runtime.setWebPushBusy,
+    writeFreezeRef: freeze.writeFreezeRef, generationRef: guard.generationRef,
+    webPushOwner: runtime.webPushOwner, webPushBusy: runtime.webPushBusy,
+    frozen: args.writeFreeze.frozen, bump: freeze.bumpTracker, setNotice: session.setNotice,
+    windowTarget, serviceWorkerTarget: runtime.swTarget, actions: args.appActions,
+    guard: guard.mutationGuard,
+  });
+}
+
+export function App(props: AppProps = {}) {
+  const { storage, windowTarget: explicitWindowTarget } = props;
+  const windowTarget = resolveWindowTarget(explicitWindowTarget);
+  const runtime = useWebPushRuntime(props.pushRegistration, props.serviceWorkerTarget, storage);
+  const freeze = useFreezeCoordinator(windowTarget);
+  const local = useAppLocalState(storage, windowTarget);
+  const guardHandlers = useAppGuardAndHandlers(local, freeze, storage, windowTarget);
+  const tryReleaseIdentityResetBarrier = useAppIdentityResetRelease(local, guardHandlers, storage, windowTarget);
+  const wiring = {
+    props, windowTarget, freeze, local, guardHandlers, runtime, tryReleaseIdentityResetBarrier,
+  };
+  const { session, actions, controls, appActions } = useAppControllerForApp(wiring);
+  const { tab, setTab, hostBook, profile, localActiveEntryId, draft, deviceKeys,
+    highlightedApprovalId, ambiguousDeepLink, missingHostId } = local;
+  const writeFreeze = deriveWriteFreezeState({
+    isBrowserOnline: freeze.isBrowserOnline,
+    connState: session.connState,
+    feedIsStale: freeze.feedIsStale,
+    authBlocked: freeze.primaryAuthBlockedRef.current,
+    hasProfile: profile !== null,
+  });
+  freeze.writeFreezeRef.current = writeFreeze;
+  useEffect(() => { guardHandlers.guard.syncDerivedDecisionBlock(); });
+  local.clearFeedUiRef.current = () => { session.setFeedState(null); };
+  const webPush = useAppWebPushExtras({ ...wiring, session, appActions, writeFreeze });
   const effectiveDraft = draft ?? buildDefaultProfileForKeys(deviceKeys ?? { publicKey: '', privateKeyPkcs8: '' });
+  const isDecisionDisabled = makeDecisionDisabled(
+    writeFreeze.frozen, freeze.approvalTrackerRef.current, localActiveEntryId,
+    session.feedState?.feed.project_id ?? effectiveDraft.hostId, session.feedState?.feed ?? null,
+  );
   return (
     <AppView
       tab={tab}
@@ -3087,10 +4206,10 @@ export function App(props: AppProps = {}) {
       notice={session.notice}
       feed={session.feedState?.feed ?? null}
       approvalsCount={session.feedState?.feed.pending_approvals?.length ?? 0}
-      onRefresh={() => void session.refreshFeed()}
+      onRefresh={() => void session.refreshFeedWithOptions({ manual: true })}
       onDecision={(item, decision) => void session.handleDecision(item, decision)}
       draft={effectiveDraft}
-      onDraftChange={setDraft}
+      onDraftChange={local.setDraft}
       onApply={() => void actions.applyDraft()}
       deviceKey={deviceKeys?.publicKey ?? ''}
       onCopyPublicKey={actions.copyDevicePublicKey}
@@ -3105,6 +4224,12 @@ export function App(props: AppProps = {}) {
       onSwitchHost={(entryId) => void controls.switchHost(entryId)}
       onRemoveHost={(entryId) => void controls.removeHost(entryId)}
       onAddHost={actions.addHostDraft}
+      writeFreeze={writeFreeze}
+      isDecisionDisabled={isDecisionDisabled}
+      webPushEnabled={webPush.enabled}
+      webPushDisabled={webPush.disabled}
+      webPushHint={webPush.hint}
+      onToggleWebPush={webPush.toggle}
     />
   );
 }
