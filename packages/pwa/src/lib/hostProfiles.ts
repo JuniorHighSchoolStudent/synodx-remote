@@ -1,5 +1,14 @@
+import {
+  assertUsableX25519PublicKey,
+  assertValidRelayWsUrl,
+  decodeRelayTicketPayloadUnsafe,
+  verifyHostRotationProof,
+  type DeviceRole,
+  type ExportedX25519KeyPair,
+  type PairingBundleV1,
+} from '@synodx/protocol';
 import { getDefaultStorage, loadSavedProfile, type StorageLike } from './keyStore.js';
-import type { ConnectionProfile, LockManagerLike } from './transport.js';
+import type { ConnectionProfile, LockManagerLike, TransportIdentityKey } from './transport.js';
 
 export const HOST_BOOK_STORAGE_KEY = 'synodx_remote_hosts_v1';
 export const HOST_BOOK_SCHEMA = 'synodx-host-book/1';
@@ -7,6 +16,7 @@ export const MAX_SAVED_HOSTS = 20;
 export const HOST_BOOK_LOCK_NAME = 'synodx-remote-host-book';
 
 const LEGACY_PROFILE_STORAGE_KEY = 'synodx_remote_profile_v1';
+const VALID_ROLES = new Set<DeviceRole>(['viewer', 'operator', 'owner']);
 const inProcessHostBookLocks = new Map<unknown, Promise<void>>();
 
 export interface HostBookMutationOptions {
@@ -78,6 +88,44 @@ export function deriveHostEntryId(profile: ConnectionProfile): string {
   return `relay:${profile.hostId}:${profile.hostPublicKey || profile.relayWsUrl}`;
 }
 
+export function transportIdentityOf(profile: ConnectionProfile): TransportIdentityKey {
+  return {
+    hostId: profile.hostId,
+    deviceId: profile.deviceId,
+    hostPublicKey: profile.hostPublicKey,
+    keyEpoch: profile.keyEpoch ?? 1,
+  };
+}
+
+export function sameTransportIdentity(
+  a: Pick<ConnectionProfile, 'hostId' | 'deviceId' | 'hostPublicKey' | 'keyEpoch'>,
+  b: Pick<ConnectionProfile, 'hostId' | 'deviceId' | 'hostPublicKey' | 'keyEpoch'>,
+): boolean {
+  return a.hostId === b.hostId
+    && a.deviceId === b.deviceId
+    && a.hostPublicKey === b.hostPublicKey
+    && (a.keyEpoch ?? 1) === (b.keyEpoch ?? 1);
+}
+
+function isValidOptionalS7Fields(record: Record<string, unknown>): boolean {
+  if (record.hostKeyEpoch !== undefined && (!Number.isSafeInteger(record.hostKeyEpoch) || (record.hostKeyEpoch as number) < 1)) {
+    return false;
+  }
+  if (record.issuedTtlSec !== undefined && (!Number.isSafeInteger(record.issuedTtlSec) || (record.issuedTtlSec as number) < 1)) {
+    return false;
+  }
+  if (record.role !== undefined && !VALID_ROLES.has(record.role as DeviceRole)) return false;
+  if (record.allowedProjects !== undefined && record.allowedProjects !== null) {
+    if (!Array.isArray(record.allowedProjects) || !record.allowedProjects.every((v) => typeof v === 'string' && v.trim().length > 0)) {
+      return false;
+    }
+  }
+  if (record.accessRevision !== undefined && (!Number.isSafeInteger(record.accessRevision) || (record.accessRevision as number) < 0)) {
+    return false;
+  }
+  return true;
+}
+
 function isConnectionProfile(value: unknown): value is ConnectionProfile {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
   const record = value as Record<string, unknown>;
@@ -99,7 +147,7 @@ function isConnectionProfile(value: unknown): value is ConnectionProfile {
   if (record.keyEpoch !== undefined && (typeof record.keyEpoch !== 'number' || !Number.isFinite(record.keyEpoch))) {
     return false;
   }
-  return true;
+  return isValidOptionalS7Fields(record);
 }
 
 function isSavedHostEntry(value: unknown): value is SavedHostEntry {
@@ -201,6 +249,25 @@ export function getActiveHostProfile(book: HostProfileBook): ConnectionProfile |
   return book.hosts.find((entry) => entry.id === book.activeId)?.profile ?? null;
 }
 
+function evictHostOverflow(hosts: SavedHostEntry[], protectedId: string): SavedHostEntry[] {
+  const result = [...hosts].sort((a, b) => b.lastUsedAt - a.lastUsedAt);
+  while (result.length > MAX_SAVED_HOSTS) {
+    let evictIndex = -1;
+    let evictTime = Infinity;
+    for (let index = 0; index < result.length; index += 1) {
+      const candidate = result[index]!;
+      if (candidate.id === protectedId) continue;
+      if (candidate.lastUsedAt < evictTime) {
+        evictTime = candidate.lastUsedAt;
+        evictIndex = index;
+      }
+    }
+    if (evictIndex < 0) break;
+    result.splice(evictIndex, 1);
+  }
+  return result;
+}
+
 function computeUpsertedHostBook(
   book: HostProfileBook,
   profile: ConnectionProfile,
@@ -211,24 +278,15 @@ function computeUpsertedHostBook(
   const existing = book.hosts.find((entry) => entry.id === id);
   const label = options.label ?? existing?.label ?? (profile.hostId || 'host');
   const entry: SavedHostEntry = { id, label, profile: { ...profile }, lastUsedAt: nowMs };
-  let hosts = book.hosts.map((item) => (item.id === id ? entry : item));
-  if (!existing) hosts = [...hosts, entry];
-  hosts.sort((a, b) => b.lastUsedAt - a.lastUsedAt);
-  while (hosts.length > MAX_SAVED_HOSTS) {
-    let evictIndex = -1;
-    let evictTime = Infinity;
-    for (let index = 0; index < hosts.length; index += 1) {
-      const candidate = hosts[index]!;
-      if (candidate.id === id) continue;
-      if (candidate.lastUsedAt < evictTime) {
-        evictTime = candidate.lastUsedAt;
-        evictIndex = index;
-      }
-    }
-    if (evictIndex < 0) break;
-    hosts.splice(evictIndex, 1);
-  }
-  return { schema: HOST_BOOK_SCHEMA, revision: book.revision + 1, activeId: id, hosts };
+  const merged = existing
+    ? book.hosts.map((item) => (item.id === id ? entry : item))
+    : [...book.hosts, entry];
+  return {
+    schema: HOST_BOOK_SCHEMA,
+    revision: book.revision + 1,
+    activeId: id,
+    hosts: evictHostOverflow(merged, id),
+  };
 }
 
 function computeSwitchedHostBook(book: HostProfileBook, entryId: string): HostProfileBook {
@@ -365,5 +423,231 @@ export async function clearHostProfileBookLocked(
       // The authoritative empty book already guarantees legacy profiles cannot resurrect.
     }
     return cleared;
+  });
+}
+
+export interface RenewedTicketMergePatch {
+  identity: TransportIdentityKey;
+  relayTicket?: string;
+  issuedTtlSec?: number;
+  role?: DeviceRole;
+  allowedProjects?: string[] | null;
+  accessRevision?: number;
+  hostKeyEpoch?: number;
+}
+
+export interface RenewedTicketMergeResult {
+  updated: boolean;
+  book: HostProfileBook;
+  profile: ConnectionProfile | null;
+}
+
+export function mergeRenewedTicket(
+  book: HostProfileBook,
+  patch: RenewedTicketMergePatch,
+): RenewedTicketMergeResult {
+  const idx = book.hosts.findIndex(
+    (entry) => entry.profile.mode === 'relay_e2ee' && sameTransportIdentity(entry.profile, patch.identity),
+  );
+  if (idx < 0) return { updated: false, book, profile: null };
+  const target = book.hosts[idx]!;
+  const prevRev = target.profile.accessRevision;
+  if (prevRev !== undefined && patch.accessRevision !== undefined && patch.accessRevision < prevRev) {
+    return { updated: false, book, profile: target.profile };
+  }
+  const nextProfile: ConnectionProfile = {
+    ...target.profile,
+    ...(patch.relayTicket !== undefined ? { relayTicket: patch.relayTicket } : {}),
+    ...(patch.issuedTtlSec !== undefined ? { issuedTtlSec: patch.issuedTtlSec } : {}),
+    ...(patch.role !== undefined ? { role: patch.role } : {}),
+    ...(patch.allowedProjects !== undefined ? { allowedProjects: patch.allowedProjects } : {}),
+    ...(patch.accessRevision !== undefined ? { accessRevision: patch.accessRevision } : {}),
+    ...(patch.hostKeyEpoch !== undefined ? { hostKeyEpoch: patch.hostKeyEpoch } : {}),
+  };
+  const hosts = book.hosts.map((entry, i) => (i === idx ? { ...entry, profile: nextProfile } : entry));
+  return {
+    updated: true,
+    book: { ...book, revision: book.revision + 1, hosts },
+    profile: nextProfile,
+  };
+}
+
+export async function mergeRenewedTicketLocked(
+  patch: RenewedTicketMergePatch,
+  options: HostBookMutationOptions = {},
+): Promise<RenewedTicketMergeResult> {
+  const target = options.storage ?? getDefaultStorage();
+  return withHostBookLock(target, options.locks, async () => {
+    if (options.beforePersistHook) await options.beforePersistHook();
+    const current = loadHostProfileBook(target ?? undefined);
+    const merged = mergeRenewedTicket(current, patch);
+    if (!merged.updated) return merged;
+    if (options.shouldCommit && !options.shouldCommit()) {
+      throw new HostBookStorageError('host_book_mutation_aborted');
+    }
+    saveHostProfileBook(merged.book, target ?? undefined);
+    return merged;
+  });
+}
+
+export interface ImportPairingContinuityOptions extends HostBookMutationOptions {
+  bundle: PairingBundleV1;
+  deviceKeys: ExportedX25519KeyPair;
+  nowMs?: number;
+}
+
+export type ImportPairingContinuityResult =
+  | {
+      ok: true;
+      mode: 'verified_rotation_replaced';
+      profile: ConnectionProfile;
+      book: HostProfileBook;
+      replacedEntryId: string;
+      replacedProfile: ConnectionProfile;
+      unresolvedPredecessors: [];
+    }
+  | {
+      ok: true;
+      mode: 'fresh_recovery_pending_retirement' | 'upserted';
+      profile: ConnectionProfile;
+      book: HostProfileBook;
+      replacedEntryId: null;
+      replacedProfile: null;
+      unresolvedPredecessors: SavedHostEntry[];
+    }
+  | {
+      ok: false;
+      error: 'invalid_rotation_proof' | 'rotation_destination_collision' | 'host_book_mutation_aborted';
+    };
+
+async function buildImportedRelayProfile(
+  bundle: PairingBundleV1,
+  deviceKeys: ExportedX25519KeyPair,
+  existing: ConnectionProfile | null,
+): Promise<ConnectionProfile> {
+  const normalizedRelayUrl = assertValidRelayWsUrl(bundle.relay_ws_url);
+  await assertUsableX25519PublicKey(deviceKeys.privateKeyPkcs8, bundle.host_pubkey);
+  const ticketPayload = decodeRelayTicketPayloadUnsafe(bundle.relay_ticket);
+  const derivedIssuedTtl = ticketPayload?.iat !== undefined && ticketPayload.exp > ticketPayload.iat
+    ? ticketPayload.exp - ticketPayload.iat
+    : undefined;
+  return {
+    mode: 'relay_e2ee',
+    hostId: bundle.host_id,
+    deviceId: bundle.device_id,
+    keyEpoch: bundle.key_epoch,
+    ...(bundle.host_key_epoch !== undefined ? { hostKeyEpoch: bundle.host_key_epoch } : {}),
+    ...(derivedIssuedTtl !== undefined ? { issuedTtlSec: derivedIssuedTtl } : {}),
+    ...(ticketPayload?.role ? { role: ticketPayload.role } : {}),
+    relayWsUrl: normalizedRelayUrl,
+    hostPublicKey: bundle.host_pubkey,
+    relayTicket: bundle.relay_ticket,
+    clientPrivateKeyPkcs8: deviceKeys.privateKeyPkcs8,
+    clientPublicKey: deviceKeys.publicKey,
+    directBaseUrl: existing?.directBaseUrl ?? '',
+    directToken: existing?.directToken ?? '',
+  };
+}
+
+function findRotationPredecessors(book: HostProfileBook, bundle: PairingBundleV1): SavedHostEntry[] {
+  return book.hosts.filter(
+    (entry) =>
+      entry.profile.mode === 'relay_e2ee'
+      && entry.profile.hostId === bundle.host_id
+      && entry.profile.deviceId === bundle.device_id
+      && entry.profile.hostPublicKey === bundle.previous_host_pubkey,
+  );
+}
+
+function replaceHostEntryInBook(
+  book: HostProfileBook,
+  prev: SavedHostEntry,
+  imported: ConnectionProfile,
+  nowMs: number,
+): HostProfileBook {
+  const nextId = deriveHostEntryId(imported);
+  const nextEntry: SavedHostEntry = {
+    id: nextId,
+    label: prev.label,
+    profile: { ...imported },
+    lastUsedAt: nowMs,
+  };
+  const remaining = book.hosts.filter((entry) => entry.id !== prev.id && entry.id !== nextId);
+  return {
+    schema: HOST_BOOK_SCHEMA,
+    revision: book.revision + 1,
+    activeId: nextId,
+    hosts: evictHostOverflow([...remaining, nextEntry], nextId),
+  };
+}
+
+export async function importPairingBundleWithContinuity(
+  options: ImportPairingContinuityOptions,
+): Promise<ImportPairingContinuityResult> {
+  const target = options.storage ?? getDefaultStorage();
+  const preExisting = getActiveHostProfile(loadHostProfileBook(target ?? undefined));
+  const imported = await buildImportedRelayProfile(options.bundle, options.deviceKeys, preExisting);
+  const nextId = deriveHostEntryId(imported);
+  const nowMs = options.nowMs ?? Date.now();
+  return withHostBookLock(target, options.locks, async () => {
+    if (options.beforePersistHook) await options.beforePersistHook();
+    const current = loadHostProfileBook(target ?? undefined);
+    const hasProof = Boolean(
+      options.bundle.rotation_proof && options.bundle.previous_host_pubkey && options.bundle.host_key_epoch !== undefined,
+    );
+    if (hasProof) {
+      const matching = findRotationPredecessors(current, options.bundle);
+      if (matching.length === 1) {
+        const prev = matching[0]!;
+        const prevHostEpoch = prev.profile.hostKeyEpoch ?? 1;
+        const prevDeviceEpoch = prev.profile.keyEpoch ?? 1;
+        if (options.bundle.host_key_epoch! <= prevHostEpoch || options.bundle.key_epoch <= prevDeviceEpoch) {
+          return { ok: false, error: 'invalid_rotation_proof' };
+        }
+        if (current.hosts.some((entry) => entry.id === nextId && entry.id !== prev.id)) {
+          return { ok: false, error: 'rotation_destination_collision' };
+        }
+        const verified = await verifyHostRotationProof({
+          clientPrivateKeyPkcs8: options.deviceKeys.privateKeyPkcs8,
+          previousHostPubkey: prev.profile.hostPublicKey,
+          bundle: options.bundle,
+        });
+        if (!verified) return { ok: false, error: 'invalid_rotation_proof' };
+        const nextBook = replaceHostEntryInBook(current, prev, imported, nowMs);
+        if (options.shouldCommit && !options.shouldCommit()) {
+          return { ok: false, error: 'host_book_mutation_aborted' };
+        }
+        saveHostProfileBook(nextBook, target ?? undefined);
+        return {
+          ok: true,
+          mode: 'verified_rotation_replaced',
+          profile: imported,
+          book: nextBook,
+          replacedEntryId: prev.id,
+          replacedProfile: prev.profile,
+          unresolvedPredecessors: [],
+        };
+      }
+    }
+    const unresolvedPredecessors = current.hosts.filter(
+      (entry) =>
+        entry.profile.mode === 'relay_e2ee'
+        && entry.id !== nextId
+        && entry.profile.hostId === options.bundle.host_id,
+    );
+    const nextBook = computeUpsertedHostBook(current, imported, { nowMs });
+    if (options.shouldCommit && !options.shouldCommit()) {
+      return { ok: false, error: 'host_book_mutation_aborted' };
+    }
+    saveHostProfileBook(nextBook, target ?? undefined);
+    return {
+      ok: true,
+      mode: unresolvedPredecessors.length > 0 ? 'fresh_recovery_pending_retirement' : 'upserted',
+      profile: imported,
+      book: nextBook,
+      replacedEntryId: null,
+      replacedProfile: null,
+      unresolvedPredecessors,
+    };
   });
 }

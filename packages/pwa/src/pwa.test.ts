@@ -9,31 +9,69 @@ import {
   E2eeChannelSession,
   encodePairingFragment,
   generateX25519KeyPair,
+  mintRelayTicket,
   MOBILE_FEED_SCHEMA,
   PAIRING_BUNDLE_SCHEMA,
+  REMOTE_SESSION_PATH,
+  REMOTE_TICKET_RENEW_PATH,
   RPC_SCHEMA,
+  signHostRotationProof,
   toBase64Url,
   WEBPUSH_SUBSCRIBE_PATH,
   WEBPUSH_UNSUBSCRIBE_PATH,
   WEBPUSH_VAPID_KEY_PATH,
+  type AccessUpdatedEventPayload,
   type ExportedX25519KeyPair,
   type MobileApprovalItem,
   type MobileFeedSnapshot,
   type PairingBundleV1,
+  type RemoteSessionInfoResponse,
+  type RemoteTicketRenewResponse,
   type RpcEventEnvelope,
   type RpcRequestEnvelope,
   type RpcResponseEnvelope,
   type E2eeWireFrame,
 } from '@synodx/protocol';
-import { buildVoiceTranscribePayload } from './lib/voicePayload.js';
+import { buildVoiceTranscribePayload, buildVoiceTranscribeRequest } from './lib/voicePayload.js';
 import {
   buildApprovalRequest,
+  computeEffectiveVisibleProjects,
   createAutoRefreshTracker,
   createProfileGenerationGuard,
+  createScopedFeedCache,
   evaluateAutoRefresh,
+  extractVisibleProjectIds,
+  isAccessUpdatedEvent,
   runGuardedFeedRefresh,
+  selectRestrictedActiveProject,
   type ConnectionStatus,
 } from './lib/feedState.js';
+import {
+  createTabLeadershipController,
+  leaderLockNameForProfile,
+  LOCKLESS_SINGLE_TAB_ADVISORY,
+  type TabLeadershipState,
+  type WebLockManagerLike,
+} from './lib/tabLeadership.js';
+import {
+  ACCESS_FENCE_STORAGE_KEY,
+  accessFenceKey,
+  createAccessFenceCoordinator,
+  enforceAccessFenceCap,
+  MAX_ACCESS_FENCE_ENTRIES,
+  mergeAccessFenceEntry,
+  readAccessFenceStoreSync,
+  type BroadcastChannelFactory,
+  type BroadcastChannelLike,
+} from './lib/accessFence.js';
+import {
+  computeEffectiveRenewWindowSec,
+  computeIssuedTtlSec,
+  computePostSuccessCooldownSec,
+  computeRetryDelayMs,
+  createTicketRenewalScheduler,
+  MAX_TIMER_DELAY_MS,
+} from './lib/ticketRenewal.js';
 import {
   bindProfileToDeviceKeys,
   channelSeqStorageKey,
@@ -68,12 +106,16 @@ import {
   HOST_BOOK_SCHEMA,
   HOST_BOOK_STORAGE_KEY,
   HostBookStorageError,
+  importPairingBundleWithContinuity,
   loadHostProfileBook,
   MAX_SAVED_HOSTS,
+  mergeRenewedTicket,
+  mergeRenewedTicketLocked,
   removeHostProfile,
   saveHostProfileBook,
   switchActiveHost,
   switchActiveHostLocked,
+  transportIdentityOf,
   upsertHostProfile,
   type HostProfileBook,
 } from './lib/hostProfiles.js';
@@ -9959,6 +10001,1231 @@ describe('S6 Wave 2C pure unit contracts (AC-S6-01c, AC-S6-02a, AC-S6-02b)', () 
       expect(tracker.getState(first.key).state).toBe('idle');
       if (second.ok) expect(tracker.getState(second.key).state).toBe('idle');
       expect(tracker.reconcileWithFeed('entry-1', makeFeed({ resolved_help_ids: ['help:7'] }))).toEqual([]);
+    });
+  });
+});
+
+// =============================================================================
+// Slice S7 Wave 2C (WP-S7-4): Unit & Mounted App Tests (AC-S7-02 / AC-S7-03)
+// =============================================================================
+describe('S7 Wave 2C (WP-S7-4): tabLeadership, accessFence, ticketRenewal, continuity, VoiceBar & App', () => {
+  const S7_SECRET = 's7-test-ticket-secret-minimum-16-chars';
+
+  function createS7MemoryStorage(initial: Record<string, string> = {}) {
+    const map = new Map<string, string>(Object.entries(initial));
+    let failWrites = false;
+    let failReads = false;
+    const storage: StorageLike & {
+      map: Map<string, string>;
+      setFailWrites(v: boolean): void;
+      setFailReads(v: boolean): void;
+    } = {
+      map,
+      setFailWrites(v: boolean) { failWrites = v; },
+      setFailReads(v: boolean) { failReads = v; },
+      getItem(key: string) {
+        if (failReads) throw new Error('storage_read_denied');
+        return map.has(key) ? map.get(key)! : null;
+      },
+      setItem(key: string, value: string) {
+        if (failWrites) throw new Error('storage_quota_exceeded');
+        map.set(key, value);
+      },
+      removeItem(key: string) {
+        if (failWrites) throw new Error('storage_quota_exceeded');
+        map.delete(key);
+      },
+    };
+    return storage;
+  }
+
+  function createMockWebLocks() {
+    interface LockWaiter {
+      signal?: AbortSignal;
+      callback: (lock: unknown) => Promise<unknown>;
+      resolve: (value: unknown) => void;
+      reject: (err: unknown) => void;
+      aborted: boolean;
+    }
+    const queues = new Map<string, LockWaiter[]>();
+    const active = new Map<string, boolean>();
+    const requestLog: Array<{ name: string; hasSignal: boolean; ifAvailable?: boolean }> = [];
+
+    const pump = (name: string) => {
+      if (active.get(name)) return;
+      const q = queues.get(name);
+      while (q && q.length > 0) {
+        const next = q.shift()!;
+        if (next.aborted || next.signal?.aborted) continue;
+        active.set(name, true);
+        void Promise.resolve()
+          .then(() => next.callback({ name, mode: 'exclusive' }))
+          .then(
+            (val) => { active.set(name, false); next.resolve(val); pump(name); },
+            (err) => { active.set(name, false); next.reject(err); pump(name); },
+          );
+        return;
+      }
+    };
+
+    const locks: WebLockManagerLike = {
+      request<T>(
+        name: string,
+        options: { signal?: AbortSignal; mode?: 'exclusive' | 'shared'; ifAvailable?: boolean },
+        callback: (lock: unknown) => Promise<T>,
+      ): Promise<T> {
+        requestLog.push({ name, hasSignal: Boolean(options?.signal), ifAvailable: options?.ifAvailable });
+        return new Promise<T>((resolve, reject) => {
+          if (options?.signal?.aborted) {
+            reject(new Error('AbortError'));
+            return;
+          }
+          const waiter: LockWaiter = {
+            signal: options?.signal,
+            callback: callback as (lock: unknown) => Promise<unknown>,
+            resolve: resolve as (v: unknown) => void,
+            reject,
+            aborted: false,
+          };
+          options?.signal?.addEventListener('abort', () => {
+            waiter.aborted = true;
+            reject(new Error('AbortError'));
+          });
+          if (!queues.has(name)) queues.set(name, []);
+          queues.get(name)!.push(waiter);
+          pump(name);
+        });
+      },
+    };
+    return { locks, requestLog };
+  }
+
+  function createMockBroadcastHub(): BroadcastChannelFactory {
+    const channels = new Map<string, Set<{
+      listeners: Set<(ev: { data: unknown }) => void>;
+      onmessage: ((ev: { data: unknown }) => void) | null;
+      closed: boolean;
+    }>>();
+    return (name: string): BroadcastChannelLike => {
+      const peer = {
+        listeners: new Set<(ev: { data: unknown }) => void>(),
+        onmessage: null as ((ev: { data: unknown }) => void) | null,
+        closed: false,
+      };
+      if (!channels.has(name)) channels.set(name, new Set());
+      channels.get(name)!.add(peer);
+      return {
+        postMessage(message: unknown) {
+          for (const target of [...(channels.get(name) ?? [])]) {
+            if (target === peer || target.closed) continue;
+            for (const fn of [...target.listeners]) fn({ data: message });
+            target.onmessage?.({ data: message });
+          }
+        },
+        addEventListener(_type, listener) { peer.listeners.add(listener); },
+        removeEventListener(_type, listener) { peer.listeners.delete(listener); },
+        get onmessage() { return peer.onmessage; },
+        set onmessage(fn) { peer.onmessage = fn; },
+        close() {
+          peer.closed = true;
+          channels.get(name)?.delete(peer);
+        },
+      };
+    };
+  }
+
+  async function flushMicrotasks(rounds = 6): Promise<void> {
+    for (let i = 0; i < rounds; i += 1) {
+      await Promise.resolve();
+      await new Promise((r) => setTimeout(r, 0));
+    }
+  }
+
+  describe('tabLeadership.ts', () => {
+    it('uses ONE single queued navigator.locks.request with { signal } and zero ifAvailable probes; promotes standby on stop', async () => {
+      const { locks, requestLog } = createMockWebLocks();
+      const lockName = leaderLockNameForProfile({
+        hostId: 'host-s7', deviceId: 'dev-1', hostPublicKey: 'pk-1', keyEpoch: 2,
+      });
+      const statesA: TabLeadershipState[] = [];
+      const statesB: TabLeadershipState[] = [];
+      const ctrlA = createTabLeadershipController({ lockName, locks, onChange: (s) => statesA.push(s) });
+      const ctrlB = createTabLeadershipController({ lockName, locks, onChange: (s) => statesB.push(s) });
+
+      ctrlA.start();
+      ctrlB.start();
+      await flushMicrotasks();
+
+      expect(requestLog).toHaveLength(2);
+      expect(requestLog.every((r) => r.name === lockName && r.hasSignal && r.ifAvailable === undefined)).toBe(true);
+      expect(statesA[0]?.role).toBe('standby_other_tab');
+      expect(ctrlA.getState().role).toBe('leader');
+      expect(ctrlB.getState().role).toBe('standby_other_tab');
+      expect(ctrlB.getState().standbyReason).toBe('other_tab_active');
+
+      ctrlA.stop();
+      await flushMicrotasks();
+
+      expect(ctrlA.getState().role).toBe('stopped');
+      expect(ctrlB.getState().role).toBe('leader');
+      expect(ctrlB.getState().standbyReason).toBeNull();
+      ctrlB.stop();
+    });
+
+    it('enters lockless_single_tab_only when navigator.locks is unavailable, stands by on 4001, and requires manualTakeover', () => {
+      const states: TabLeadershipState[] = [];
+      const ctrl = createTabLeadershipController({
+        lockName: 'synodx-remote-leader:h:d:pk:1',
+        locks: null,
+        onChange: (s) => states.push(s),
+      });
+      ctrl.start();
+      expect(ctrl.getState().mode).toBe('lockless_single_tab_only');
+      expect(ctrl.getState().role).toBe('leader');
+      expect(ctrl.getState().advisoryBanner).toBe(LOCKLESS_SINGLE_TAB_ADVISORY);
+
+      ctrl.onWsReplaced4001();
+      expect(ctrl.getState().role).toBe('standby_other_tab');
+      expect(ctrl.getState().standbyReason).toBe('ws_replaced_4001');
+
+      ctrl.manualTakeover();
+      expect(ctrl.getState().role).toBe('leader');
+      expect(ctrl.getState().standbyReason).toBeNull();
+      ctrl.stop();
+    });
+  });
+
+  describe('accessFence.ts', () => {
+    it('enforces precedence revoked > key_rotation_required > non-terminal, clearScreen:true, and pendingReconcile restoration', async () => {
+      const storage = createS7MemoryStorage();
+      const hub = createMockBroadcastHub();
+      const tabA = createAccessFenceCoordinator({ storage, locks: null, broadcastChannelFactory: hub });
+      const tabB = createAccessFenceCoordinator({ storage, locks: null, broadcastChannelFactory: hub });
+      const bEvents: Array<{ key: string; kind: string | null }> = [];
+      tabB.subscribe((key, entry) => bEvents.push({ key, kind: entry?.kind ?? null }));
+
+      const key = accessFenceKey({ hostId: 'h1', deviceId: 'd1', hostPublicKey: 'pk1', keyEpoch: 1 });
+      const r1 = await tabA.recordFence({
+        key, kind: 'project_forbidden', projectId: 'proj-x', pendingReconcile: true, accessRevision: 2, nowMs: 100,
+      }, key);
+      expect(r1.entry.clearScreen).toBe(true);
+      expect(r1.entry.pendingReconcile).toBe(true);
+      expect(r1.entry.forbiddenProjects).toEqual(['proj-x']);
+      expect(bEvents.at(-1)).toEqual({ key, kind: 'project_forbidden' });
+
+      const rec = await tabA.reconcileAuthoritativeSession(key, {
+        role: 'operator', allowedProjects: ['proj-x'], accessRevision: 3,
+      }, key);
+      expect(rec.fence).toBeNull();
+      expect(tabB.readEffectiveFence(key).fence).toBeNull();
+
+      await tabA.recordFence({ key, kind: 'role_downgraded', role: 'viewer', accessRevision: 4, nowMs: 200 }, key);
+      await tabA.recordFence({ key, kind: 'key_rotation_required', nowMs: 210 }, key);
+      expect(tabA.readEffectiveFence(key).fence?.kind).toBe('key_rotation_required');
+      const blockedRestore = await tabA.reconcileAuthoritativeSession(key, {
+        role: 'owner', allowedProjects: null, accessRevision: 99,
+      }, key);
+      expect(blockedRestore.fence?.kind).toBe('key_rotation_required');
+
+      await tabA.recordFence({ key, kind: 'revoked', nowMs: 220 }, key);
+      expect(tabA.readEffectiveFence(key).fence?.kind).toBe('revoked');
+      await tabA.recordFence({ key, kind: 'key_rotation_required', nowMs: 230 }, key);
+      expect(tabA.readEffectiveFence(key).fence?.kind).toBe('revoked');
+
+      tabA.dispose();
+      tabB.dispose();
+    });
+
+    it('evicts oldest non-active non-terminal first, then oldest non-active terminal, never active entry (cap 64)', () => {
+      const entries: Record<string, ReturnType<typeof mergeAccessFenceEntry>> = {};
+      entries['active-key'] = {
+        key: 'active-key', kind: 'role_downgraded', clearScreen: true,
+        pendingReconcile: false, forbiddenProjects: [], updatedAt: 1,
+      };
+      for (let i = 0; i < 40; i += 1) {
+        entries[`term-${i}`] = {
+          key: `term-${i}`, kind: 'revoked', clearScreen: true,
+          pendingReconcile: false, forbiddenProjects: [], updatedAt: 100 + i,
+        };
+      }
+      for (let i = 0; i < 30; i += 1) {
+        entries[`nonterm-${i}`] = {
+          key: `nonterm-${i}`, kind: 'project_forbidden', clearScreen: true,
+          pendingReconcile: false, forbiddenProjects: ['p'], updatedAt: 200 + i,
+        };
+      }
+      const capped = enforceAccessFenceCap(entries, 'active-key', MAX_ACCESS_FENCE_ENTRIES);
+      expect(Object.keys(capped)).toHaveLength(64);
+      expect(capped['active-key']).toBeDefined();
+      for (let i = 0; i < 7; i += 1) expect(capped[`nonterm-${i}`]).toBeUndefined();
+      expect(capped['nonterm-7']).toBeDefined();
+      expect(capped['term-0']).toBeDefined();
+
+      const termOnly: Record<string, ReturnType<typeof mergeAccessFenceEntry>> = {
+        'active-key': entries['active-key']!,
+      };
+      for (let i = 0; i < 70; i += 1) {
+        termOnly[`t-${i}`] = {
+          key: `t-${i}`, kind: 'revoked', clearScreen: true,
+          pendingReconcile: false, forbiddenProjects: [], updatedAt: 10 + i,
+        };
+      }
+      const cappedTerm = enforceAccessFenceCap(termOnly, 'active-key', MAX_ACCESS_FENCE_ENTRIES);
+      expect(Object.keys(cappedTerm)).toHaveLength(64);
+      expect(cappedTerm['active-key']).toBeDefined();
+      for (let i = 0; i < 7; i += 1) expect(cappedTerm[`t-${i}`]).toBeUndefined();
+      expect(cappedTerm['t-7']).toBeDefined();
+    });
+
+    it('falls back to in-memory fence + BroadcastChannel on localStorage write failure and fails closed on corrupt storage', async () => {
+      const storage = createS7MemoryStorage();
+      const hub = createMockBroadcastHub();
+      const tabA = createAccessFenceCoordinator({ storage, locks: null, broadcastChannelFactory: hub });
+      const tabB = createAccessFenceCoordinator({ storage, locks: null, broadcastChannelFactory: hub });
+      storage.setFailWrites(true);
+
+      const key = accessFenceKey({ hostId: 'h2', deviceId: 'd2', hostPublicKey: 'pk2', keyEpoch: 1 });
+      const res = await tabA.recordFence({ key, kind: 'revoked', nowMs: 500 }, key);
+      expect(res.storageWriteFailed).toBe(true);
+      expect(res.broadcastSent).toBe(true);
+      expect(tabA.readEffectiveFence(key).fence?.kind).toBe('revoked');
+      expect(tabA.readEffectiveFence(key).storageWriteFailed).toBe(true);
+      expect(tabB.readEffectiveFence(key).fence?.kind).toBe('revoked');
+
+      storage.setFailWrites(false);
+      storage.setItem(ACCESS_FENCE_STORAGE_KEY, '{corrupt json');
+      expect(readAccessFenceStoreSync(storage).corruptOrUnreadable).toBe(true);
+      expect(tabA.readEffectiveFence(key).corruptOrUnreadable).toBe(true);
+
+      tabA.dispose();
+      tabB.dispose();
+    });
+  });
+
+  describe('ticketRenewal.ts', () => {
+    function createFakeClock(startSec: number) {
+      let currentMs = startSec * 1000;
+      let nextId = 1;
+      const timers = new Map<number, { dueMs: number; delayMs: number; fn: () => void }>();
+      const scheduledDelays: number[] = [];
+      return {
+        nowMs: () => currentMs,
+        scheduledDelays,
+        setTimeoutFn(fn: () => void, delayMs: number): number {
+          const id = nextId++;
+          scheduledDelays.push(delayMs);
+          timers.set(id, { dueMs: currentMs + Math.max(0, delayMs), delayMs, fn });
+          return id;
+        },
+        clearTimeoutFn(handle: unknown) {
+          timers.delete(handle as number);
+        },
+        async advanceByMs(deltaMs: number) {
+          const targetMs = currentMs + deltaMs;
+          while (true) {
+            let earliestId: number | null = null;
+            let earliestDue = Infinity;
+            for (const [id, t] of timers.entries()) {
+              if (t.dueMs <= targetMs && t.dueMs < earliestDue) {
+                earliestDue = t.dueMs;
+                earliestId = id;
+              }
+            }
+            if (earliestId === null) break;
+            const entry = timers.get(earliestId)!;
+            timers.delete(earliestId);
+            currentMs = entry.dueMs;
+            entry.fn();
+            await Promise.resolve();
+            await Promise.resolve();
+          }
+          currentMs = targetMs;
+        },
+      };
+    }
+
+    function makeLegacyTicketWithoutIat(expSec: number): string {
+      const payload = { v: 1, host_id: 'h1', device_id: 'd1', role: 'owner', exp: expSec };
+      return `${toBase64Url(new TextEncoder().encode(JSON.stringify(payload)))}.legacySig`;
+    }
+
+    it('schedules accurately for 60s, 7d, 30d, and 90d (chunked <= 2_000_000_000ms) with cooldown', async () => {
+      const cases = [
+        { label: '60s', ttlSec: 60, expectedFirstRenewSec: 30, expectChunks: false },
+        { label: '7d', ttlSec: 7 * 86400, expectedFirstRenewSec: 3.5 * 86400, expectChunks: false },
+        { label: '30d', ttlSec: 30 * 86400, expectedFirstRenewSec: 23 * 86400, expectChunks: false },
+        { label: '90d', ttlSec: 90 * 86400, expectedFirstRenewSec: 83 * 86400, expectChunks: true },
+      ];
+      for (const c of cases) {
+        const t0 = 1_700_000_000;
+        const clock = createFakeClock(t0);
+        const ticket = await mintRelayTicket(S7_SECRET, {
+          hostId: 'h1', deviceId: 'd1', role: 'owner', ttlSec: c.ttlSec, nowSec: t0, keyEpoch: 1,
+        });
+        const renewAtSecs: number[] = [];
+        const scheduler = createTicketRenewalScheduler({
+          initialTicket: ticket,
+          nowMs: clock.nowMs,
+          setTimeoutFn: clock.setTimeoutFn,
+          clearTimeoutFn: clock.clearTimeoutFn,
+          renew: async () => {
+            const nowSec = Math.floor(clock.nowMs() / 1000);
+            renewAtSecs.push(nowSec - t0);
+            const nextTicket = await mintRelayTicket(S7_SECRET, {
+              hostId: 'h1', deviceId: 'd1', role: 'owner', ttlSec: c.ttlSec, nowSec, keyEpoch: 1,
+            });
+            return {
+              kind: 'renewed',
+              response: {
+                ok: true, relay_ticket: nextTicket, host_id: 'h1', device_id: 'd1', role: 'owner',
+                allowed_projects: null, key_epoch: 1, access_revision: 1,
+                expires_at: nowSec + c.ttlSec, issued_ttl_sec: c.ttlSec,
+              },
+            };
+          },
+        });
+        scheduler.start();
+        await clock.advanceByMs((c.expectedFirstRenewSec - 1) * 1000);
+        expect(renewAtSecs, `${c.label} before window`).toEqual([]);
+        await clock.advanceByMs(1000);
+        expect(renewAtSecs, `${c.label} at window`).toEqual([c.expectedFirstRenewSec]);
+        expect(clock.scheduledDelays.every((d) => d <= MAX_TIMER_DELAY_MS), c.label).toBe(true);
+        if (c.expectChunks) {
+          expect(clock.scheduledDelays.filter((d) => d === MAX_TIMER_DELAY_MS).length).toBeGreaterThanOrEqual(3);
+        }
+        scheduler.stop();
+      }
+      expect(computeEffectiveRenewWindowSec(60)).toBe(30);
+      expect(computePostSuccessCooldownSec(60)).toBe(20);
+      expect(computePostSuccessCooldownSec(30)).toBe(15);
+    });
+
+    it('handles partial-lifetime legacy imports (no iat), persistedIssuedTtlSec reload, >=5s retry floor, and expiry termination', async () => {
+      const t0 = 1_700_000_000;
+      const legacyTicket = makeLegacyTicketWithoutIat(t0 + 1000);
+      expect(computeIssuedTtlSec({ exp: t0 + 1000 }, t0, null)).toBe(1000);
+      expect(computeIssuedTtlSec({ exp: t0 + 1000 }, t0, 7200)).toBe(7200);
+      expect(computeRetryDelayMs(4_000)).toBe(5_000);
+      expect(computeRetryDelayMs(40_000)).toBe(10_000);
+      expect(computeRetryDelayMs(100_000_000)).toBe(3_600_000);
+
+      const clock = createFakeClock(t0);
+      const attempts: number[] = [];
+      const expiredEvents: Array<{ exp: number; nowSec: number }> = [];
+      const scheduler = createTicketRenewalScheduler({
+        initialTicket: legacyTicket,
+        persistedIssuedTtlSec: 7200,
+        nowMs: clock.nowMs,
+        setTimeoutFn: clock.setTimeoutFn,
+        clearTimeoutFn: clock.clearTimeoutFn,
+        renew: async () => {
+          attempts.push(Math.floor(clock.nowMs() / 1000) - t0);
+          return { kind: 'retryable_error', error: 'transient_503' };
+        },
+        onExpired: (info) => expiredEvents.push(info),
+      });
+      scheduler.start();
+      await clock.advanceByMs(0);
+      expect(attempts).toEqual([0]);
+      await clock.advanceByMs(1000 * 1000);
+      expect(expiredEvents).toHaveLength(1);
+      expect(expiredEvents[0]!.nowSec).toBe(t0 + 1000);
+      expect(scheduler.isRunning()).toBe(false);
+      for (let i = 1; i < attempts.length; i += 1) {
+        expect(attempts[i]! - attempts[i - 1]!).toBeGreaterThanOrEqual(5);
+      }
+    });
+  });
+
+  describe('hostProfiles.ts S7 continuity & CAS ticket merge', () => {
+    it('auto-replaces unique predecessor ONLY with verified rotation_proof + monotonic epochs + collision guard; preserves old on fresh recovery', async () => {
+      const storage = createS7MemoryStorage();
+      const clientKeys = await generateX25519KeyPair();
+      const oldHostKeys = await generateX25519KeyPair();
+      const newHostKeys = await generateX25519KeyPair();
+      const freshHostKeys = await generateX25519KeyPair();
+      const relayUrl = 'wss://relay.example/ws';
+
+      const initialTicket = await mintRelayTicket(S7_SECRET, {
+        hostId: 'pc-alpha', deviceId: 'dev-1', role: 'owner', ttlSec: 3600, keyEpoch: 1,
+      });
+      let book = loadHostProfileBook(storage);
+      book = upsertHostProfile(book, {
+        mode: 'relay_e2ee',
+        hostId: 'pc-alpha',
+        deviceId: 'dev-1',
+        keyEpoch: 1,
+        hostKeyEpoch: 1,
+        issuedTtlSec: 3600,
+        role: 'owner',
+        allowedProjects: null,
+        accessRevision: 1,
+        relayWsUrl: relayUrl,
+        relayTicket: initialTicket,
+        hostPublicKey: oldHostKeys.publicKey,
+        clientPrivateKeyPkcs8: clientKeys.privateKeyPkcs8,
+        clientPublicKey: clientKeys.publicKey,
+        directBaseUrl: '',
+        directToken: '',
+      }, { label: 'My Workstation', storage, nowMs: 100 });
+      const prevEntryId = book.activeId!;
+
+      const reloaded = loadHostProfileBook(storage);
+      expect(reloaded.hosts[0]!.profile.hostKeyEpoch).toBe(1);
+      expect(reloaded.hosts[0]!.profile.issuedTtlSec).toBe(3600);
+      expect(reloaded.hosts[0]!.profile.role).toBe('owner');
+
+      const nextTicket = await mintRelayTicket(S7_SECRET, {
+        hostId: 'pc-alpha', deviceId: 'dev-1', role: 'owner', ttlSec: 7200, keyEpoch: 2,
+      });
+      const proof = await signHostRotationProof({
+        previousHostPrivateKeyPkcs8: oldHostKeys.privateKeyPkcs8,
+        clientPublicKey: clientKeys.publicKey,
+        hostId: 'pc-alpha',
+        deviceId: 'dev-1',
+        previousHostPubkey: oldHostKeys.publicKey,
+        nextHostPubkey: newHostKeys.publicKey,
+        nextHostKeyEpoch: 2,
+        nextDeviceKeyEpoch: 2,
+        relayWsUrl: relayUrl,
+      });
+      const validRotatedBundle: PairingBundleV1 = {
+        schema: PAIRING_BUNDLE_SCHEMA,
+        v: 1,
+        mode: 'relay_e2ee',
+        host_id: 'pc-alpha',
+        device_id: 'dev-1',
+        key_epoch: 2,
+        host_key_epoch: 2,
+        previous_host_pubkey: oldHostKeys.publicKey,
+        rotation_proof: proof,
+        relay_ws_url: relayUrl,
+        host_pubkey: newHostKeys.publicKey,
+        relay_ticket: nextTicket,
+      };
+
+      const forged = await importPairingBundleWithContinuity({
+        bundle: { ...validRotatedBundle, rotation_proof: toBase64Url(new Uint8Array(32).fill(7)) },
+        deviceKeys: clientKeys,
+        storage,
+      });
+      expect(forged).toEqual({ ok: false, error: 'invalid_rotation_proof' });
+      expect(loadHostProfileBook(storage).hosts.map((h) => h.id)).toEqual([prevEntryId]);
+
+      const replaced = await importPairingBundleWithContinuity({
+        bundle: validRotatedBundle,
+        deviceKeys: clientKeys,
+        storage,
+        nowMs: 200,
+      });
+      expect(replaced.ok).toBe(true);
+      if (replaced.ok) {
+        expect(replaced.mode).toBe('verified_rotation_replaced');
+        expect(replaced.replacedEntryId).toBe(prevEntryId);
+        expect(replaced.book.hosts).toHaveLength(1);
+        expect(replaced.book.hosts[0]!.label).toBe('My Workstation');
+        expect(replaced.book.hosts[0]!.profile.hostKeyEpoch).toBe(2);
+        expect(replaced.book.hosts[0]!.profile.keyEpoch).toBe(2);
+      }
+
+      const freshTicket = await mintRelayTicket(S7_SECRET, {
+        hostId: 'pc-alpha', deviceId: 'dev-1', role: 'owner', ttlSec: 3600, keyEpoch: 1,
+      });
+      const freshRes = await importPairingBundleWithContinuity({
+        bundle: {
+          schema: PAIRING_BUNDLE_SCHEMA,
+          v: 1,
+          mode: 'relay_e2ee',
+          host_id: 'pc-alpha',
+          device_id: 'dev-1',
+          key_epoch: 1,
+          relay_ws_url: relayUrl,
+          host_pubkey: freshHostKeys.publicKey,
+          relay_ticket: freshTicket,
+        },
+        deviceKeys: clientKeys,
+        storage,
+        nowMs: 300,
+      });
+      expect(freshRes.ok).toBe(true);
+      if (freshRes.ok) {
+        expect(freshRes.mode).toBe('fresh_recovery_pending_retirement');
+        expect(freshRes.unresolvedPredecessors).toHaveLength(1);
+        expect(freshRes.book.hosts).toHaveLength(2);
+      }
+    });
+
+    it('mergeRenewedTicketLocked performs atomic CAS by immutable transport identity without clobbering concurrent edits', async () => {
+      const storage = createS7MemoryStorage();
+      const profileA: ConnectionProfile = {
+        mode: 'relay_e2ee', hostId: 'h-a', deviceId: 'd-1', keyEpoch: 2,
+        relayWsUrl: 'wss://r.example/ws', relayTicket: 't-old', hostPublicKey: 'pk-a',
+        clientPrivateKeyPkcs8: 'priv', clientPublicKey: 'pub', directBaseUrl: '', directToken: '',
+      };
+      const profileB: ConnectionProfile = {
+        ...profileA, hostId: 'h-b', hostPublicKey: 'pk-b', relayTicket: 't-b',
+      };
+      let book = upsertHostProfile(loadHostProfileBook(storage), profileA, { storage, nowMs: 1 });
+      book = upsertHostProfile(book, profileB, { storage, nowMs: 2 });
+
+      const merged = await mergeRenewedTicketLocked({
+        identity: transportIdentityOf(profileA),
+        relayTicket: 't-renewed',
+        issuedTtlSec: 86400,
+        role: 'operator',
+        allowedProjects: ['proj-1'],
+        accessRevision: 5,
+      }, { storage });
+      expect(merged.updated).toBe(true);
+      expect(merged.book.activeId).toBe(deriveHostEntryId(profileB));
+      expect(merged.book.hosts.find((h) => h.profile.hostId === 'h-a')?.profile.relayTicket).toBe('t-renewed');
+      expect(merged.book.hosts.find((h) => h.profile.hostId === 'h-b')?.profile.relayTicket).toBe('t-b');
+
+      const miss = mergeRenewedTicket(merged.book, {
+        identity: { ...transportIdentityOf(profileA), keyEpoch: 99 },
+        relayTicket: 't-wrong',
+      });
+      expect(miss.updated).toBe(false);
+    });
+  });
+
+  describe('transport.ts S7 close codes, hot-swap ticket & expiry', () => {
+    it('treats WS 4004 as terminal key_rotation_required (zero reconnect) and hot-swaps relayTicket without teardown', async () => {
+      const clientKeys = await generateX25519KeyPair();
+      const hostKeys = await generateX25519KeyPair();
+      const ticket1 = await mintRelayTicket(S7_SECRET, {
+        hostId: 'h-t', deviceId: 'd-t', role: 'owner', ttlSec: 3600, keyEpoch: 1,
+      });
+      const ticket2 = await mintRelayTicket(S7_SECRET, {
+        hostId: 'h-t', deviceId: 'd-t', role: 'owner', ttlSec: 7200, keyEpoch: 1,
+      });
+      const urls: string[] = [];
+      const sockets: WebSocketLike[] = [];
+      const statuses: ConnectionStatus[] = [];
+      const profile: ConnectionProfile = {
+        mode: 'relay_e2ee', hostId: 'h-t', deviceId: 'd-t', keyEpoch: 1,
+        relayWsUrl: 'wss://relay.example/ws', relayTicket: ticket1, hostPublicKey: hostKeys.publicKey,
+        clientPrivateKeyPkcs8: clientKeys.privateKeyPkcs8, clientPublicKey: clientKeys.publicKey,
+        directBaseUrl: '', directToken: '',
+      };
+      const transport = new E2eeWssTransport(profile, {
+        storage: createS7MemoryStorage(),
+        reconnectDelayMs: 10,
+        wsFactory: (url) => {
+          urls.push(url);
+          const ws: WebSocketLike = {
+            readyState: 1, send: () => undefined, close: () => { ws.readyState = 3; },
+            onmessage: null, onclose: null, onerror: null, onopen: null,
+          };
+          sockets.push(ws);
+          return ws;
+        },
+      });
+      transport.onStatus((st) => statuses.push(st));
+      await transport.ready();
+      expect(urls).toHaveLength(1);
+      expect(urls[0]).toContain(encodeURIComponent(ticket1));
+
+      expect(transport.updateRelayTicket(ticket2, transportIdentityOf(profile))).toBe(true);
+      expect(transport.updateRelayTicket(ticket2, { ...transportIdentityOf(profile), keyEpoch: 2 })).toBe(false);
+      expect(sockets).toHaveLength(1);
+
+      sockets[0]!.onclose?.({ code: 1006, reason: '' });
+      await new Promise((r) => setTimeout(r, 30));
+      expect(sockets).toHaveLength(2);
+      expect(urls[1]).toContain(encodeURIComponent(ticket2));
+
+      sockets[1]!.onclose?.({ code: 4004, reason: 'key_rotation_required' });
+      await new Promise((r) => setTimeout(r, 30));
+      expect(sockets).toHaveLength(2);
+      expect(statuses.at(-1)?.phase).toBe('key_rotation_required');
+      expect(statuses.at(-1)?.closeCode).toBe(4004);
+      transport.close();
+    });
+  });
+
+  describe('voicePayload.ts & VoiceBar.tsx project scoping', () => {
+    it('propagates projectId in query.project and body.project_id on POST /api/v1/voice/transcribe and blocks writes when readOnly/projectLocked', () => {
+      const req = buildVoiceTranscribeRequest(new Uint8Array([1, 2, 3]), { projectId: 'proj-sec' });
+      expect(req).toEqual({
+        query: { project: 'proj-sec' },
+        body: { audio_b64: 'AQID', filename: 'clip.webm', locale: 'zh-CN', project_id: 'proj-sec' },
+      });
+      expect(buildVoiceTranscribePayload(new Uint8Array([1, 2, 3]))).toEqual({
+        audio_b64: 'AQID', filename: 'clip.webm', locale: 'zh-CN',
+      });
+
+      const htmlViewer = renderToString(createElement(VoiceBar, {
+        transport: {
+          mode: 'relay_e2ee',
+          request: async <T = unknown>() => ({ status: 200, body: {} as T }),
+          onEvent: () => () => undefined,
+          onStatus: () => () => undefined,
+          close: () => undefined,
+        },
+        projectId: 'proj-sec',
+        onDispatched: () => undefined,
+        readOnly: true,
+      }));
+      expect(htmlViewer).toContain('data-frozen="true"');
+      expect(htmlViewer).toContain('disabled=""');
+    });
+  });
+
+  describe('feedState.ts S7 project intersection & access_updated helpers', () => {
+    it('extracts both synodx-projects-list/2 and flat projects, computes Core ∩ Bridge intersection, and handles mid-session removal', () => {
+      const v2 = extractVisibleProjectIds({
+        ok: true,
+        schema: 'synodx-projects-list/2',
+        data: { active_project_id: 'proj-b', projects: [{ project_id: 'proj-b' }, { project_id: 'proj-a' }, { project_id: 'proj-c' }] },
+      });
+      expect(v2).toEqual({ ok: true, projectIds: ['proj-a', 'proj-b', 'proj-c'], activeProjectId: 'proj-b' });
+
+      const flat = extractVisibleProjectIds({ projects: [{ project_id: 'proj-z' }, { id: 'proj-a' }] });
+      expect(flat).toEqual({ ok: true, projectIds: ['proj-a', 'proj-z'], activeProjectId: null });
+
+      const effective = computeEffectiveVisibleProjects(['proj-a', 'proj-b', 'proj-c'], ['proj-c', 'proj-a']);
+      expect(effective).toEqual(['proj-a', 'proj-c']);
+
+      expect(selectRestrictedActiveProject({
+        currentActiveProjectId: null, coreActiveProjectId: 'proj-b', effectiveVisibleProjects: effective,
+      })).toEqual({ nextProjectId: 'proj-a', activeRemoved: false, emptyIntersection: false });
+
+      expect(selectRestrictedActiveProject({
+        currentActiveProjectId: 'proj-a', coreActiveProjectId: 'proj-c', effectiveVisibleProjects: ['proj-c'],
+      })).toEqual({ nextProjectId: null, activeRemoved: true, emptyIntersection: false });
+
+      expect(selectRestrictedActiveProject({
+        currentActiveProjectId: 'proj-a', coreActiveProjectId: null, effectiveVisibleProjects: [],
+      })).toEqual({ nextProjectId: null, activeRemoved: true, emptyIntersection: true });
+
+      expect(isAccessUpdatedEvent({
+        schema: RPC_SCHEMA, kind: 'event', cursor_id: 'c1', event_type: 'access_updated', state_revision: '2',
+        payload: { role: 'viewer', allowed_projects: ['proj-a'], access_revision: 2, host_key_epoch: 1 },
+      })).toBe(true);
+
+      const cache = createScopedFeedCache();
+      const snap: MobileFeedSnapshot = {
+        schema: MOBILE_FEED_SCHEMA, host_id: 'h1', project_id: 'proj-a', dispatch_state: 'idle',
+        inbox_revision: 1, pending_approvals: [], active_tasks: [], latest_cursor: '1',
+      };
+      cache.set('e1', 'proj-a', snap);
+      expect(cache.get('e1', 'proj-a')).toEqual(snap);
+      expect(cache.get('e1', 'proj-b')).toBeNull();
+      cache.clearEntry('e1');
+      expect(cache.get('e1', 'proj-a')).toBeNull();
+    });
+  });
+
+  describe('Mounted App S7 integration (intersection RBAC, authGenRef same-socket restore, 4004, 404 legacy, fresh recovery)', () => {
+    function createS7MiniEnv(storage: StorageLike, initialHash = '#/approvals', installGlobal = true) {
+      const listeners = new Map<string, Set<(ev: Record<string, unknown>) => void>>();
+      const docListeners = new Map<string, Set<(ev: Record<string, unknown>) => void>>();
+      const { document, container } = (() => {
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        const elem = (tag: string, nodeType = 1): Record<string, any> => {
+          // eslint-disable-next-line @typescript-eslint/no-explicit-any
+          const n: Record<string, any> = {
+            nodeType,
+            nodeName: tag,
+            tagName: tag.toUpperCase(),
+            childNodes: [] as unknown[],
+            parentNode: null as unknown,
+            attributes: new Map<string, string>(),
+            style: { setProperty: () => undefined, removeProperty: () => undefined },
+            listeners: new Map<string, Set<(e: unknown) => void>>(),
+            ownerDocument: null as unknown,
+            namespaceURI: null as unknown,
+            _text: '',
+            get value(): string { return (n.attributes as Map<string, string>).get('value') ?? n.textContent; },
+            set value(v: string) { (n.attributes as Map<string, string>).set('value', String(v)); },
+            get options() {
+              const out: unknown[] = [];
+              const walk = (node: Record<string, unknown>) => {
+                for (const ch of (node.childNodes as Array<Record<string, unknown>>)) {
+                  if (ch.tagName === 'OPTION') out.push(ch);
+                  walk(ch);
+                }
+              };
+              walk(n);
+              return out;
+            },
+            get nodeValue(): string | null { return nodeType === 3 ? String(n._text) : null; },
+            set nodeValue(v: string | null) { if (nodeType === 3) n._text = v ?? ''; },
+            get textContent(): string {
+              return nodeType === 3
+                ? String(n._text)
+                : (n.childNodes as Array<{ textContent: string }>).map((c) => c.textContent).join('');
+            },
+            set textContent(v: string) {
+              n.childNodes = [];
+              if (v) {
+                const t = elem('#text', 3);
+                t._text = v;
+                t.parentNode = n;
+                (n.childNodes as unknown[]).push(t);
+              }
+            },
+            get firstChild() { return (n.childNodes as unknown[])[0] ?? null; },
+            get lastChild() { const arr = n.childNodes as unknown[]; return arr[arr.length - 1] ?? null; },
+            get nextSibling() {
+              const p = n.parentNode as { childNodes: unknown[] } | null;
+              if (!p) return null;
+              const i = p.childNodes.indexOf(n);
+              return p.childNodes[i + 1] ?? null;
+            },
+            appendChild(c: Record<string, unknown>) {
+              if (c.parentNode) (c.parentNode as { removeChild: (x: unknown) => void }).removeChild(c);
+              c.parentNode = n;
+              (n.childNodes as unknown[]).push(c);
+              return c;
+            },
+            removeChild(c: Record<string, unknown>) {
+              const arr = n.childNodes as unknown[];
+              const i = arr.indexOf(c);
+              if (i >= 0) arr.splice(i, 1);
+              c.parentNode = null;
+              return c;
+            },
+            insertBefore(c: Record<string, unknown>, ref: Record<string, unknown> | null) {
+              if (c.parentNode) (c.parentNode as { removeChild: (x: unknown) => void }).removeChild(c);
+              const arr = n.childNodes as unknown[];
+              const i = ref ? arr.indexOf(ref) : arr.length;
+              c.parentNode = n;
+              arr.splice(i < 0 ? arr.length : i, 0, c);
+              return c;
+            },
+            getAttribute(k: string) { return (n.attributes as Map<string, string>).get(k) ?? null; },
+            setAttribute(k: string, v: string) { (n.attributes as Map<string, string>).set(k, String(v)); },
+            removeAttribute(k: string) { (n.attributes as Map<string, string>).delete(k); },
+            hasAttribute(k: string) { return (n.attributes as Map<string, string>).has(k); },
+            addEventListener(type: string, fn: (e: unknown) => void) {
+              const map = n.listeners as Map<string, Set<(e: unknown) => void>>;
+              if (!map.has(type)) map.set(type, new Set());
+              map.get(type)!.add(fn);
+            },
+            removeEventListener(type: string, fn: (e: unknown) => void) {
+              (n.listeners as Map<string, Set<(e: unknown) => void>>).get(type)?.delete(fn);
+            },
+            focus() {},
+            blur() {},
+            select() {},
+            contains(other: unknown) {
+              let cur = other as Record<string, unknown> | null;
+              while (cur) { if (cur === n) return true; cur = cur.parentNode as Record<string, unknown> | null; }
+              return false;
+            },
+            dispatchEvent(ev: Record<string, unknown>) {
+              const e: Record<string, unknown> = {
+                bubbles: true, cancelable: true, defaultPrevented: false, timeStamp: Date.now(), ...ev,
+                target: n, currentTarget: n,
+                preventDefault() { e.defaultPrevented = true; },
+                stopPropagation() {}, persist() {},
+                isDefaultPrevented: () => e.defaultPrevented, isPropagationStopped: () => false,
+              };
+              let cur: Record<string, unknown> | null = n;
+              while (cur) {
+                for (const fn of [...((cur.listeners as Map<string, Set<(x: unknown) => void>>).get(String(e.type)) ?? [])]) fn(e);
+                cur = cur.parentNode as Record<string, unknown> | null;
+              }
+              return true;
+            },
+          };
+          return n;
+        };
+        const doc = elem('#document', 9);
+        const html = elem('html');
+        const body = elem('body');
+        doc.appendChild(html);
+        html.appendChild(body);
+        doc.body = body;
+        doc.documentElement = html;
+        doc.createElement = (tag: string) => { const x = elem(tag); x.ownerDocument = doc; return x; };
+        doc.createTextNode = (t: string) => { const x = elem('#text', 3); x.ownerDocument = doc; x._text = t; return x; };
+        doc.createComment = (t: string) => { const x = elem('#comment', 8); x.ownerDocument = doc; x._text = t; return x; };
+        doc.addEventListener = (type: string, fn: (ev: Record<string, unknown>) => void) => {
+          if (!docListeners.has(type)) docListeners.set(type, new Set());
+          docListeners.get(type)!.add(fn);
+        };
+        doc.removeEventListener = (type: string, fn: (ev: Record<string, unknown>) => void) => {
+          docListeners.get(type)?.delete(fn);
+        };
+        const c = (doc.createElement as (t: string) => Record<string, unknown>)('div');
+        body.appendChild(c);
+        return { document: doc, container: c };
+      })();
+      const location = { hash: initialHash, pathname: '/app/', search: '', protocol: 'https:', host: 'pwa.example', origin: 'https://pwa.example' };
+      const MockIFrame = class HTMLIFrameElement {};
+      const win: WindowLike & { HTMLIFrameElement: unknown } = {
+        location,
+        history: { replaceState: () => undefined },
+        navigator: { onLine: true },
+        document: document as unknown as WindowLike['document'],
+        HTMLIFrameElement: MockIFrame,
+        addEventListener(type, fn) {
+          if (!listeners.has(type)) listeners.set(type, new Set());
+          listeners.get(type)!.add(fn as unknown as (ev: Record<string, unknown>) => void);
+        },
+        removeEventListener(type, fn) {
+          listeners.get(type)?.delete(fn as unknown as (ev: Record<string, unknown>) => void);
+        },
+      };
+      document.defaultView = win;
+      const prevWin = installGlobal ? Object.getOwnPropertyDescriptor(globalThis, 'window') : undefined;
+      const prevDoc = installGlobal ? Object.getOwnPropertyDescriptor(globalThis, 'document') : undefined;
+      const prevIFrame = installGlobal ? Object.getOwnPropertyDescriptor(globalThis, 'HTMLIFrameElement') : undefined;
+      const prevAct = installGlobal ? (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT : undefined;
+      if (installGlobal) {
+        Object.defineProperty(globalThis, 'window', { value: win, configurable: true, writable: true });
+        Object.defineProperty(globalThis, 'document', { value: document, configurable: true, writable: true });
+        Object.defineProperty(globalThis, 'HTMLIFrameElement', { value: MockIFrame, configurable: true, writable: true });
+        (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+      }
+      const root = createRoot(container as unknown as Element);
+      const findButtons = (label: string) => {
+        const out: Array<Record<string, unknown>> = [];
+        const walk = (node: Record<string, unknown>) => {
+          if (node.tagName === 'BUTTON' && String(node.textContent ?? '').includes(label)) out.push(node);
+          for (const ch of (node.childNodes as Array<Record<string, unknown>>)) walk(ch);
+        };
+        walk(container);
+        return out;
+      };
+      return {
+        win,
+        container,
+        findButtons,
+        clickButton(label: string) {
+          const btn = findButtons(label)[0];
+          if (!btn) throw new Error(`button_not_found:${label}`);
+          (btn.dispatchEvent as (e: Record<string, unknown>) => void)({ type: 'click', button: 0 });
+        },
+        async render(props: AppProps) {
+          await React.act(async () => {
+            root.render(createElement(App as React.FunctionComponent<AppProps>, { windowTarget: win, storage, ...props }));
+            await flushMicrotasks();
+          });
+        },
+        async unmountOnly() {
+          await React.act(async () => { root.unmount(); });
+        },
+        async dispose() {
+          await React.act(async () => { root.unmount(); });
+          if (!installGlobal) return;
+          if (prevWin) Object.defineProperty(globalThis, 'window', prevWin);
+          else delete (globalThis as Record<string, unknown>).window;
+          if (prevDoc) Object.defineProperty(globalThis, 'document', prevDoc);
+          else delete (globalThis as Record<string, unknown>).document;
+          if (prevIFrame) Object.defineProperty(globalThis, 'HTMLIFrameElement', prevIFrame);
+          else delete (globalThis as Record<string, unknown>).HTMLIFrameElement;
+          (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = prevAct;
+        },
+      };
+    }
+
+    function createS7RemoteTransport(
+      handler: (method: 'GET' | 'POST', path: string, opts?: { query?: Record<string, string>; body?: Record<string, unknown> }) => Promise<{ status: number; body: unknown }>,
+    ) {
+      const statusListeners = new Set<(st: ConnectionStatus) => void>();
+      const eventListeners = new Set<(evt: RpcEventEnvelope) => void>();
+      const calls: Array<{ method: string; path: string; query?: Record<string, string>; body?: Record<string, unknown> }> = [];
+      let closeCount = 0;
+      const transport: RemoteTransport = {
+        mode: 'relay_e2ee',
+        capabilities: { webPushManagement: true, remoteSession: true },
+        async request<T = unknown>(method: 'GET' | 'POST', path: string, opts?: { query?: Record<string, string>; body?: Record<string, unknown> }) {
+          calls.push({ method, path, query: opts?.query, body: opts?.body });
+          const res = await handler(method, path, opts);
+          return res as { status: number; body: T };
+        },
+        onEvent(fn) { eventListeners.add(fn); return () => eventListeners.delete(fn); },
+        onStatus(fn) { statusListeners.add(fn); return () => statusListeners.delete(fn); },
+        close() { closeCount += 1; },
+      };
+      return {
+        transport,
+        calls,
+        get closeCount() { return closeCount; },
+        emitStatus(st: ConnectionStatus) { for (const fn of [...statusListeners]) fn(st); },
+        emitEvent(evt: RpcEventEnvelope) { for (const fn of [...eventListeners]) fn(evt); },
+      };
+    }
+
+    async function seedS7Storage() {
+      const storage = createS7MemoryStorage();
+      const clientKeys = await generateX25519KeyPair();
+      const hostKeys = await generateX25519KeyPair();
+      storage.setItem(DEVICE_KEYPAIR_STORAGE_KEY, JSON.stringify(clientKeys));
+      const ticket = await mintRelayTicket(S7_SECRET, {
+        hostId: 'host-s7', deviceId: 'dev-s7', role: 'owner', ttlSec: 3600, keyEpoch: 1,
+      });
+      const profile: ConnectionProfile = {
+        mode: 'relay_e2ee', hostId: 'host-s7', deviceId: 'dev-s7', keyEpoch: 1, hostKeyEpoch: 1,
+        relayWsUrl: 'wss://relay.example/ws', relayTicket: ticket, hostPublicKey: hostKeys.publicKey,
+        clientPrivateKeyPkcs8: clientKeys.privateKeyPkcs8, clientPublicKey: clientKeys.publicKey,
+        directBaseUrl: '', directToken: '',
+      };
+      upsertHostProfile(loadHostProfileBook(storage), profile, { storage, nowMs: 1 });
+      return { storage, clientKeys, hostKeys, profile };
+    }
+
+    it('intersection-based restricted project selection, empty-intersection recovery UI + retry, and mid-session removal', async () => {
+      const { storage } = await seedS7Storage();
+      let coreProjects: string[] = [];
+      let allowedProjects: string[] = ['proj-a', 'proj-b'];
+      const mock = createS7RemoteTransport(async (method, path, opts) => {
+        if (method === 'GET' && path === REMOTE_SESSION_PATH) {
+          const body: RemoteSessionInfoResponse = {
+            ok: true, host_id: 'host-s7', device_id: 'dev-s7', role: 'operator',
+            allowed_projects: allowedProjects, key_epoch: 1, host_key_epoch: 1,
+            access_revision: 1, ticket_renewal_enabled: false,
+          };
+          return { status: 200, body };
+        }
+        if (method === 'GET' && path === '/api/v1/projects') {
+          return {
+            status: 200,
+            body: {
+              ok: true, schema: 'synodx-projects-list/2',
+              data: { active_project_id: coreProjects[0] ?? null, projects: coreProjects.map((project_id) => ({ project_id })) },
+            },
+          };
+        }
+        if (method === 'GET' && path === '/api/v1/mobile/feed') {
+          const pid = opts?.query?.project ?? 'proj-a';
+          const feed: MobileFeedSnapshot = {
+            schema: MOBILE_FEED_SCHEMA, host_id: 'host-s7', project_id: pid, dispatch_state: 'running',
+            inbox_revision: 1,
+            pending_approvals: [makeItem({ id: `help-${pid}`, title: `审批-${pid}`, expected_revision: 1 })],
+            active_tasks: [], latest_cursor: '1',
+          };
+          return { status: 200, body: feed };
+        }
+        return { status: 404, body: { error: 'not_found' } };
+      });
+
+      const env = createS7MiniEnv(storage, '#/approvals');
+      try {
+        await env.render({ transportFactory: () => mock.transport });
+        await React.act(async () => { mock.emitStatus(ONLINE); await flushMicrotasks(); });
+
+        expect(mock.calls.filter((c) => c.path === '/api/v1/mobile/feed')).toHaveLength(0);
+        expect(String(env.container.textContent)).toContain(
+          '当前无可用授权项目（宿主机未注册或无可见项目），请检查宿主机项目配置或联系管理员',
+        );
+        expect(env.findButtons('重新拉取项目列表')).toHaveLength(1);
+
+        coreProjects = ['proj-a', 'proj-b'];
+        await React.act(async () => { env.clickButton('重新拉取项目列表'); await flushMicrotasks(); });
+        expect(mock.calls.some((c) => c.path === '/api/v1/mobile/feed' && c.query?.project === 'proj-a')).toBe(true);
+        expect(String(env.container.textContent)).toContain('审批-proj-a');
+
+        allowedProjects = ['proj-b'];
+        coreProjects = ['proj-b'];
+        await React.act(async () => {
+          mock.emitEvent({
+            schema: RPC_SCHEMA, kind: 'event', cursor_id: 'c2', event_type: 'access_updated', state_revision: '2',
+            payload: { role: 'operator', allowed_projects: ['proj-b'], access_revision: 2, host_key_epoch: 1 } satisfies AccessUpdatedEventPayload,
+          });
+          await flushMicrotasks();
+        });
+        expect(String(env.container.textContent)).not.toContain('审批-proj-a');
+        expect(String(env.container.textContent)).toContain('当前项目权限已移除');
+
+        await React.act(async () => { env.clickButton('proj-b'); await flushMicrotasks(); });
+        expect(mock.calls.some((c) => c.path === '/api/v1/mobile/feed' && c.query?.project === 'proj-b')).toBe(true);
+        expect(String(env.container.textContent)).toContain('审批-proj-b');
+      } finally {
+        await env.dispose();
+      }
+    });
+
+    it('separates authGenRef vs generationRef: owner -> viewer -> owner clears screen and restores on the SAME socket', async () => {
+      const { storage } = await seedS7Storage();
+      let currentRole: 'owner' | 'viewer' = 'owner';
+      let factoryCalls = 0;
+      const mock = createS7RemoteTransport(async (method, path) => {
+        if (method === 'GET' && path === REMOTE_SESSION_PATH) {
+          return {
+            status: 200,
+            body: {
+              ok: true, host_id: 'host-s7', device_id: 'dev-s7', role: currentRole,
+              allowed_projects: null, key_epoch: 1, host_key_epoch: 1, access_revision: 1,
+              ticket_renewal_enabled: false,
+            } satisfies RemoteSessionInfoResponse,
+          };
+        }
+        if (method === 'GET' && path === '/api/v1/mobile/feed') {
+          return {
+            status: 200,
+            body: {
+              schema: MOBILE_FEED_SCHEMA, host_id: 'host-s7', project_id: 'default', dispatch_state: 'idle',
+              inbox_revision: 1,
+              pending_approvals: [makeItem({
+                id: 'help-1',
+                title: currentRole === 'viewer' ? '待处理求助（访客只读摘要）' : '敏感审批详情',
+                expected_revision: 1,
+              })],
+              active_tasks: [], latest_cursor: '1',
+            } satisfies MobileFeedSnapshot,
+          };
+        }
+        return { status: 404, body: {} };
+      });
+
+      const env = createS7MiniEnv(storage, '#/approvals');
+      try {
+        await env.render({
+          transportFactory: () => { factoryCalls += 1; return mock.transport; },
+        });
+        await React.act(async () => { mock.emitStatus(ONLINE); await flushMicrotasks(); });
+        expect(factoryCalls).toBe(1);
+        expect(String(env.container.textContent)).toContain('敏感审批详情');
+        expect((env.findButtons('批准')[0]?.hasAttribute as (k: string) => boolean)('disabled')).toBe(false);
+
+        currentRole = 'viewer';
+        await React.act(async () => {
+          mock.emitEvent({
+            schema: RPC_SCHEMA, kind: 'event', cursor_id: 'c2', event_type: 'access_updated', state_revision: '2',
+            payload: { role: 'viewer', allowed_projects: null, access_revision: 2, host_key_epoch: 1 } satisfies AccessUpdatedEventPayload,
+          });
+          await flushMicrotasks();
+        });
+        expect(factoryCalls).toBe(1);
+        expect(mock.closeCount).toBe(0);
+        expect(String(env.container.textContent)).toContain('访客只读 (viewer)');
+        expect(String(env.container.textContent)).toContain('待处理求助（访客只读摘要）');
+        expect(String(env.container.textContent)).not.toContain('敏感审批详情');
+        expect((env.findButtons('批准')[0]?.hasAttribute as (k: string) => boolean)('disabled')).toBe(true);
+
+        currentRole = 'owner';
+        await React.act(async () => {
+          mock.emitEvent({
+            schema: RPC_SCHEMA, kind: 'event', cursor_id: 'c3', event_type: 'access_updated', state_revision: '3',
+            payload: { role: 'owner', allowed_projects: null, access_revision: 3, host_key_epoch: 1 } satisfies AccessUpdatedEventPayload,
+          });
+          await flushMicrotasks();
+        });
+        expect(factoryCalls).toBe(1);
+        expect(mock.closeCount).toBe(0);
+        expect(String(env.container.textContent)).toContain('敏感审批详情');
+        expect((env.findButtons('批准')[0]?.hasAttribute as (k: string) => boolean)('disabled')).toBe(false);
+      } finally {
+        await env.dispose();
+      }
+    });
+
+    it('handles 4004 key_rotation_required terminal fence, 404 legacy Bridge degradation, and 4001 manual takeover', async () => {
+      const { storage } = await seedS7Storage();
+      let transportCount = 0;
+      const transports: Array<ReturnType<typeof createS7RemoteTransport>> = [];
+      const env = createS7MiniEnv(storage, '#/approvals');
+      try {
+        await env.render({
+          transportFactory: () => {
+            transportCount += 1;
+            const t = createS7RemoteTransport(async (method, path) => {
+              if (method === 'GET' && path === REMOTE_SESSION_PATH) return { status: 404, body: { error: 'not_found' } };
+              if (method === 'GET' && path === '/api/v1/mobile/feed') {
+                return {
+                  status: 200,
+                  body: {
+                    schema: MOBILE_FEED_SCHEMA, host_id: 'host-s7', project_id: 'default', dispatch_state: 'idle',
+                    inbox_revision: 1, pending_approvals: [makeItem({ id: 'h-legacy', title: 'Legacy Feed Item', expected_revision: 1 })],
+                    active_tasks: [], latest_cursor: '1',
+                  } satisfies MobileFeedSnapshot,
+                };
+              }
+              return { status: 404, body: {} };
+            });
+            transports.push(t);
+            return t.transport;
+          },
+        });
+        await React.act(async () => { transports[0]!.emitStatus(ONLINE); await flushMicrotasks(); });
+        expect(String(env.container.textContent)).toContain('Legacy Feed Item');
+        expect(transports[0]!.calls.filter((c) => c.path === REMOTE_TICKET_RENEW_PATH)).toHaveLength(0);
+
+        await React.act(async () => {
+          transports[0]!.emitStatus({ connected: false, hostOnline: false, phase: 'replaced', closeCode: 4001 });
+          await flushMicrotasks();
+        });
+        expect(transportCount).toBe(1);
+        expect(env.findButtons('接管连接')).toHaveLength(1);
+        await React.act(async () => { env.clickButton('接管连接'); await flushMicrotasks(); });
+        expect(transportCount).toBe(2);
+
+        await React.act(async () => { transports[1]!.emitStatus(ONLINE); await flushMicrotasks(); });
+        expect(String(env.container.textContent)).toContain('Legacy Feed Item');
+        await React.act(async () => {
+          transports[1]!.emitStatus({ connected: false, hostOnline: false, phase: 'key_rotation_required', closeCode: 4004 });
+          await flushMicrotasks();
+        });
+        expect(String(env.container.textContent)).not.toContain('Legacy Feed Item');
+        expect(String(env.container.textContent)).toContain('宿主机密钥已轮换（4004）');
+        expect(transports[1]!.closeCount).toBeGreaterThanOrEqual(1);
+      } finally {
+        await env.dispose();
+      }
+    });
+
+    it('enforces single-lock leader election across two mounted Apps and renders fresh-state retirement confirmation', async () => {
+      const { storage } = await seedS7Storage();
+      const { locks } = createMockWebLocks();
+      let callsA = 0;
+      let callsB = 0;
+      const envB = createS7MiniEnv(storage, '#/feed', true);
+      const envA = createS7MiniEnv(storage, '#/feed', false);
+      try {
+        await envA.render({
+          leaderLocks: locks,
+          transportFactory: () => {
+            callsA += 1;
+            return createS7RemoteTransport(async () => ({ status: 404, body: {} })).transport;
+          },
+        });
+        await envB.render({
+          leaderLocks: locks,
+          transportFactory: () => {
+            callsB += 1;
+            return createS7RemoteTransport(async () => ({ status: 404, body: {} })).transport;
+          },
+        });
+        expect(callsA).toBe(1);
+        expect(callsB).toBe(0);
+        expect(String(envB.container.textContent)).toContain('其他标签页正在保持连接');
+
+        await envA.dispose();
+        await React.act(async () => { await flushMicrotasks(10); });
+        expect(callsB).toBe(1);
+
+        const freshHostKeys = await generateX25519KeyPair();
+        const freshTicket = await mintRelayTicket(S7_SECRET, {
+          hostId: 'host-s7', deviceId: 'dev-s7', role: 'owner', ttlSec: 3600, keyEpoch: 1,
+        });
+        const frag = encodePairingFragment({
+          schema: PAIRING_BUNDLE_SCHEMA, v: 1, mode: 'relay_e2ee',
+          host_id: 'host-s7', device_id: 'dev-s7', key_epoch: 1,
+          relay_ws_url: 'wss://relay.example/ws', host_pubkey: freshHostKeys.publicKey,
+          relay_ticket: freshTicket,
+        });
+        const envC = createS7MiniEnv(storage, frag, false);
+        try {
+          await envC.render({
+            transportFactory: () => createS7RemoteTransport(async () => ({ status: 404, body: {} })).transport,
+          });
+          await React.act(async () => { await flushMicrotasks(10); });
+          expect(loadHostProfileBook(storage).hosts).toHaveLength(2);
+          expect(envC.findButtons('确认替换/移除旧主机')).toHaveLength(1);
+          await React.act(async () => { envC.clickButton('确认替换/移除旧主机'); await flushMicrotasks(10); });
+          expect(loadHostProfileBook(storage).hosts).toHaveLength(1);
+          expect(loadHostProfileBook(storage).hosts[0]!.profile.hostPublicKey).toBe(freshHostKeys.publicKey);
+        } finally {
+          await envC.dispose();
+        }
+      } finally {
+        await envB.dispose();
+      }
     });
   });
 });

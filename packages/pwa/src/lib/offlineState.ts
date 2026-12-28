@@ -1,8 +1,10 @@
 import {
   MOBILE_FEED_SCHEMA,
+  type DeviceRole,
   type MobileApprovalItem,
   type MobileFeedSnapshot,
 } from '@synodx/protocol';
+import type { AccessFenceKind } from './accessFence.js';
 import type { ConnectionStatus } from './feedState.js';
 
 export interface WriteFreezeInput {
@@ -11,14 +13,23 @@ export interface WriteFreezeInput {
   feedIsStale: boolean;
   authBlocked: boolean;
   hasProfile: boolean;
+  role?: DeviceRole | null;
+  accessFenceKind?: AccessFenceKind | null;
+  projectScopeBlocked?: boolean;
+  standbyOtherTab?: boolean;
 }
 
 export type WriteFreezeReason =
   | 'no_profile'
   | 'browser_offline'
   | 'device_revoked'
+  | 'key_rotation_required'
+  | 'ticket_expired'
+  | 'standby_other_tab'
   | 'disconnected'
   | 'host_offline'
+  | 'project_scope_blocked'
+  | 'viewer_read_only'
   | 'auth_blocked'
   | 'syncing_stale'
   | 'ready';
@@ -36,14 +47,29 @@ export function deriveWriteFreezeState(input: WriteFreezeInput): WriteFreezeStat
   if (!input.isBrowserOnline) {
     return { frozen: true, stale, reason: 'browser_offline', banner: '浏览器离线，当前为只读快照，禁止审批与派活' };
   }
-  if (input.connState.phase === 'revoked') {
+  if (input.connState.phase === 'revoked' || input.accessFenceKind === 'revoked') {
     return { frozen: true, stale, reason: 'device_revoked', banner: '设备已被吊销，已冻结写操作' };
+  }
+  if (input.connState.phase === 'key_rotation_required' || input.accessFenceKind === 'key_rotation_required') {
+    return { frozen: true, stale, reason: 'key_rotation_required', banner: '宿主机密钥已轮换（4004），请重新导入配对链接' };
+  }
+  if (input.connState.phase === 'ticket_expired') {
+    return { frozen: true, stale, reason: 'ticket_expired', banner: '中继凭证已过期，请重新配对' };
+  }
+  if (input.standbyOtherTab || input.connState.phase === 'standby_other_tab' || input.connState.phase === 'replaced') {
+    return { frozen: true, stale, reason: 'standby_other_tab', banner: '连接由其他标签页保持，当前为只读待机状态' };
   }
   if (!input.connState.connected) {
     return { frozen: true, stale, reason: 'disconnected', banner: '连接已断开，当前为只读快照，禁止审批与派活' };
   }
   if (!input.connState.hostOnline) {
     return { frozen: true, stale, reason: 'host_offline', banner: '宿主机离线，只读冻结中' };
+  }
+  if (input.accessFenceKind === 'project_forbidden' || input.projectScopeBlocked) {
+    return { frozen: true, stale, reason: 'project_scope_blocked', banner: '当前项目无访问权限或无可用授权项目，已冻结写操作' };
+  }
+  if (input.role === 'viewer' || input.accessFenceKind === 'role_downgraded') {
+    return { frozen: true, stale, reason: 'viewer_read_only', banner: '当前设备为访客只读权限（viewer），禁止审批与派活' };
   }
   if (input.authBlocked) {
     return { frozen: true, stale, reason: 'auth_blocked', banner: '等待主机/项目确认，只读冻结中' };

@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { buildVoiceTranscribePayload } from '../lib/voicePayload.js';
+import { buildVoiceTranscribeRequest } from '../lib/voicePayload.js';
 import type { RemoteTransport } from '../lib/transport.js';
 import {
   createSpeechRecognitionController,
@@ -17,10 +17,14 @@ type VoiceSource = 'keyboard_dictation' | 'browser_speech_recognition' | 'local_
 async function transcribeClip(
   transport: RemoteTransport,
   bytes: Uint8Array,
+  projectId: string,
 ): Promise<{ transcript: string; notice: string }> {
-  const res = await transport.request<{ transcript?: string }>('POST', '/api/v1/voice/transcribe', {
-    body: buildVoiceTranscribePayload(bytes, { filename: 'clip.webm', locale: 'zh-CN' }),
+  const req = buildVoiceTranscribeRequest(bytes, {
+    filename: 'clip.webm',
+    locale: 'zh-CN',
+    projectId: projectId.trim() || undefined,
   });
+  const res = await transport.request<{ transcript?: string }>('POST', '/api/v1/voice/transcribe', req);
   if (res.status === 200 && res.body?.transcript) {
     return { transcript: res.body.transcript, notice: '本机离线 STT 转写完成，请确认发送' };
   }
@@ -31,6 +35,7 @@ interface VoiceControllersArgs {
   effectGen: number;
   generationRef: React.MutableRefObject<number>;
   frozenRef: React.RefObject<boolean>;
+  projectIdRef: React.RefObject<string>;
   transport: RemoteTransport | null;
   setText: (text: string) => void;
   setSource: (source: VoiceSource) => void;
@@ -44,13 +49,13 @@ function createVoiceControllers(args: VoiceControllersArgs): {
   recorder: VoiceRecorderController;
   speech: SpeechRecognitionController;
 } {
-  const { effectGen, generationRef, frozenRef, transport } = args;
+  const { effectGen, generationRef, frozenRef, projectIdRef, transport } = args;
   const isActive = () => generationRef.current === effectGen && !frozenRef.current;
   const handleClipReady = async (bytes: Uint8Array) => {
     if (!isActive() || !transport) return;
     args.setBusy(true);
     try {
-      const result = await transcribeClip(transport, bytes);
+      const result = await transcribeClip(transport, bytes, projectIdRef.current);
       if (!isActive()) return;
       if (result.transcript) {
         args.setText(result.transcript);
@@ -103,7 +108,10 @@ function createVoiceControllers(args: VoiceControllersArgs): {
 function useVoiceRuntime(
   transport: RemoteTransport | null,
   frozenRef: React.RefObject<boolean>,
+  projectIdRef: React.RefObject<string>,
   frozen: boolean,
+  projectId: string,
+  authResetKey: number,
   setText: (text: string) => void,
   setSource: (source: VoiceSource) => void,
   setBusy: (busy: boolean) => void,
@@ -138,7 +146,7 @@ function useVoiceRuntime(
       return;
     }
     const { recorder, speech } = createVoiceControllers({
-      effectGen, generationRef, frozenRef, transport, setText, setSource,
+      effectGen, generationRef, frozenRef, projectIdRef, transport, setText, setSource,
       setBusy, noticeRef, setRecording, setSpeechListening,
     });
     recorderRef.current = recorder;
@@ -153,11 +161,54 @@ function useVoiceRuntime(
       setSpeechListening(false);
       setBusy(false);
     };
-    // Setters are stable React state setters; controllers are rebuilt on transport/freeze changes.
+    // Setters are stable React state setters; controllers rebuild on transport/freeze/scope/auth changes.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [transport, frozen]);
+  }, [transport, frozen, projectId, authResetKey]);
 
   return { generationRef, recorderRef, speechRef, recording, speechListening };
+}
+
+async function dispatchVoiceIntake(args: {
+  prompt: string;
+  projectId: string;
+  source: VoiceSource;
+  transport: RemoteTransport;
+  opGen: number;
+  generationRef: React.RefObject<number>;
+  frozenRef: React.RefObject<boolean>;
+  setText: (text: string) => void;
+  setBusy: (busy: boolean) => void;
+  onDispatched: (notice: string) => void;
+}): Promise<void> {
+  const scopedProject = args.projectId.trim();
+  args.setBusy(true);
+  try {
+    const res = await args.transport.request('POST', '/api/v1/voice/intake', {
+      ...(scopedProject ? { query: { project: scopedProject } } : {}),
+      body: {
+        project_id: scopedProject || args.projectId,
+        raw_transcript: args.prompt,
+        source: args.source,
+        locale: 'zh-CN',
+        submit_as_help_request: true,
+        dispatch_turn: true,
+        mode: 'ask',
+      },
+    });
+    if (args.generationRef.current !== args.opGen || args.frozenRef.current) return;
+    if (res.status >= 200 && res.status < 300) {
+      args.setText('');
+      args.onDispatched('已加密下发指令');
+    } else {
+      args.onDispatched(`下发失败 (${res.status})`);
+    }
+  } catch (err) {
+    if (args.generationRef.current === args.opGen && !args.frozenRef.current) {
+      args.onDispatched(err instanceof Error ? err.message : '发送失败');
+    }
+  } finally {
+    if (args.generationRef.current === args.opGen) args.setBusy(false);
+  }
 }
 
 export function VoiceBar({
@@ -165,52 +216,48 @@ export function VoiceBar({
   projectId,
   onDispatched,
   frozen = false,
+  readOnly = false,
+  projectLocked = false,
+  authResetKey = 0,
 }: {
   transport: RemoteTransport | null;
   projectId: string;
   onDispatched: (notice: string) => void;
   frozen?: boolean;
+  readOnly?: boolean;
+  projectLocked?: boolean;
+  authResetKey?: number;
 }) {
   const [text, setText] = useState('');
   const [busy, setBusy] = useState(false);
   const [source, setSource] = useState<VoiceSource>('keyboard_dictation');
-  const frozenRef = useRef(frozen);
-  frozenRef.current = frozen;
+  const effectiveFrozen = frozen || readOnly || projectLocked;
+  const frozenRef = useRef(effectiveFrozen);
+  frozenRef.current = effectiveFrozen;
+  const projectIdRef = useRef(projectId);
+  projectIdRef.current = projectId;
   const speechSupported = isBrowserSpeechSupported();
-  const runtime = useVoiceRuntime(transport, frozenRef, frozen, setText, setSource, setBusy, onDispatched);
-  const controlsDisabled = frozen || !transport || busy;
+  const runtime = useVoiceRuntime(
+    transport, frozenRef, projectIdRef, effectiveFrozen, projectId, authResetKey,
+    setText, setSource, setBusy, onDispatched,
+  );
+  const controlsDisabled = effectiveFrozen || !transport || busy;
 
   const sendText = async () => {
     const prompt = text.trim();
     if (frozenRef.current || !prompt || !transport || busy) return;
-    const opGen = runtime.generationRef.current;
-    setBusy(true);
-    try {
-      const res = await transport.request('POST', '/api/v1/voice/intake', {
-        body: {
-          project_id: projectId,
-          raw_transcript: prompt,
-          source,
-          locale: 'zh-CN',
-          submit_as_help_request: true,
-          dispatch_turn: true,
-          mode: 'ask',
-        },
-      });
-      if (runtime.generationRef.current !== opGen || frozenRef.current) return;
-      if (res.status >= 200 && res.status < 300) {
-        setText('');
-        onDispatched('已加密下发指令');
-      } else {
-        onDispatched(`下发失败 (${res.status})`);
-      }
-    } catch (err) {
-      if (runtime.generationRef.current === opGen && !frozenRef.current) {
-        onDispatched(err instanceof Error ? err.message : '发送失败');
-      }
-    } finally {
-      if (runtime.generationRef.current === opGen) setBusy(false);
-    }
+    await dispatchVoiceIntake({
+      prompt,
+      projectId: projectIdRef.current,
+      source,
+      transport,
+      opGen: runtime.generationRef.current,
+      generationRef: runtime.generationRef,
+      frozenRef,
+      setText,
+      setBusy,
+      onDispatched,
+    });
   };
 
   const toggleRecording = () => {
@@ -228,7 +275,7 @@ export function VoiceBar({
   };
 
   return (
-    <div className="voice-dock" data-frozen={frozen ? 'true' : 'false'}>
+    <div className="voice-dock" data-frozen={effectiveFrozen ? 'true' : 'false'}>
       <div className="voice-dock-inner">
         {speechSupported && (
           <button className="btn" disabled={controlsDisabled} onClick={toggleSpeech}>
