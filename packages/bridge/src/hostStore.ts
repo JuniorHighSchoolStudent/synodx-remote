@@ -893,17 +893,28 @@ export class HostBridgeStore {
   }
 
   async revokeDeviceAsync(deviceId: string, lockOptions?: StateLockOptions): Promise<boolean> {
-    return (await this.revokeDeviceWithEpochAsync(deviceId, lockOptions)).revoked;
+    return (await this.revokeDeviceWithEpochAsync(deviceId, undefined, lockOptions)).revoked;
   }
 
   /** Synchronous locked revoke capturing the exact revoked keyEpoch atomically. */
   revokeDeviceWithEpoch(
     deviceId: string,
+    onRevokedLocked?: (revokedKeyEpoch: number) => void,
     lockOptions?: StateLockOptions,
   ): { revoked: boolean; revokedKeyEpoch?: number } {
     return withStateLockSync(
       this.stateLockPath,
-      (assertLockOwned) => this.applyRevokeLocked(deviceId, assertLockOwned),
+      (assertLockOwned) => {
+        const result = this.applyRevokeLocked(deviceId, assertLockOwned);
+        if (result.revoked && result.revokedKeyEpoch !== undefined && onRevokedLocked) {
+          try {
+            onRevokedLocked(result.revokedKeyEpoch);
+          } catch {
+            // Notification failure must never abort the committed revoke.
+          }
+        }
+        return result;
+      },
       lockOptions ?? this.lockOptions,
     );
   }
@@ -911,11 +922,22 @@ export class HostBridgeStore {
   /** Async locked revoke capturing the exact revoked keyEpoch atomically. */
   async revokeDeviceWithEpochAsync(
     deviceId: string,
+    onRevokedLocked?: (revokedKeyEpoch: number) => void,
     lockOptions?: StateLockOptions,
   ): Promise<{ revoked: boolean; revokedKeyEpoch?: number }> {
     return withStateLock(
       this.stateLockPath,
-      (assertLockOwned) => this.applyRevokeLocked(deviceId, assertLockOwned),
+      (assertLockOwned) => {
+        const result = this.applyRevokeLocked(deviceId, assertLockOwned);
+        if (result.revoked && result.revokedKeyEpoch !== undefined && onRevokedLocked) {
+          try {
+            onRevokedLocked(result.revokedKeyEpoch);
+          } catch {
+            // Notification failure must never abort the committed revoke.
+          }
+        }
+        return result;
+      },
       lockOptions ?? this.lockOptions,
     );
   }

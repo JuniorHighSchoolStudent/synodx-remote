@@ -535,11 +535,10 @@ export class HostOutboundBridge {
   }
 
   private invalidateRevokedGeneration(deviceId: string, revokedKeyEpoch?: number): void {
-    if (revokedKeyEpoch !== undefined && this.hasNewerLiveGeneration(deviceId, revokedKeyEpoch)) {
-      return;
-    }
     const cached = this.sessions.get(deviceId);
-    if (cached) this.sessions.delete(deviceId);
+    if (cached && (revokedKeyEpoch === undefined || cached.keyEpoch <= revokedKeyEpoch)) {
+      this.sessions.delete(deviceId);
+    }
     this.sendRevoke(deviceId, revokedKeyEpoch);
   }
 
@@ -558,8 +557,8 @@ export class HostOutboundBridge {
     revokedKeyEpoch: number | undefined,
   ): Promise<{ webpushCleanupOk: boolean; webpushCleanupPending: boolean }> {
     if (revokedKeyEpoch === undefined) return { webpushCleanupOk: true, webpushCleanupPending: false };
-    const coordinator = this.webPushCoordinatorForCleanup();
     try {
+      const coordinator = this.webPushCoordinatorForCleanup();
       coordinator.recordRevocation(deviceId, revokedKeyEpoch);
       await coordinator.removeSubscriptionsUpToEpoch(deviceId, revokedKeyEpoch);
       return { webpushCleanupOk: true, webpushCleanupPending: false };
@@ -569,19 +568,27 @@ export class HostOutboundBridge {
   }
 
   revokeDevice(deviceId: string): boolean {
-    const { revoked, revokedKeyEpoch } = this.options.store.revokeDeviceWithEpoch(deviceId);
+    let invalidated = false;
+    const { revoked, revokedKeyEpoch } = this.options.store.revokeDeviceWithEpoch(deviceId, (epoch) => {
+      invalidated = true;
+      this.invalidateRevokedGeneration(deviceId, epoch);
+    });
     if (!revoked) return false;
-    this.invalidateRevokedGeneration(deviceId, revokedKeyEpoch);
+    if (!invalidated) this.invalidateRevokedGeneration(deviceId, revokedKeyEpoch);
     if (revokedKeyEpoch !== undefined) {
-      void this.cleanupRevokedWebPush(deviceId, revokedKeyEpoch);
+      void this.cleanupRevokedWebPush(deviceId, revokedKeyEpoch).catch(() => undefined);
     }
     return true;
   }
 
   async revokeDeviceAsync(deviceId: string): Promise<boolean> {
-    const { revoked, revokedKeyEpoch } = await this.options.store.revokeDeviceWithEpochAsync(deviceId);
+    let invalidated = false;
+    const { revoked, revokedKeyEpoch } = await this.options.store.revokeDeviceWithEpochAsync(deviceId, (epoch) => {
+      invalidated = true;
+      this.invalidateRevokedGeneration(deviceId, epoch);
+    });
     if (!revoked) return false;
-    this.invalidateRevokedGeneration(deviceId, revokedKeyEpoch);
+    if (!invalidated) this.invalidateRevokedGeneration(deviceId, revokedKeyEpoch);
     await this.cleanupRevokedWebPush(deviceId, revokedKeyEpoch);
     return true;
   }

@@ -283,27 +283,40 @@ export class WeComCallbackHandler {
       },
     };
     // Final pre-dispatch deadline check on the monotonic clock: never call executeRpc past deadline.
-    const remainingBeforeRpc = deadlineMonoMs - this.monotonicNowMs();
-    if (remainingBeforeRpc <= 0) {
+    if (deadlineMonoMs - this.monotonicNowMs() <= 0) {
       settlement.abort();
       return reply(req.callback_id, 503, 'retry_later');
     }
     const controller = new AbortController();
+    // Sample the timer delay right before scheduling so AbortController prep never extends the deadline.
+    const timerDelayMs = deadlineMonoMs - this.monotonicNowMs();
+    if (timerDelayMs <= 0) {
+      settlement.abort();
+      return reply(req.callback_id, 503, 'retry_later');
+    }
     let expired = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
-    const deadline = new Promise<null>((resolve) => {
+    let resolveDeadline: ((value: null) => void) | undefined;
+    const armTimer = (delayMs: number): void => {
+      if (timer !== undefined) clearTimeout(timer);
       timer = setTimeout(() => {
         expired = true;
         controller.abort();
-        resolve(null);
-      }, remainingBeforeRpc);
+        resolveDeadline?.(null);
+      }, delayMs);
+    };
+    const deadline = new Promise<null>((resolve) => {
+      resolveDeadline = resolve;
+      armTimer(timerDelayMs);
     });
-    // Final monotonic recheck after timer preparation: clock may have reached deadline during setup.
-    if (deadlineMonoMs - this.monotonicNowMs() <= 0) {
+    // Re-observe immediately before dispatch: any scheduling delay must not extend deadlineMonoMs.
+    const remainingBeforeDispatch = deadlineMonoMs - this.monotonicNowMs();
+    if (remainingBeforeDispatch <= 0) {
       clearTimeout(timer);
       settlement.abort();
       return reply(req.callback_id, 503, 'retry_later');
     }
+    if (remainingBeforeDispatch < timerDelayMs) armTimer(remainingBeforeDispatch);
     try {
       const rpcPromise = this.config.localClient.executeRpc(rpcReq, deviceToken, {
         signal: controller.signal,
