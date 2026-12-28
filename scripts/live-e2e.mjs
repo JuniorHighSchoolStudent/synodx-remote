@@ -27,7 +27,6 @@ const MOCK_HOST_ID = 'host-live-e2e';
 const MOCK_PROJECT_ID = 'proj-live-e2e';
 const APPROVAL_ID = 'help:301';
 const DEVICE_TOKEN = 'tok-live-e2e-owner';
-const FALLBACK_PATHS = new Set(['/api/v1/inbox', '/api/v1/turns', '/api/v1/projects']);
 const CONTROLLED_GIT_ENV_KEYS = new Set(['GIT_TEMPLATE_DIR', 'GIT_CONFIG_NOSYSTEM', 'GIT_CONFIG_GLOBAL']);
 
 const WINDOWS_JOB_SUPERVISOR_PY = String.raw`
@@ -441,21 +440,44 @@ function verifyNativeFeedResult(recordedCalls, decryptedBody, opts) {
     const pairedHostId = String(opts?.pairedHostId ?? '').trim();
     const expectedProjectId = String(opts?.expectedProjectId ?? '').trim();
     const calls = Array.isArray(recordedCalls) ? recordedCalls : [];
-    const fallbackRequests = calls.filter((c) => FALLBACK_PATHS.has(c.pathname)).length;
-    const nativeFeedHttp200 = calls.some((c) => {
+    const matchesNative200 = (c) => {
       if (c.pathname !== '/api/v1/mobile/feed' || c.status !== 200) return false;
       if (!expectedProjectId) return true;
       return new URLSearchParams(c.search ?? '').get('project') === expectedProjectId;
-    });
+    };
+    const nonInboxFallbackRequests = calls.filter(
+      (c) => c.pathname === '/api/v1/turns' || c.pathname === '/api/v1/projects',
+    ).length;
+    const nativeFeed200Count = calls.filter(matchesNative200).length;
+    const nativeFeed404Count = calls.filter(
+      (c) => c.pathname === '/api/v1/mobile/feed' && c.status === 404,
+    ).length;
+    const inboxRequests = calls.filter((c) => c.pathname === '/api/v1/inbox').length;
+    const firstNative200Idx = calls.findIndex(matchesNative200);
+    const firstInboxIdx = calls.findIndex((c) => c.pathname === '/api/v1/inbox');
+    const validSupplementaryInbox = nativeFeed200Count > 0
+      && nativeFeed404Count === 0
+      && nonInboxFallbackRequests === 0
+      && inboxRequests <= nativeFeed200Count
+      && (firstInboxIdx === -1 || firstInboxIdx > firstNative200Idx);
+    const fallbackRequests = validSupplementaryInbox ? 0 : (nonInboxFallbackRequests + inboxRequests);
+    const supplementaryInboxRequests = validSupplementaryInbox ? inboxRequests : 0;
+    const nativeFeedHttp200 = nativeFeed200Count > 0;
     const feed = isRecord(decryptedBody) ? decryptedBody : {};
     const schemaOk = feed.schema === MOBILE_FEED_SCHEMA;
     const projectOk = !!expectedProjectId && feed.project_id === expectedProjectId;
     const hostOk = !!expectedHostId && feed.host_id === expectedHostId && pairedHostId === expectedHostId;
-    const ok = nativeFeedHttp200 && fallbackRequests === 0 && schemaOk && projectOk && hostOk;
+    const ok = nativeFeedHttp200
+      && nativeFeed404Count === 0
+      && fallbackRequests === 0
+      && schemaOk
+      && projectOk
+      && hostOk;
     return {
       ok,
       native_feed_http_200: nativeFeedHttp200,
       fallback_requests: fallbackRequests,
+      supplementary_inbox_requests: supplementaryInboxRequests,
       schema_ok: schemaOk,
       project_ok: projectOk,
       host_provenance_ok: hostOk,
@@ -493,6 +515,29 @@ function runDeterministicNegativeControls(expectedHostId, expectedProjectId) {
     expectedHostId, pairedHostId: expectedHostId, expectedProjectId,
   });
   assert(hostCheck.ok === false, 'negative_control_mismatched_host_failed_open');
+  const supplementaryWithTurnsCalls = [
+    { method: 'GET', pathname: '/api/v1/mobile/feed', search: query, status: 200 },
+    { method: 'GET', pathname: '/api/v1/inbox', search: query, status: 200 },
+    { method: 'GET', pathname: '/api/v1/turns', search: `${query}&limit=20`, status: 200 },
+  ];
+  const supplementaryWithTurnsCheck = verifyNativeFeedResult(supplementaryWithTurnsCalls, validFeed, {
+    expectedHostId, pairedHostId: expectedHostId, expectedProjectId,
+  });
+  assert(
+    supplementaryWithTurnsCheck.ok === false && supplementaryWithTurnsCheck.fallback_requests > 0,
+    'negative_control_supplementary_inbox_plus_turns_failed_open',
+  );
+  const inboxBeforeFeedCalls = [
+    { method: 'GET', pathname: '/api/v1/inbox', search: query, status: 200 },
+    { method: 'GET', pathname: '/api/v1/mobile/feed', search: query, status: 200 },
+  ];
+  const inboxBeforeFeedCheck = verifyNativeFeedResult(inboxBeforeFeedCalls, validFeed, {
+    expectedHostId, pairedHostId: expectedHostId, expectedProjectId,
+  });
+  assert(
+    inboxBeforeFeedCheck.ok === false && inboxBeforeFeedCheck.fallback_requests > 0,
+    'negative_control_inbox_before_native_feed_failed_open',
+  );
   return true;
 }
 

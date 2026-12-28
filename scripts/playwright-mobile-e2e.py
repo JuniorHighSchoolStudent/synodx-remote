@@ -169,6 +169,34 @@ class CoreState:
         self.conflict_delivered = False
         self.resolved = False
         self.calls: list[dict[str, Any]] = []
+        self.seeded_approvals: list[tuple[str, str]] = []
+        # Offline-write-freeze held-refresh gate (AC-S6-02c): while armed,
+        # every /api/v1/mobile/feed request blocks until released or timeout.
+        self.feed_hold_armed = False
+        self.feed_hold_entered = threading.Event()
+        self.feed_release_event = threading.Event()
+
+    def seed_open_approval(self, approval_id: str, title: str) -> None:
+        with self.lock:
+            if not any(existing_id == approval_id for existing_id, _ in self.seeded_approvals):
+                self.seeded_approvals.append((approval_id, title))
+
+    def arm_feed_hold(self) -> None:
+        with self.lock:
+            self.feed_hold_armed = True
+            self.feed_hold_entered.clear()
+            self.feed_release_event.clear()
+
+    def wait_feed_hold_entered(self, timeout: float = 15.0) -> bool:
+        if not self.feed_hold_entered.wait(timeout):
+            raise TimeoutError("feed_hold_not_entered")
+        return True
+
+    def release_held_feed(self) -> None:
+        # Disarm before releasing so subsequent feed requests pass straight through.
+        with self.lock:
+            self.feed_hold_armed = False
+        self.feed_release_event.set()
 
     def record(self, method: str, path: str, body: dict[str, Any], status: int) -> None:
         with self.lock:
@@ -216,8 +244,14 @@ def make_handler(state: CoreState) -> type[BaseHTTPRequestHandler]:
             path = self.path.split("?", 1)[0]
             if path == "/api/v1/mobile/feed":
                 with state.lock:
+                    hold_feed = state.feed_hold_armed
+                if hold_feed:
+                    state.feed_hold_entered.set()
+                    state.feed_release_event.wait(timeout=15.0)
+                with state.lock:
                     rev = state.inbox_revision
                     resolved = state.resolved
+                    seeded_approvals = list(state.seeded_approvals)
                 approvals = [] if resolved else [{
                     "id": state.approval_id,
                     "kind": "help_request",
@@ -226,6 +260,15 @@ def make_handler(state: CoreState) -> type[BaseHTTPRequestHandler]:
                     "status": "open",
                     "expected_revision": rev,
                 }]
+                for seeded_id, seeded_title in seeded_approvals:
+                    approvals.append({
+                        "id": seeded_id,
+                        "kind": "help_request",
+                        "title": seeded_title,
+                        "summary": "请确认本次操作",
+                        "status": "open",
+                        "expected_revision": rev,
+                    })
                 payload = {
                     "schema": MOBILE_FEED_SCHEMA,
                     "host_id": state.host_id,
@@ -1155,9 +1198,17 @@ def main() -> None:
     tmp_dir = Path(tempfile.mkdtemp(prefix="synodx-playwright-mobile-"))
     servers: list[ThreadingHTTPServer] = []
     processes: list[ManagedProcess] = []
+    cores: list[CoreState] = []
     browser = None
     context = None
     cleanup_errors: list[str] = []
+
+    def release_all_feed_holds() -> None:
+        for core in cores:
+            try:
+                core.release_held_feed()
+            except Exception as exc:  # noqa: BLE001
+                cleanup_errors.append(f"core_feed_release_failed:{exc}")
 
     def cleanup_browser() -> None:
         nonlocal browser, context
@@ -1175,6 +1226,8 @@ def main() -> None:
             browser = None
 
     def cleanup() -> None:
+        # Never let a held feed request deadlock HTTP server shutdown on failure.
+        release_all_feed_holds()
         cleanup_browser()
         for managed in reversed(processes):
             try:
@@ -1200,6 +1253,7 @@ def main() -> None:
     try:
         core_a = CoreState("host-a", "proj-alpha", "help:101", "Deploy approval alpha", cas_conflict=True)
         core_b = CoreState("host-b", "proj-beta", "help:201", "Beta release check", cas_conflict=False)
+        cores.extend([core_a, core_b])
         server_a = start_core(core_a)
         servers.append(server_a)
         server_b = start_core(core_b)
@@ -1415,8 +1469,395 @@ def main() -> None:
                 ),
                 15000, "voice_intake_not_recorded",
             )
+
+            # Step 6A: real Chromium offline write-freeze + held post-reconnect feed (AC-S6-02c).
+            core_a.seed_open_approval("help-alpha-offline", "Offline freeze check alpha")
+            page_b.get_by_role("button", name="进度", exact=True).click()
+            page_b.get_by_role("button", name="刷新", exact=True).click()
+            page_b.get_by_role("button", name="审批", exact=False).first.click()
+            page_b.get_by_text("Offline freeze check alpha", exact=True).wait_for(
+                state="visible", timeout=15000)
+            wait_until(
+                lambda: page_b.locator(".app-shell").get_attribute("data-write-frozen") == "false",
+                15000, "host_a_unfrozen_before_offline",
+            )
+            approve_button = page_b.get_by_role("button", name="批准", exact=True).first
+            reject_button = page_b.get_by_role("button", name="打回", exact=True).first
+            record_button = page_b.get_by_role("button", name="录音", exact=True).first
+            dispatch_button = page_b.get_by_role("button", name="派活", exact=True).first
+            voice_input = page_b.locator("input[placeholder='输入法语音口述或输入指令…']")
+            freeze_banner = page_b.locator('[role="status"].freeze-banner')
+            wait_until(
+                lambda: approve_button.is_enabled() and reject_button.is_enabled()
+                and record_button.is_enabled() and voice_input.is_enabled(),
+                10000, "host_a_controls_not_enabled_before_offline",
+            )
+
+            def assert_write_freeze_active(label: str, require_readonly_text: bool) -> None:
+                assert_true(
+                    page_b.locator(".app-shell").get_attribute("data-write-frozen") == "true",
+                    f"{label}_write_frozen_attr_not_true")
+                assert_true(
+                    page_b.locator(".app-shell").get_attribute("data-feed-stale") == "true",
+                    f"{label}_feed_stale_attr_not_true")
+                assert_true(freeze_banner.is_visible(), f"{label}_freeze_banner_not_visible")
+                banner_text = freeze_banner.inner_text().strip()
+                assert_true(len(banner_text) > 0, f"{label}_freeze_banner_text_empty")
+                reason = freeze_banner.get_attribute("data-freeze-reason")
+                assert_true(isinstance(reason, str) and reason not in ("", "ready"),
+                            f"{label}_freeze_banner_reason_invalid:{reason}")
+                if require_readonly_text:
+                    assert_true(
+                        "只读" in banner_text or "冻结" in banner_text or "禁止审批与派活" in banner_text,
+                        f"{label}_freeze_banner_missing_readonly_notice:{banner_text}")
+                for control_name, control in (
+                    ("approve", approve_button),
+                    ("reject", reject_button),
+                    ("record", record_button),
+                    ("dispatch", dispatch_button),
+                ):
+                    assert_true(control.is_disabled(),
+                                f"{label}_control_not_disabled:{control_name}")
+                assert_true(voice_input.is_disabled(), f"{label}_voice_input_not_disabled")
+                assert_true(
+                    page_b.locator(".voice-dock").get_attribute("data-frozen") == "true",
+                    f"{label}_voice_dock_not_frozen")
+
+            context.set_offline(True)
+            page_b.locator('.app-shell[data-write-frozen="true"]').wait_for(
+                state="attached", timeout=10000)
+            wait_until(lambda: freeze_banner.is_visible(), 10000, "offline_freeze_banner_not_visible")
+            assert_true(freeze_banner.get_attribute("data-freeze-reason") == "browser_offline",
+                        "offline_freeze_reason_not_browser_offline")
+            assert_write_freeze_active("offline", require_readonly_text=True)
+
+            # Arm the feed hold BEFORE going back online so the reconnect refresh is
+            # provably in flight and cannot accidentally unfreeze writes prematurely.
+            core_a.arm_feed_hold()
+            context.set_offline(False)
+            core_a.wait_feed_hold_entered(timeout=15.0)
+            page_b.wait_for_timeout(300)
+            assert_write_freeze_active("held_refresh", require_readonly_text=False)
+
+            core_a.release_held_feed()
+            wait_until(
+                lambda: page_b.locator(".app-shell").get_attribute("data-write-frozen") == "false",
+                15000, "held_refresh_unfreeze_timeout",
+            )
+            wait_until(
+                lambda: approve_button.is_enabled() and reject_button.is_enabled()
+                and record_button.is_enabled() and voice_input.is_enabled(),
+                10000, "held_refresh_controls_not_reenabled",
+            )
+            voice_input.fill("freeze-check")
+            wait_until(lambda: dispatch_button.is_enabled(), 5000,
+                       "held_refresh_dispatch_not_reenabled")
+            voice_input.fill("")
+            assert_true(
+                page_b.locator(".voice-dock").get_attribute("data-frozen") == "false",
+                "held_refresh_voice_dock_still_frozen")
+            wait_until(lambda: freeze_banner.count() == 0, 5000,
+                       "held_refresh_banner_still_visible")
+
+            # Step 6B: installed sw.js verification in real Chromium (AC-S6-02c).
+            def read_sw_state() -> dict[str, Any]:
+                return page_b.evaluate(
+                    """async () => {
+                        const reg = await navigator.serviceWorker.ready;
+                        const controller = navigator.serviceWorker.controller;
+                        return {
+                            activeScriptUrl: reg.active ? reg.active.scriptURL : null,
+                            scope: reg.scope,
+                            controllerScriptUrl: controller ? controller.scriptURL : null,
+                        };
+                    }"""
+                )
+
+            sw_state = read_sw_state()
+            if not sw_state.get("controllerScriptUrl"):
+                page_b.reload(wait_until="domcontentloaded")
+                wait_until(
+                    lambda: page_b.evaluate("() => !!navigator.serviceWorker.controller"),
+                    15000, "sw_controller_missing_after_reload",
+                )
+                page_b.get_by_text("proj-alpha", exact=True).first.wait_for(
+                    state="visible", timeout=15000)
+                sw_state = read_sw_state()
+            sw_script_url = sw_state.get("activeScriptUrl")
+            sw_scope = sw_state.get("scope")
+            assert_true(isinstance(sw_script_url, str) and sw_script_url.endswith("/sw.js"),
+                        f"sw_active_script_url_invalid:{sw_script_url}")
+            assert_true(sw_state.get("controllerScriptUrl") == sw_script_url,
+                        "sw_controller_script_url_mismatch")
+            expected_sw_scope = f"{relay_base}/pwa/"
+            assert_true(sw_scope == expected_sw_scope, f"sw_scope_mismatch:{sw_scope}")
+
+            sensitive_tokens = [
+                "/api/", "/ws", "/synodx-relay/", "/metrics", "/health", "/egress/", "/callback/",
+            ]
+            sensitive_paths = [
+                "/health", "/metrics", "/api/v1/mobile/feed",
+                "/synodx-relay/health", "/egress/wecom", "/api/test",
+            ]
+            sw_fetches = page_b.evaluate(
+                """async (paths) => {
+                    const results = [];
+                    for (const path of paths) {
+                        try {
+                            const res = await fetch(path, { cache: 'no-store' });
+                            results.push({ path, status: res.status });
+                        } catch (err) {
+                            results.push({ path, error: String(err) });
+                        }
+                    }
+                    return results;
+                }""",
+                sensitive_paths,
+            )
+            assert_true(len(sw_fetches) == len(sensitive_paths), "sw_sensitive_fetch_count_mismatch")
+            for result in sw_fetches:
+                assert_true(isinstance(result.get("status"), int),
+                            f"sw_sensitive_fetch_failed:{result.get('path')}:{result.get('error')}")
+
+            cache_snapshot = page_b.evaluate(
+                """async () => {
+                    const names = await caches.keys();
+                    const urls = [];
+                    for (const name of names) {
+                        const cache = await caches.open(name);
+                        const requests = await cache.keys();
+                        for (const request of requests) urls.push(request.url);
+                    }
+                    return { names, urls };
+                }"""
+            )
+            for stored_url in cache_snapshot.get("urls") or []:
+                for token in sensitive_tokens:
+                    assert_true(token not in stored_url,
+                                f"sw_sensitive_response_cached:{stored_url}")
+                for token in sensitive_tokens:
+                    assert_true(token not in urllib.parse.unquote(stored_url),
+                                f"sw_sensitive_response_cached_decoded:{stored_url}")
+
+            sw_fetch = page_b.evaluate(
+                """async (url) => {
+                    const res = await fetch(url, { cache: 'no-store' });
+                    return {
+                        status: res.status,
+                        cacheControl: res.headers.get('cache-control') || '',
+                        text: await res.text(),
+                    };
+                }""",
+                sw_script_url,
+            )
+            assert_true(sw_fetch.get("status") == 200, "sw_script_fetch_failed")
+            assert_true("no-store" in (sw_fetch.get("cacheControl") or "").lower(),
+                        "sw_script_cache_control_missing_no_store")
+            sw_text = sw_fetch.get("text") or ""
+            for snippet in (
+                "cache: 'no-store'",
+                "includeUncontrolled: false",
+                "self.registration.scope",
+                "client.url.startsWith(scope)",
+                "new URL(fragment, scope).href",
+                "synodx-sw-nav/1",
+            ):
+                assert_true(snippet in sw_text, f"sw_script_missing_rule:{snippet}")
+
+            # Invalid-source SW navigation messages must never switch hosts/projects.
+            before_hash = page_b.evaluate("() => window.location.hash")
+            before_active_entry = page_b.locator(".app-shell").get_attribute("data-active-entry-id")
+            page_b.evaluate(
+                """() => {
+                    const payload = {
+                        schema: 'synodx-sw-nav/1',
+                        type: 'synodx_navigate',
+                        fragment: '#host=host-b&project=proj-beta',
+                    };
+                    window.postMessage(payload, '*');
+                    navigator.serviceWorker.dispatchEvent(new MessageEvent('message', {
+                        data: payload,
+                        source: null,
+                    }));
+                }"""
+            )
+            page_b.wait_for_timeout(250)
+            after_hash = page_b.evaluate("() => window.location.hash")
+            assert_true(after_hash == before_hash,
+                        f"sw_invalid_source_changed_hash:{before_hash}->{after_hash}")
+            assert_true("#host=host-b&project=proj-beta" not in after_hash,
+                        "sw_invalid_source_switched_host_hash")
+            after_active_entry = page_b.locator(".app-shell").get_attribute("data-active-entry-id")
+            assert_true(after_active_entry == before_active_entry and bool(after_active_entry),
+                        "sw_invalid_source_changed_active_entry")
+            assert_true("proj-alpha" in page_b.locator(".topbar").inner_text(),
+                        "sw_invalid_source_lost_proj_alpha")
+            assert_true("proj-beta" not in page_b.locator("body").inner_text(),
+                        "sw_invalid_source_projected_proj_beta")
+
+            # Run the real served sw.js handlers inside Chromium with the real
+            # registration.scope: cold-launch URL resolution + scope-bound client
+            # selection + no-store fetch rules for sensitive paths.
+            scope_harness = page_b.evaluate(
+                """async ({ scope, swText, bypassPaths }) => {
+                    const handlers = {};
+                    const fetchCalls = [];
+                    const opened = [];
+                    const messages = [];
+                    const matchAllCalls = [];
+                    let matchAllResult = [];
+                    const mockSelf = {
+                        registration: {
+                            scope,
+                            showNotification: () => Promise.resolve(),
+                        },
+                        clients: {
+                            matchAll: (opts) => {
+                                matchAllCalls.push(opts);
+                                return Promise.resolve(matchAllResult);
+                            },
+                            openWindow: (url) => {
+                                opened.push(url);
+                                return Promise.resolve(null);
+                            },
+                        },
+                        addEventListener: (type, fn) => {
+                            (handlers[type] = handlers[type] || []).push(fn);
+                        },
+                    };
+                    const mockFetch = (input, init) => {
+                        fetchCalls.push({
+                            url: String(input && input.url ? input.url : input),
+                            init: init || null,
+                        });
+                        return Promise.resolve(new Response('{}', { status: 200 }));
+                    };
+                    const factory = new Function('self', 'fetch', swText);
+                    factory(mockSelf, mockFetch);
+
+                    let bypassResponded = 0;
+                    for (const path of bypassPaths) {
+                        handlers.fetch[0]({
+                            request: new Request(new URL(path, scope).href),
+                            respondWith: () => { bypassResponded += 1; },
+                        });
+                    }
+                    let nonBypassResponded = false;
+                    handlers.fetch[0]({
+                        request: new Request(new URL('/pwa/assets/app.js', scope).href),
+                        respondWith: () => { nonBypassResponded = true; },
+                    });
+                    await new Promise((resolve) => setTimeout(resolve, 0));
+
+                    const mkClient = (url) => ({
+                        url,
+                        focus: () => Promise.resolve(),
+                        postMessage: (message) => messages.push({ url, message }),
+                    });
+                    const runClick = async (fragment, clients) => {
+                        opened.length = 0;
+                        messages.length = 0;
+                        matchAllCalls.length = 0;
+                        matchAllResult = clients;
+                        const waits = [];
+                        let closed = false;
+                        handlers.notificationclick[0]({
+                            notification: {
+                                close: () => { closed = true; },
+                                data: { fragment },
+                            },
+                            waitUntil: (promise) => { waits.push(promise); },
+                        });
+                        await Promise.all(waits);
+                        return {
+                            closed,
+                            matchAllCalls: matchAllCalls.map((call) => ({
+                                type: call.type,
+                                includeUncontrolled: call.includeUncontrolled,
+                            })),
+                            opened: opened.slice(),
+                            messages: messages.slice(),
+                        };
+                    };
+                    const outOfScopeUrl = new URL('/outside/other', scope).href;
+                    const inScopeUrl = new URL('#/approvals', scope).href;
+                    const outOfScopeOnly = await runClick('#/hosts/host-a/feed', [
+                        mkClient(outOfScopeUrl),
+                    ]);
+                    const mixed = await runClick('#/hosts/host-a/feed', [
+                        mkClient(outOfScopeUrl),
+                        mkClient(inScopeUrl),
+                    ]);
+                    const unsafeFragment = await runClick('#pair=secret', []);
+                    return {
+                        handlerTypes: Object.keys(handlers).sort(),
+                        bypassResponded,
+                        bypassFetchCount: fetchCalls.length,
+                        allNoStore: fetchCalls.every((call) => call.init && call.init.cache === 'no-store'),
+                        nonBypassResponded,
+                        outOfScopeOnly,
+                        mixed,
+                        unsafeFragment,
+                        scopeResolved: new URL('#host=host-a&project=proj-alpha', scope).href
+                            === scope + '#host=host-a&project=proj-alpha',
+                        expectedInScopeFragmentUrl: scope + '#/hosts/host-a/feed',
+                        expectedDefaultFragmentUrl: new URL('#/approvals', scope).href,
+                        inScopeUrl,
+                        outOfScopeUrl,
+                    };
+                }""",
+                {
+                    "scope": sw_scope,
+                    "swText": sw_text,
+                    "bypassPaths": sensitive_paths,
+                },
+            )
+            assert_true(
+                scope_harness.get("handlerTypes") == ["fetch", "notificationclick", "push"],
+                f"sw_harness_handler_types_invalid:{scope_harness.get('handlerTypes')}")
+            assert_true(scope_harness.get("bypassResponded") == len(sensitive_paths),
+                        "sw_fetch_bypass_not_applied_to_all_sensitive_paths")
+            assert_true(scope_harness.get("bypassFetchCount") == len(sensitive_paths)
+                        and scope_harness.get("allNoStore") is True,
+                        "sw_fetch_no_store_rule_missing")
+            assert_true(scope_harness.get("nonBypassResponded") is False,
+                        "sw_fetch_handler_responded_for_non_sensitive_pwa_asset")
+            assert_true(scope_harness.get("scopeResolved") is True,
+                        "sw_scope_fragment_resolution_mismatch")
+            out_only = scope_harness.get("outOfScopeOnly") or {}
+            assert_true(out_only.get("closed") is True, "sw_notificationclick_not_closed")
+            assert_true(out_only.get("messages") == [], "sw_out_of_scope_client_received_message")
+            assert_true(
+                out_only.get("matchAllCalls") == [{"type": "window", "includeUncontrolled": False}],
+                f"sw_matchall_options_invalid:{out_only.get('matchAllCalls')}")
+            assert_true(
+                out_only.get("opened") == [scope_harness.get("expectedInScopeFragmentUrl")],
+                f"sw_cold_launch_url_invalid:{out_only.get('opened')}")
+            mixed = scope_harness.get("mixed") or {}
+            assert_true(mixed.get("opened") == [], "sw_in_scope_client_unexpected_open_window")
+            mixed_messages = mixed.get("messages") or []
+            assert_true(len(mixed_messages) == 1,
+                        f"sw_mixed_client_message_count:{mixed_messages}")
+            assert_true(mixed_messages[0].get("url") == scope_harness.get("inScopeUrl"),
+                        "sw_out_of_scope_client_selected")
+            assert_true(
+                mixed_messages[0].get("message") == {
+                    "schema": "synodx-sw-nav/1",
+                    "type": "synodx_navigate",
+                    "fragment": "#/hosts/host-a/feed",
+                },
+                f"sw_navigation_message_invalid:{mixed_messages[0].get('message')}")
+            assert_true(
+                mixed.get("matchAllCalls") == [{"type": "window", "includeUncontrolled": False}],
+                f"sw_mixed_matchall_options_invalid:{mixed.get('matchAllCalls')}")
+            unsafe = scope_harness.get("unsafeFragment") or {}
+            assert_true(
+                unsafe.get("opened") == [scope_harness.get("expectedDefaultFragmentUrl")],
+                f"sw_unsafe_fragment_not_defaulted:{unsafe.get('opened')}")
             page_b.close()
         finally:
+            # Release any armed/held feed gate before closing the browser or servers.
+            release_all_feed_holds()
             cleanup_browser()
             try:
                 pw_stack.close()
@@ -1431,6 +1872,9 @@ def main() -> None:
             "keypair_persisted": True,
             "cas_409_to_200": True,
             "voice_two_step": True,
+            "offline_write_freeze_held_refresh": True,
+            "sw_no_store_and_scope_verified": True,
+            "sw_invalid_source_rejected": True,
         }
     except BaseException as primary_exc:
         cleanup()

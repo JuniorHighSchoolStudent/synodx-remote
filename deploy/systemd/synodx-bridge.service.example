@@ -6,6 +6,12 @@ Wants=network-online.target
 [Service]
 Type=simple
 WorkingDirectory=/opt/synodx-remote
+# /etc/synodx/bridge.env (chmod 600) supplies host-only secrets, including
+# optional WebPush VAPID (WEBPUSH_VAPID_PUBLIC_KEY, WEBPUSH_VAPID_PRIVATE_KEY,
+# WEBPUSH_VAPID_SUBJECT; or vapid-keys.json in BRIDGE_STATE_DIR) and WeCom
+# callback (WECOM_CORP_ID, WECOM_ENABLE_INTERACTIVE_BUTTONS, WECOM_CALLBACK_TOKEN,
+# WECOM_ENCODING_AES_KEY, WECOM_USERID_BINDINGS_JSON, WECOM_CALLBACK_DEADLINE_MS,
+# WECOM_MAX_SKEW_SEC).
 EnvironmentFile=/etc/synodx/bridge.env
 ExecStart=/usr/bin/node /opt/synodx-remote/packages/bridge/dist/cli.js run
 Restart=on-failure

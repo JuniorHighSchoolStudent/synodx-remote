@@ -1,5 +1,6 @@
-import { mkdtempSync, rmSync } from 'node:fs';
-import http, { type ServerResponse } from 'node:http';
+import { createECDH, createPrivateKey, randomBytes } from 'node:crypto';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import http, { type IncomingHttpHeaders, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
@@ -7,13 +8,36 @@ import { act, createElement, type FunctionComponent } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { WebSocket as NodeWebSocket } from 'ws';
 import { describe, expect, it, test } from 'vitest';
-import { generateX25519KeyPair, MOBILE_FEED_SCHEMA, type MobileFeedSnapshot } from '@synodx/protocol';
+import {
+  WEBPUSH_SUBSCRIBE_PATH,
+  WEBPUSH_VAPID_KEY_PATH,
+  fromBase64Url,
+  generateX25519KeyPair,
+  MOBILE_FEED_SCHEMA,
+  parsePairingInput,
+  toBase64Url,
+  type MobileFeedSnapshot,
+} from '@synodx/protocol';
 import { createBlindRelayServer, type BlindRelayInstance } from '@synodx/relay';
-import { HostBridgeStore, HostOutboundBridge, runBridgeCliCommand } from '@synodx/bridge';
+import {
+  HostBridgeStore,
+  HostOutboundBridge,
+  WebPushSubscriptionCoordinator,
+  buildNotifierFromEnv,
+  readAuthoritativeHostState,
+  runBridgeCliCommand,
+} from '@synodx/bridge';
+import { decryptWebPushPayload, generateVapidKeyPair } from '@synodx/notifier';
 import { App, type AppProps, type WindowLike } from './App.js';
 import { loadHostProfileBook } from './lib/hostProfiles.js';
 import { loadOrCreateDeviceKeyPair } from './lib/keyStore.js';
+import { createApprovalSubmissionTracker } from './lib/offlineState.js';
 import { E2eeWssTransport, type LockManagerLike } from './lib/transport.js';
+import {
+  readWebPushOwner,
+  type PushRegistrationLike,
+  type PushSubscriptionLike,
+} from './lib/webpushClient.js';
 import {
   clickNode,
   createFakeMediaRecorderEnv,
@@ -119,6 +143,36 @@ async function waitForDom(condition: () => boolean, timeoutMs = 15000): Promise<
   while (!condition()) {
     if (Date.now() - start > timeoutMs) throw new Error('full_stack_e2e_wait_timeout');
     await actTick(20);
+  }
+}
+
+class ResourceBag {
+  private readonly cleanups: Array<() => Promise<void> | void> = [];
+
+  add(fn: () => Promise<void> | void): void {
+    this.cleanups.push(fn);
+  }
+
+  async dispose(originalFailure?: unknown): Promise<void> {
+    const cleanupErrors: unknown[] = [];
+    for (const fn of this.cleanups.splice(0).reverse()) {
+      try {
+        await fn();
+      } catch (err) {
+        cleanupErrors.push(err);
+      }
+    }
+    const hasOriginal = originalFailure !== undefined && originalFailure !== null;
+    if (cleanupErrors.length > 0) {
+      if (!hasOriginal) {
+        throw new AggregateError(cleanupErrors, 'Resource cleanup failed');
+      }
+      if (typeof originalFailure === 'object') {
+        (originalFailure as { cleanupErrors?: unknown[] }).cleanupErrors = cleanupErrors;
+      } else {
+        throw new AggregateError([originalFailure, ...cleanupErrors], 'Resource cleanup failed');
+      }
+    }
   }
 }
 
@@ -1372,6 +1426,686 @@ describe('S6 Wave 2C offline freeze & idempotent retry E2E (AC-S6-02a, AC-S6-02b
         if (tempRoot) rmSync(tempRoot, { recursive: true, force: true });
         if (originalNavigator) Object.defineProperty(globalThis, 'navigator', originalNavigator);
         else delete (globalThis as Record<string, unknown>).navigator;
+      }
+    },
+    60_000,
+  );
+});
+
+describe('S6 Wave 2D live WebPush delivery & live approval tracker E2E (AC-S6-01b, AC-S6-02a/b)', () => {
+  const LIVE_HOST = 'host-s6-live';
+  const LIVE_PROJECT = 'proj-s6-live';
+  const LIVE_APPROVAL_1 = 'help:701';
+  const LIVE_APPROVAL_2 = 'help:702';
+  const LIVE_DEVICE_1 = 'mob-s6-live-1';
+  const LIVE_DEVICE_2 = 'mob-s6-live-2';
+  const SECRET_PROMPT = 'SECRET_PROMPT_DO_NOT_LEAK';
+
+  interface SseLiveCore {
+    url: string;
+    calls: CoreCall[];
+    sseConnections(): number;
+    pushSse(frame: string): void;
+    close(): Promise<void>;
+  }
+
+  interface PushRequest {
+    path: string;
+    status: number;
+    headers: IncomingHttpHeaders;
+    body: Buffer;
+  }
+
+  async function waitForAsyncCondition(
+    condition: () => boolean | Promise<boolean>,
+    timeoutMs = 5000,
+    label = 'full_stack_s6_live_wait_timeout',
+  ): Promise<void> {
+    const start = Date.now();
+    while (!(await condition())) {
+      if (Date.now() - start > timeoutMs) throw new Error(label);
+      await tick(10);
+    }
+  }
+
+  async function startLiveSseCore(config: {
+    hostId: string;
+    projectId: string;
+    approvalIds: readonly string[];
+  }): Promise<SseLiveCore> {
+    const calls: CoreCall[] = [];
+    const sseStreams = new Set<ServerResponse>();
+    let inboxRevision = 1;
+    const resolvedIds = new Set<string>();
+    const server = http.createServer((req, res) => {
+      void (async () => {
+        const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+        const query = Object.fromEntries(url.searchParams.entries());
+        let body: Record<string, unknown> = {};
+        if (req.method === 'POST') {
+          const chunks: Buffer[] = [];
+          for await (const chunk of req) {
+            chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk)));
+          }
+          try {
+            body = JSON.parse(Buffer.concat(chunks).toString('utf-8')) as Record<string, unknown>;
+          } catch {
+            body = {};
+          }
+        }
+        if (req.method === 'GET' && url.pathname === '/api/v1/events') {
+          res.writeHead(200, {
+            'Content-Type': 'text/event-stream; charset=utf-8',
+            'Cache-Control': 'no-cache',
+            'X-Coop-Event-Cursor': `ep-s6-live:${inboxRevision}`,
+          });
+          res.flushHeaders();
+          sseStreams.add(res);
+          res.on('close', () => sseStreams.delete(res));
+          return;
+        }
+        let status = 200;
+        let payload: unknown = { ok: true };
+        if (req.method === 'GET' && url.pathname === '/api/v1/mobile/feed') {
+          const pendingApprovals = config.approvalIds
+            .filter((id) => !resolvedIds.has(id))
+            .map((id) => ({
+              id,
+              kind: 'help_request' as const,
+              title: `S6 approval ${id}`,
+              summary: '请确认本次操作',
+              status: 'open',
+              expected_revision: inboxRevision,
+            }));
+          const snapshot: MobileFeedSnapshot = {
+            schema: MOBILE_FEED_SCHEMA,
+            host_id: config.hostId,
+            project_id: config.projectId,
+            dispatch_state: pendingApprovals.length > 0 ? 'awaiting_owner' : 'idle',
+            inbox_revision: inboxRevision,
+            pending_approvals: pendingApprovals,
+            active_tasks: [],
+            latest_cursor: `ep-s6-live:${inboxRevision}`,
+          };
+          payload = snapshot;
+        } else if (req.method === 'GET' && url.pathname === '/api/v1/inbox') {
+          payload = {
+            inbox_revision: inboxRevision,
+            project_id: config.projectId,
+            help_requests: config.approvalIds.map((id) => (resolvedIds.has(id)
+              ? { help_id: id, status: 'resolved', project_id: config.projectId }
+              : {
+                help_id: id,
+                status: 'open',
+                project_id: config.projectId,
+                title: `S6 approval ${id}`,
+                question: '请确认本次操作',
+              })),
+          };
+        } else if (req.method === 'POST' && url.pathname === '/api/v1/intents') {
+          const requestPayload = body.payload && typeof body.payload === 'object' && !Array.isArray(body.payload)
+            ? body.payload as Record<string, unknown>
+            : {};
+          const helpId = requestPayload.help_id;
+          const hasIdempotencyKey = typeof body.idempotency_key === 'string'
+            && body.idempotency_key.length > 0;
+          if (
+            typeof helpId === 'string'
+            && config.approvalIds.includes(helpId)
+            && !resolvedIds.has(helpId)
+            && body.expected_revision === inboxRevision
+            && hasIdempotencyKey
+          ) {
+            resolvedIds.add(helpId);
+            inboxRevision += 1;
+            status = 200;
+            payload = { ok: true, inbox_revision: inboxRevision };
+          } else if (typeof helpId === 'string' && resolvedIds.has(helpId)) {
+            status = 409;
+            payload = { error: 'help_request_already_resolved' };
+          } else {
+            status = 409;
+            payload = { error: 'revision_conflict' };
+          }
+        } else {
+          status = 404;
+          payload = { error: 'not_found' };
+        }
+        calls.push({
+          method: req.method ?? 'GET',
+          path: url.pathname,
+          query,
+          authorization: String(req.headers.authorization ?? ''),
+          body,
+          status,
+        });
+        res.writeHead(status, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify(payload));
+      })().catch(() => {
+        if (!res.headersSent) res.writeHead(500).end('{}');
+        else res.end();
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+    const port = (server.address() as AddressInfo).port;
+    return {
+      url: `http://127.0.0.1:${port}`,
+      calls,
+      sseConnections: () => sseStreams.size,
+      pushSse(frame: string) {
+        for (const stream of sseStreams) stream.write(frame);
+      },
+      close: () => new Promise<void>((resolve) => {
+        for (const stream of sseStreams) stream.end();
+        sseStreams.clear();
+        server.close(() => resolve());
+        server.closeAllConnections?.();
+      }),
+    };
+  }
+
+  async function startLoopbackPushService(decideStatus: (urlPath: string) => number) {
+    const requests: PushRequest[] = [];
+    const server = http.createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on('data', (chunk: Buffer) => chunks.push(chunk));
+      req.on('end', () => {
+        const urlPath = req.url ?? '/';
+        const status = decideStatus(urlPath);
+        requests.push({ path: urlPath, status, headers: req.headers, body: Buffer.concat(chunks) });
+        res.writeHead(status).end();
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+    const port = (server.address() as AddressInfo).port;
+    return {
+      url: `http://127.0.0.1:${port}`,
+      requests,
+      close: () => new Promise<void>((resolve) => {
+        server.close(() => resolve());
+        server.closeAllConnections?.();
+      }),
+    };
+  }
+
+  function makeUaKeys() {
+    const scalar = randomBytes(32);
+    const ecdh = createECDH('prime256v1');
+    ecdh.setPrivateKey(scalar);
+    const rawPublic = ecdh.getPublicKey();
+    const privateKey = createPrivateKey({
+      key: {
+        kty: 'EC',
+        crv: 'P-256',
+        d: scalar.toString('base64url'),
+        x: rawPublic.subarray(1, 33).toString('base64url'),
+        y: rawPublic.subarray(33, 65).toString('base64url'),
+      },
+      format: 'jwk',
+    });
+    const auth = randomBytes(16);
+    return { p256dh: toBase64Url(rawPublic), auth: toBase64Url(auth), privateKey, rawPublic };
+  }
+
+  it(
+    'delivers lockscreen-minimal WebPush over App<->Relay<->Bridge, purges 410, revokes, and releases live tracker',
+    async () => {
+      const bag = new ResourceBag();
+      let originalFailure: unknown = undefined;
+      const originalNavigator = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+      const originalNotification = Object.getOwnPropertyDescriptor(globalThis, 'Notification');
+      try {
+        const stateDir = mkdtempSync(path.join(os.tmpdir(), 'synodx-s6-live-webpush-'));
+        bag.add(() => rmSync(stateDir, { recursive: true, force: true }));
+        const core = await startLiveSseCore({
+          hostId: LIVE_HOST,
+          projectId: LIVE_PROJECT,
+          approvalIds: [LIVE_APPROVAL_1, LIVE_APPROVAL_2],
+        });
+        bag.add(() => core.close());
+        const push = await startLoopbackPushService(
+          (urlPath) => (urlPath.includes('/gone') ? 410 : 201),
+        );
+        bag.add(() => push.close());
+        const relay = createBlindRelayServer({ hostSecret: HOST_SECRET, ticketSecret: TICKET_SECRET });
+        const bound = await relay.listen(0, '127.0.0.1');
+        bag.add(() => relay.close({ drainTimeoutMs: 50 }));
+
+        const env = { ...process.env, RELAY_TICKET_SECRET: TICKET_SECRET };
+        const storage = createMemoryStorage();
+        const locks = createSerialLockManager();
+        const deviceKeys = await loadOrCreateDeviceKeyPair(storage, locks);
+        const pairRes1 = await runBridgeCliCommand([
+          'pair',
+          '--device-id', LIVE_DEVICE_1,
+          '--client-pubkey', deviceKeys.publicKey,
+          '--role', 'owner',
+          '--device-token', 'tok-s6-live-1',
+          '--relay-ws-url', bound.wsUrl,
+          '--pwa-base-url', PWA_BASE_URL,
+          '--state-dir', stateDir,
+          '--host-id', LIVE_HOST,
+        ], env);
+        expect(pairRes1.exitCode, pairRes1.stderr).toBe(0);
+        const pair1 = JSON.parse(pairRes1.stdout) as PairCliOutput;
+        expect(pair1.ok).toBe(true);
+        const bundle1Result = parsePairingInput(pair1.pairing_fragment);
+        expect(bundle1Result.ok).toBe(true);
+        if (!bundle1Result.ok) throw new Error(bundle1Result.error);
+
+        const device2Keys = await generateX25519KeyPair();
+        const pairRes2 = await runBridgeCliCommand([
+          'pair',
+          '--device-id', LIVE_DEVICE_2,
+          '--client-pubkey', device2Keys.publicKey,
+          '--role', 'owner',
+          '--device-token', 'tok-s6-live-2',
+          '--relay-ws-url', bound.wsUrl,
+          '--pwa-base-url', PWA_BASE_URL,
+          '--state-dir', stateDir,
+          '--host-id', LIVE_HOST,
+        ], env);
+        expect(pairRes2.exitCode, pairRes2.stderr).toBe(0);
+        const pair2 = JSON.parse(pairRes2.stdout) as PairCliOutput;
+        expect(pair2.ok).toBe(true);
+        const bundle2Result = parsePairingInput(pair2.pairing_fragment);
+        expect(bundle2Result.ok).toBe(true);
+        if (!bundle2Result.ok) throw new Error(bundle2Result.error);
+
+        const store = await HostBridgeStore.openExisting(stateDir, LIVE_HOST);
+        const readAuthState = () => readAuthoritativeHostState(
+          store.stateFilePath,
+          store.hostId,
+          store.hostPublicKey,
+        );
+        const coordinator = new WebPushSubscriptionCoordinator(stateDir);
+        const vapidKeys = generateVapidKeyPair();
+        const subject = 'mailto:ops@example.com';
+        const notifier = buildNotifierFromEnv({
+          env: {},
+          webPush: {
+            vapidKeys,
+            subject,
+            coordinator,
+            readAuthState,
+            allowLoopbackEndpoint: true,
+          },
+        });
+        expect(notifier).toBeDefined();
+        const bridge = new HostOutboundBridge({
+          relayWsUrl: bound.wsUrl,
+          relayHostSecret: HOST_SECRET,
+          localSynodxUrl: core.url,
+          store,
+          notifier,
+          enableSseSubscription: true,
+          sseAuthToken: 'sse-live-secret',
+          sseProjectId: LIVE_PROJECT,
+          initialBackoffMs: 30,
+          maxBackoffMs: 60,
+          webPushCoordinator: coordinator,
+          webPushVapidPublicKey: vapidKeys.publicKey,
+          webPushAllowLoopbackEndpoint: true,
+          readAuthoritativeState: readAuthState,
+        });
+        bag.add(() => bridge.stop());
+        await bridge.start();
+        await waitForAsyncCondition(() => relay.stats().onlineHosts === 1, 5000, 's6_live_relay_online_timeout');
+        await waitForAsyncCondition(() => core.sseConnections() >= 1, 5000, 's6_live_sse_connect_timeout');
+
+        // Device 2 owns an endpoint that the loopback push service will answer 410.
+        const storage2 = createMemoryStorage();
+        const transport2 = new E2eeWssTransport({
+          mode: 'relay_e2ee',
+          hostId: LIVE_HOST,
+          deviceId: LIVE_DEVICE_2,
+          relayWsUrl: bound.wsUrl,
+          relayTicket: bundle2Result.bundle.relay_ticket,
+          hostPublicKey: bundle2Result.bundle.host_pubkey,
+          clientPrivateKeyPkcs8: device2Keys.privateKeyPkcs8,
+          clientPublicKey: device2Keys.publicKey,
+          keyEpoch: bundle2Result.bundle.key_epoch,
+          directBaseUrl: PWA_BASE_URL,
+          directToken: 'tok-s6-live-2',
+        }, {
+          storage: storage2,
+          locks: createSerialLockManager(),
+          wsFactory: createNodeWsAdapter(NodeWebSocket as never),
+          reconnectDelayMs: 50,
+        });
+        bag.add(() => transport2.close());
+        let device2Connected = false;
+        const device2EventCursors: string[] = [];
+        transport2.onStatus((state) => {
+          if (state.connected && state.hostOnline) device2Connected = true;
+        });
+        transport2.onEvent((event) => {
+          device2EventCursors.push(event.cursor_id);
+        });
+        await transport2.ready();
+        await waitForAsyncCondition(() => device2Connected, 5000, 's6_live_device2_connected_timeout');
+
+        // Mount production App for Device 1 over the real relay + bridge.
+        if (originalNavigator) Object.defineProperty(globalThis, 'navigator', {
+          value: { userAgent: 'node' }, configurable: true, writable: true,
+        });
+        bag.add(() => {
+          if (originalNavigator) Object.defineProperty(globalThis, 'navigator', originalNavigator);
+          else delete (globalThis as Record<string, unknown>).navigator;
+        });
+        Object.defineProperty(globalThis, 'Notification', {
+          value: { permission: 'granted', requestPermission: async () => 'granted' },
+          configurable: true,
+          writable: true,
+        });
+        bag.add(() => {
+          if (originalNotification) Object.defineProperty(globalThis, 'Notification', originalNotification);
+          else delete (globalThis as Record<string, unknown>).Notification;
+        });
+        const mediaEnv = createFakeMediaRecorderEnv();
+        bag.add(() => mediaEnv.restore());
+        const fixture = installMiniWindow({ hash: pair1.pairing_fragment, storage });
+        bag.add(() => fixture.dispose());
+
+        const endpoint1 = `${push.url}/push/ok`;
+        const endpoint2 = `${push.url}/push/gone`;
+        const ua1 = makeUaKeys();
+        const ua2 = makeUaKeys();
+        const subscribeOptions: Array<{ userVisibleOnly: boolean; applicationServerKey: Uint8Array }> = [];
+        let currentSubscription: PushSubscriptionLike | null = null;
+        const pushRegistration: PushRegistrationLike = {
+          pushManager: {
+            getSubscription: async () => currentSubscription,
+            subscribe: async (options) => {
+              subscribeOptions.push(options);
+              currentSubscription = {
+                endpoint: endpoint1,
+                options: { applicationServerKey: options.applicationServerKey },
+                toJSON: () => ({ endpoint: endpoint1, keys: { p256dh: ua1.p256dh, auth: ua1.auth } }),
+                unsubscribe: async () => true,
+              };
+              return currentSubscription;
+            },
+          },
+        };
+
+        let root: Root | null = null;
+        root = createRoot(fixture.container as unknown as Element);
+        bag.add(async () => {
+          if (root) {
+            await act(async () => { root!.unmount(); });
+            root = null;
+          }
+        });
+        const appProps: AppProps = {
+          storage,
+          locks,
+          windowTarget: fixture.window as unknown as WindowLike,
+          pushRegistration,
+          transportFactory: (profile) => new E2eeWssTransport(profile, {
+            storage,
+            locks,
+            wsFactory: createNodeWsAdapter(NodeWebSocket as never),
+            reconnectDelayMs: 50,
+          }),
+        };
+        await act(async () => {
+          root!.render(createElement(App as FunctionComponent<AppProps>, appProps));
+          await tick(40);
+        });
+        const firstAttr = (name: string): string | null => {
+          let found: string | null = null;
+          const walk = (node: MiniNode) => {
+            const value = node.getAttribute(name);
+            if (value !== null) found = value;
+            for (const child of node.childNodes) walk(child);
+          };
+          walk(fixture.container);
+          return found;
+        };
+        const isDisabled = (node: MiniNode): boolean =>
+          (node as unknown as { disabled?: boolean }).disabled === true || node.hasAttribute('disabled');
+
+        await waitForDom(() => fixture.container.textContent.includes(LIVE_PROJECT)
+          && firstAttr('data-write-frozen') === 'false'
+          && firstAttr('data-feed-stale') === 'false');
+
+        // Real E2EE GET vapid-key + POST subscribe through mounted App toggle.
+        await clickAct(requireButton(fixture.container, '连接'));
+        await waitForDom(() => {
+          const toggle = findButtonByText(fixture!.container, '开启 WebPush 通知');
+          return toggle !== null && !isDisabled(toggle);
+        });
+        await clickAct(requireButton(fixture.container, '开启 WebPush 通知'));
+        await waitForDom(() => findButtonByText(fixture!.container, '关闭 WebPush 通知') !== null);
+        await waitForAsyncCondition(async () => {
+          const active = await coordinator.listActiveSubscriptions(readAuthState);
+          return active.length === 1 && active[0]?.endpoint === endpoint1;
+        }, 5000, 's6_live_device1_subscribe_timeout');
+        expect(readWebPushOwner(storage)).toMatchObject({
+          hostId: LIVE_HOST,
+          deviceId: LIVE_DEVICE_1,
+          endpoint: endpoint1,
+        });
+        expect(subscribeOptions).toHaveLength(1);
+        expect(subscribeOptions[0]!.userVisibleOnly).toBe(true);
+        expect(Buffer.from(subscribeOptions[0]!.applicationServerKey))
+          .toEqual(Buffer.from(fromBase64Url(vapidKeys.publicKey)));
+
+        // Device 2 real E2EE vapid-key lookup + subscribe to the 410 endpoint.
+        const vapidRes2 = await transport2.request<{ enabled: boolean; public_key: string }>(
+          'GET',
+          WEBPUSH_VAPID_KEY_PATH,
+        );
+        expect(vapidRes2).toMatchObject({
+          status: 200,
+          body: { enabled: true, public_key: vapidKeys.publicKey },
+        });
+        const subRes2 = await transport2.request('POST', WEBPUSH_SUBSCRIBE_PATH, {
+          body: { endpoint: endpoint2, keys: { p256dh: ua2.p256dh, auth: ua2.auth } },
+        });
+        expect(subRes2.status).toBe(200);
+        await waitForAsyncCondition(async () =>
+          (await coordinator.listActiveSubscriptions(readAuthState)).length === 2,
+        5000, 's6_live_device2_subscribe_timeout');
+
+        // Live SSE help_request_opened -> NotificationDispatcher -> WebPushNotifier -> endpoints.
+        core.pushSse(
+          `id: ep-s6-live:1\nevent: delta\ndata: ${JSON.stringify({
+            event_type: 'help_request_opened',
+            state_revision: '20',
+            cursor_id: 'ep-s6-live:1',
+            payload: {
+              help_id: 'help:601',
+              title: SECRET_PROMPT,
+              summary: SECRET_PROMPT,
+              question: SECRET_PROMPT,
+              project_id: LIVE_PROJECT,
+              expected_revision: 1,
+            },
+          })}\n\n`,
+        );
+        await waitForAsyncCondition(() => push.requests.length >= 2, 5000, 's6_live_webpush_delivery_timeout');
+        expect(push.requests).toHaveLength(2);
+        const healthy = push.requests.find((entry) => entry.path === '/push/ok');
+        const gone = push.requests.find((entry) => entry.path === '/push/gone');
+        expect(healthy).toBeDefined();
+        expect(gone).toBeDefined();
+        expect(healthy!.status).toBe(201);
+        expect(gone!.status).toBe(410);
+        for (const entry of [healthy!, gone!]) {
+          const authorization = String(entry.headers.authorization ?? '');
+          expect(authorization).toMatch(/^vapid t=/);
+          expect(entry.headers['content-encoding']).toBe('aes128gcm');
+          const ttlHeader = entry.headers.ttl;
+          expect(ttlHeader).toBeDefined();
+          const jwtMatch = /^vapid t=([A-Za-z0-9_.-]+), k=([A-Za-z0-9_-]+)$/.exec(authorization);
+          expect(jwtMatch).not.toBeNull();
+          const claims = JSON.parse(
+            Buffer.from(fromBase64Url(jwtMatch![1]!.split('.')[1]!)).toString('utf8'),
+          ) as { exp: number; aud: string; sub: string };
+          expect(claims.aud).toBe(push.url);
+          expect(claims.sub).toBe(subject);
+          expect(String(ttlHeader)).not.toBe(String(claims.exp));
+          expect(Number(ttlHeader)).toBeGreaterThan(0);
+          expect(jwtMatch![2]).toBe(vapidKeys.publicKey);
+        }
+        const plainHealthy = Buffer.from(decryptWebPushPayload(
+          healthy!.body,
+          ua1.privateKey,
+          ua1.rawPublic,
+          fromBase64Url(ua1.auth),
+        )).toString('utf8');
+        expect(JSON.parse(plainHealthy)).toMatchObject({
+          schema: 'synodx-webpush-msg/1',
+          severity: 'action_required',
+          action_kind: 'help_request',
+          project_id: LIVE_PROJECT,
+          target_id: 'help:601',
+          title: `SynodX · ${LIVE_PROJECT}`,
+          summary: '有一项协助请求待处理，请打开控制台查看',
+          deep_link_fragment: '#/approvals',
+        });
+        expect(plainHealthy).not.toContain(SECRET_PROMPT);
+        const plainGone = Buffer.from(decryptWebPushPayload(
+          gone!.body,
+          ua2.privateKey,
+          ua2.rawPublic,
+          fromBase64Url(ua2.auth),
+        )).toString('utf8');
+        expect(plainGone).not.toContain(SECRET_PROMPT);
+
+        // 410 conditionally purges only Device 2's endpoint; Device 1 remains intact.
+        await waitForAsyncCondition(async () => {
+          const active = await coordinator.listActiveSubscriptions(readAuthState);
+          return active.length === 1 && active[0]?.endpoint === endpoint1;
+        }, 5000, 's6_live_410_purge_timeout');
+        const persisted = JSON.parse(
+          readFileSync(path.join(stateDir, 'webpush-subscriptions.json'), 'utf-8'),
+        ) as { subscriptions: Array<{ endpoint: string; deviceId: string }> };
+        expect(persisted.subscriptions.map((sub) => sub.endpoint)).toEqual([endpoint1]);
+        expect(persisted.subscriptions[0]!.deviceId).toBe(LIVE_DEVICE_1);
+
+        // Live approval tracker over Device 2 E2EE transport: positive resolved_help_ids releases to idle.
+        const feedRes2 = await transport2.request<MobileFeedSnapshot>(
+          'GET',
+          '/api/v1/mobile/feed',
+          { query: { project: LIVE_PROJECT } },
+        );
+        expect(feedRes2.status).toBe(200);
+        const trackedItem = feedRes2.body.pending_approvals.find((item) => item.id === LIVE_APPROVAL_2);
+        expect(trackedItem).toBeDefined();
+        const tracker = createApprovalSubmissionTracker({
+          keyGenerator: () => 'idem-s6-live-tracker-1',
+        });
+        const trackerEntryId = 'entry-s6-live-tracker';
+        const begun = tracker.beginSubmit({
+          entryId: trackerEntryId,
+          hostId: LIVE_HOST,
+          projectId: LIVE_PROJECT,
+          itemId: LIVE_APPROVAL_2,
+          kind: 'help_request',
+          decision: 'approve',
+          expectedRevision: trackedItem!.expected_revision ?? feedRes2.body.inbox_revision,
+        });
+        expect(begun.ok).toBe(true);
+        if (!begun.ok) throw new Error(begun.error);
+        const trackerIntent = await transport2.request('POST', '/api/v1/intents', {
+          query: { project: LIVE_PROJECT },
+          body: {
+            intent_type: 'resolve_help_request',
+            idempotency_key: begun.idempotencyKey,
+            expected_revision: feedRes2.body.inbox_revision,
+            payload: { help_id: LIVE_APPROVAL_2, decision: 'approve', note: 'live-tracker' },
+          },
+        });
+        expect(trackerIntent.status).toBe(200);
+        expect(tracker.recordResult(begun.key, {
+          ok: true,
+          status: trackerIntent.status,
+          body: trackerIntent.body,
+        }).state).toBe('confirmed_success_pending_refresh');
+        const liveFeedRes = await transport2.request<MobileFeedSnapshot>(
+          'GET',
+          '/api/v1/mobile/feed',
+          { query: { project: LIVE_PROJECT } },
+        );
+        expect(liveFeedRes.status).toBe(200);
+        expect(liveFeedRes.body.inbox_revision).toBe(2);
+        expect(liveFeedRes.body.pending_approvals.map((item) => item.id)).toEqual([LIVE_APPROVAL_1]);
+        expect(liveFeedRes.body.resolved_help_ids).toEqual([LIVE_APPROVAL_2]);
+        const releaseNotices = tracker.reconcileWithFeed(trackerEntryId, liveFeedRes.body, { refreshOk: true });
+        expect(releaseNotices).toHaveLength(1);
+        expect(tracker.getState(begun.key).state).toBe('idle');
+
+        // Mounted App approval decision also transitions through the live feed to empty approvals.
+        await clickAct(requireButton(fixture.container, '进度'));
+        const feedsBeforeRefresh = core.calls.filter((call) => call.path === '/api/v1/mobile/feed').length;
+        await clickAct(requireButton(fixture.container, '刷新'));
+        await waitForDom(() => core.calls.filter((call) => call.path === '/api/v1/mobile/feed').length > feedsBeforeRefresh);
+        await clickAct(requireButton(fixture.container, '审批'));
+        await waitForDom(() => fixture.container.textContent.includes(`S6 approval ${LIVE_APPROVAL_1}`)
+          && !fixture.container.textContent.includes(`S6 approval ${LIVE_APPROVAL_2}`)
+          && findButtonByText(fixture!.container, '批准') !== null);
+        await clickAct(requireButton(fixture.container, '批准'));
+        await waitForDom(() => core.calls.some((call) =>
+          call.method === 'POST'
+          && call.path === '/api/v1/intents'
+          && call.status === 200
+          && (call.body.payload as { help_id?: string } | undefined)?.help_id === LIVE_APPROVAL_1));
+        const appIntent = core.calls.find((call) =>
+          call.method === 'POST'
+          && call.path === '/api/v1/intents'
+          && call.status === 200
+          && (call.body.payload as { help_id?: string } | undefined)?.help_id === LIVE_APPROVAL_1)!;
+        expect(appIntent.authorization).toBe('Bearer tok-s6-live-1');
+        expect(appIntent.body.expected_revision).toBe(2);
+        expect(typeof appIntent.body.idempotency_key).toBe('string');
+        expect(appIntent.body.idempotency_key).not.toBe('');
+        await waitForDom(() => fixture!.container.textContent.includes('当前无待审批事项。'));
+        const appIntentIndex = core.calls.indexOf(appIntent);
+        expect(core.calls.slice(appIntentIndex + 1).some((call) =>
+          call.method === 'GET' && call.path === '/api/v1/inbox' && call.status === 200)).toBe(true);
+        expect(firstAttr('data-write-frozen')).toBe('false');
+
+        // Revoke Device 1 via SSE device_revoked, purge its subscription, and emit another event.
+        const pushCountBeforeRevoke = push.requests.length;
+        core.pushSse(
+          `id: ep-s6-live:2\nevent: delta\ndata: ${JSON.stringify({
+            event_type: 'device_revoked',
+            state_revision: '21',
+            payload: { device_id: LIVE_DEVICE_1 },
+          })}\n\n`,
+        );
+        await waitForAsyncCondition(() => store.getDevice(LIVE_DEVICE_1)?.revoked === true,
+          5000, 's6_live_device_revoked_timeout');
+        await waitForAsyncCondition(async () =>
+          (await coordinator.listActiveSubscriptions(readAuthState)).length === 0,
+        5000, 's6_live_revoke_subscription_purge_timeout');
+        core.pushSse(
+          `id: ep-s6-live:3\nevent: delta\ndata: ${JSON.stringify({
+            event_type: 'help_request_opened',
+            state_revision: '22',
+            cursor_id: 'ep-s6-live:3',
+            payload: {
+              help_id: 'help:602',
+              title: SECRET_PROMPT,
+              summary: SECRET_PROMPT,
+              project_id: LIVE_PROJECT,
+              expected_revision: 1,
+            },
+          })}\n\n`,
+        );
+        await waitForAsyncCondition(() => device2EventCursors.includes('ep-s6-live:3'),
+          5000, 's6_live_second_sse_processed_timeout');
+        await tick(120);
+        expect(push.requests.length).toBe(pushCountBeforeRevoke);
+        expect(push.requests.filter((entry) => entry.path === '/push/ok')).toHaveLength(1);
+      } catch (err) {
+        originalFailure = err;
+        throw err;
+      } finally {
+        await bag.dispose(originalFailure);
       }
     },
     60_000,

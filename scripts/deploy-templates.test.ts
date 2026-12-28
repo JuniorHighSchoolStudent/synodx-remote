@@ -38,6 +38,31 @@ const S5_RELAY_ENV_KEYS = [
   'RELAY_TRUSTED_PROXIES',
 ];
 
+const S6_RELAY_ENV_KEYS = [
+  'ENABLE_WECOM_CALLBACK',
+  'RELAY_WECOM_CALLBACK_HOST_ID',
+  'RELAY_WECOM_CALLBACK_TIMEOUT_MS',
+  'RELAY_WECOM_ALLOWED_PWA_ORIGINS',
+  'RELAY_WECOM_EGRESS_TIMEOUT_MS',
+  'RELAY_CALLBACK_RATE_PER_SEC',
+  'RELAY_CALLBACK_BURST',
+];
+
+const S6_BRIDGE_ONLY_ENV_KEYS = [
+  'WEBPUSH_VAPID_PUBLIC_KEY',
+  'WEBPUSH_VAPID_PRIVATE_KEY',
+  'WEBPUSH_VAPID_SUBJECT',
+  'WECOM_CORP_ID',
+  'WECOM_ENABLE_INTERACTIVE_BUTTONS',
+  'WECOM_CALLBACK_TOKEN',
+  'WECOM_ENCODING_AES_KEY',
+  'WECOM_USERID_BINDINGS_JSON',
+  'WECOM_CALLBACK_DEADLINE_MS',
+  'WECOM_MAX_SKEW_SEC',
+];
+
+const SECRET_BEARING_KEY_RE = /_(?:SECRET|TOKEN|PRIVATE_KEY|AES_KEY|BINDINGS_JSON)\b/i;
+
 function read(file: string): string {
   return fs.readFileSync(file, 'utf8');
 }
@@ -285,7 +310,7 @@ function findSecretHygieneViolations(content: string): string[] {
     const match = /^\s*([A-Za-z_][A-Za-z0-9_]*)\s*(?:=|:)\s*(.*)$/.exec(line);
     if (!match) continue;
     const key = match[1]!;
-    if (!/_(SECRET|TOKEN)\b/i.test(key)) continue;
+    if (!SECRET_BEARING_KEY_RE.test(key)) continue;
     let value = match[2]!.trim();
     if (
       (value.startsWith('"') && value.endsWith('"') && value.length >= 2) ||
@@ -301,7 +326,7 @@ function findSecretHygieneViolations(content: string): string[] {
     /<key>\s*([A-Za-z_][A-Za-z0-9_]*)\s*<\/key>\s*<string>([\s\S]*?)<\/string>/g,
   )) {
     const key = pair[1]!;
-    if (!/_(SECRET|TOKEN)\b/i.test(key)) continue;
+    if (!SECRET_BEARING_KEY_RE.test(key)) continue;
     const value = pair[2]!.trim();
     if (!isAllowedSecretValue(value)) {
       violations.push(`<key>${key}</key><string>${value}</string>`);
@@ -821,6 +846,110 @@ describe('AC-S5-03 deploy templates', () => {
       } finally {
         fs.rmSync(tmpDir, { recursive: true, force: true });
       }
+    });
+  });
+
+  describe('8. S6 env ownership & template parity', () => {
+    const compose = read(COMPOSE_FILE);
+    const env = parseEnvAssignments(read(ENV_EXAMPLE));
+
+    it('passes through all 7 S6 Relay env vars and resolves them via resolveRelayCliConfig', () => {
+      for (const key of S6_RELAY_ENV_KEYS) {
+        expect(compose, key).toMatch(new RegExp(`^\\s*${key}:\\s*\\$\\{${key}:-`, 'm'));
+      }
+
+      // Default disabled config from deploy/.env.example resolves cleanly.
+      const disabled = resolveRelayCliConfig(env);
+      expect(disabled.enableWeComCallback).toBe(false);
+      expect(disabled.wecomCallbackHostId).toBeUndefined();
+      expect(disabled.wecomCallbackTimeoutMs).toBe(Number(env.RELAY_WECOM_CALLBACK_TIMEOUT_MS));
+      expect(disabled.wecomAllowedPwaOrigins).toEqual([]);
+      expect(disabled.wecomEgressTimeoutMs).toBe(Number(env.RELAY_WECOM_EGRESS_TIMEOUT_MS));
+      expect(disabled.callbackRatePerSec).toBe(Number(env.RELAY_CALLBACK_RATE_PER_SEC));
+      expect(disabled.callbackBurst).toBe(Number(env.RELAY_CALLBACK_BURST));
+
+      // Enabled config resolves cleanly with a valid host id and allowed PWA origin.
+      const enabled = resolveRelayCliConfig({
+        ...env,
+        ENABLE_WECOM_CALLBACK: 'true',
+        RELAY_WECOM_CALLBACK_HOST_ID: 'pc-home',
+        RELAY_WECOM_ALLOWED_PWA_ORIGINS: 'https://your-domain.example.com',
+        RELAY_WECOM_CALLBACK_TIMEOUT_MS: '2500',
+        RELAY_WECOM_EGRESS_TIMEOUT_MS: '9000',
+        RELAY_CALLBACK_RATE_PER_SEC: '12',
+        RELAY_CALLBACK_BURST: '36',
+      });
+      expect(enabled.enableWeComCallback).toBe(true);
+      expect(enabled.wecomCallbackHostId).toBe('pc-home');
+      expect(enabled.wecomCallbackTimeoutMs).toBe(2500);
+      expect(enabled.wecomAllowedPwaOrigins).toEqual(['https://your-domain.example.com']);
+      expect(enabled.wecomEgressTimeoutMs).toBe(9000);
+      expect(enabled.callbackRatePerSec).toBe(12);
+      expect(enabled.callbackBurst).toBe(36);
+    });
+
+    it('keeps all 10 Bridge-only S6 env vars strictly out of docker-compose.relay.yml', () => {
+      for (const key of S6_BRIDGE_ONLY_ENV_KEYS) {
+        expect(compose, key).not.toContain(key);
+      }
+    });
+
+    it('documents host-only WebPush and WeCom callback env vars in all 3 OS templates with hygiene', () => {
+      const templates: Array<[string, string]> = [
+        ['systemd', read(SYSTEMD_FILE)],
+        ['launchd', read(LAUNCHD_FILE)],
+        ['windows', read(WINDOWS_FILE)],
+      ];
+      for (const [name, content] of templates) {
+        for (const key of S6_BRIDGE_ONLY_ENV_KEYS) {
+          expect(content, `${name}: ${key}`).toContain(key);
+        }
+        expect(findSecretHygieneViolations(content), name).toEqual([]);
+      }
+      for (const key of [
+        'WEBPUSH_VAPID_PUBLIC_KEY',
+        'WEBPUSH_VAPID_PRIVATE_KEY',
+        'WEBPUSH_VAPID_SUBJECT',
+        'WECOM_CORP_ID',
+        'WECOM_ENABLE_INTERACTIVE_BUTTONS',
+        'WECOM_CALLBACK_TOKEN',
+        'WECOM_ENCODING_AES_KEY',
+        'WECOM_USERID_BINDINGS_JSON',
+        'WECOM_CALLBACK_DEADLINE_MS',
+        'WECOM_MAX_SKEW_SEC',
+      ]) {
+        expect(env, key).toHaveProperty(key);
+      }
+    });
+
+    it('keeps the launchd plist strict XML and locked to BRIDGE_STATE_DIR only', () => {
+      const plist = read(LAUNCHD_FILE);
+      expect(findXmlCommentViolations(plist)).toEqual([]);
+      expect(() => parseStrictXml(plist)).not.toThrow();
+      expect(plistDictEntryKeys(plist, 'EnvironmentVariables')).toEqual(['BRIDGE_STATE_DIR']);
+    });
+
+    it('rejects hardcoded S6 secret literals in assignments and plist pairs (negative fixtures)', () => {
+      const literal = 'a1b2c3d4e5f60718293a4b5c6d7e8f90';
+      for (const key of [
+        'WEBPUSH_VAPID_PRIVATE_KEY',
+        'WECOM_CALLBACK_TOKEN',
+        'WECOM_ENCODING_AES_KEY',
+        'WECOM_USERID_BINDINGS_JSON',
+      ]) {
+        expect(findSecretHygieneViolations(`${key}=${literal}`)).toEqual([`${key}=${literal}`]);
+      }
+      const plistFixture = [
+        '<?xml version="1.0" encoding="UTF-8"?>',
+        '<plist version="1.0"><dict>',
+        '  <key>WECOM_ENCODING_AES_KEY</key>',
+        `  <string>${literal}</string>`,
+        '</dict></plist>',
+      ].join('\n');
+      expect(findSecretHygieneViolations(plistFixture)).toEqual([
+        `<key>WECOM_ENCODING_AES_KEY</key><string>${literal}</string>`,
+      ]);
+      expect(findSecretHygieneViolations('WEBPUSH_VAPID_PRIVATE_KEY=\nWECOM_CALLBACK_TOKEN=\nWECOM_ENCODING_AES_KEY=\nWECOM_USERID_BINDINGS_JSON=')).toEqual([]);
     });
   });
 });

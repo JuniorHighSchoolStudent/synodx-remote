@@ -9,7 +9,7 @@ doc_type: reference
 
 - **范围**：定义 `synodx-remote` 各组件之间及与 `synodx` 宿主机控制面的线级协议、加密规范、配对载体、RPC 信封与通知契约。
 - **维护责任 / 权威**：`protocol_contract_owner`；公开 Schema 变更须同步更新本文件及 `.synodx/doc-code-bindings.json`。
-- **状态**：有效（v1 基线含 S1–S5 增量，已由 `@synodx/protocol`、`@synodx/relay`、`@synodx/bridge`、`@synodx/notifier` 与 `@synodx/pwa` 实现并测试覆盖；S5 引入 Relay 生产加固：健康/指标端点、三层速率限制与可信代理、有界环形缓冲与逐出水位线、`1001` 单一截止时间优雅排空）。
+- **状态**：有效（v1 基线含 S1–S6 增量，已由 `@synodx/protocol`、`@synodx/relay`、`@synodx/bridge`、`@synodx/notifier` 与 `@synodx/pwa` 实现并测试覆盖；S5 引入 Relay 生产加固：健康/指标端点、三层速率限制与可信代理、有界环形缓冲与逐出水位线、`1001` 单一截止时间优雅排空；S6 见 §6–§8）。
 
 ---
 
@@ -91,15 +91,10 @@ sequenceDiagram
 - **连接上限**：`RELAY_MAX_HOSTS`（跨在线 Host 与离线 Host 的 Client 统计唯一 `hostId` 命名空间，默认 `64`）与 `RELAY_MAX_CLIENTS_PER_HOST`（单 Host 客户端上限，默认 `32`）；超限以 HTTP `503` 拒绝新 Upgrade，同 ID `4001 replaced_by_newer_host` / `replaced_by_newer_client` 替换重连豁免。
 
 ### 2.6 有界密文环形缓冲与逐出水位线
-- 除每桶 `256` 帧 / `10 分钟` TTL 外，新增全局字节上限 `maxBufferedBytes = 32 MiB` 与桶数上限 `maxBufferedBuckets = 512`，按最旧写入顺序逐出，防止内存放大。
-- 每桶维护 `evictedSeqWatermark`（已被逐出帧的最高 `seq`，初始 `0`）。
-- **重连补帧触发门控**：仅当客户端重连查询参数 `after_seq > 0` 时，中继才向环形缓冲发起补帧判定（`server.ts`）；`after_seq === 0`（首次连接或全量拉取）不触发补帧与 `resync_required` 判定。
-- **触发 `resync_required` 的四类完备条件**（`ringBuffer.ts`）：
-  1. **桶已被清空或不存在**：桶不存在或保留窗口已空（`oldest === undefined`，如 TTL 全部过期）且 `afterSeq > 0`；`afterSeq === 0` 仍视为 `up_to_date`。
-  2. **未来游标**：`afterSeq > latestSeq`。
-  3. **驱逐水位线越界**：`afterSeq < evictedSeqWatermark`（`evictedSeqWatermark` 为该桶已驱逐帧中的最高序号，初始为 `0`）。
-  4. **保留窗口缺口（retained-window gap）**：`afterSeq < oldest - 1`，其中 `oldest` 为当前保留窗口内最旧帧的序号。
-- 以上条件均不满足时按 `replay` 补发（`afterSeq === latestSeq` 返回 `up_to_date`）。特别地，`afterSeq === evictedSeqWatermark` **仅在保留窗口与游标连续（即不存在 `afterSeq < oldest - 1` 缺口）时**允许正常补帧；若保留窗口最旧帧序号 `oldest > afterSeq + 1`（例如跳过序号或非连续写入），即使 `afterSeq === evictedSeqWatermark` 仍必须返回 `resync_required`。
+- 除每桶 `256` 帧 / `10 分钟` TTL 外，全局上限 `maxBufferedBytes = 32 MiB` 与 `maxBufferedBuckets = 512`，按最旧写入逐出。
+- 每桶维护 `evictedSeqWatermark`（已逐出帧最高 `seq`，初始 `0`）。仅当重连参数 `after_seq > 0` 时才触发补帧判定；`after_seq === 0` 视为 `up_to_date`。
+- **`resync_required` 四类完备条件**（`ringBuffer.ts`）：① 桶不存在或保留窗口为空（`oldest === undefined`）且 `afterSeq > 0`；② `afterSeq > latestSeq`；③ `afterSeq < evictedSeqWatermark`；④ 保留窗口缺口 `afterSeq < oldest - 1`。
+- 其余按 `replay` 补发（`afterSeq === latestSeq` 返回 `up_to_date`）。`afterSeq === evictedSeqWatermark` 仅在无缺口时允许补帧；若 `oldest > afterSeq + 1`，即使相等仍返回 `resync_required`。
 
 ### 2.7 优雅停机排空（WS `1001`）
 - `SIGINT` / `SIGTERM` 或 `relay.close({ drainTimeoutMs })` 触发后立即置 `draining = true`（`GET /health` 返回 `503`，新 Upgrade 与 `POST /egress/wecom` 均以 `503` 拒绝）。
@@ -192,5 +187,25 @@ sequenceDiagram
 
 - **白名单与长度不变量**：`target_id` 在可执行动作下 fail-closed 严禁静默截断；`deep_link_fragment` 硬上限 `320` 字符，支持多宿主机/项目参数（`host` / `project`）并与 PWA 单一权威 `HostProfileBook` 及重名宿主机消歧联动。
 - **飞书**：支持自定义群机器人 Webhook（可选 HMAC 签名）、`FeishuAppNotifier` 互动卡片推送与官方 `pbbp2` 二进制 Protobuf 纯出站长连接（`FeishuLongConnClient`，含乱序分片重组、`< 3s` 首包确认与 Schema 2.0 回调 `open_id -> (deviceId, role)` 白名单 RBAC，未授权用户或 `viewer` 一律 fail-closed 拒绝）。
-- **企业微信（微信插件）**：支持直连或经 `relay` 的 `POST /egress/wecom`（受 `X-Synodx-Relay-Auth` 保护、硬锁定上游 `https://qyapi.weixin.qq.com`）转发脱敏 `textcard` 消息。
-- **WebPush**：Service Worker 仅展示 `NotifySummary` 并在点击后跳转 `deep_link_fragment`（服务端 VAPID 通道规划见 [实施路线](roadmap.md) S6）。
+- **企业微信（微信插件）**：支持直连或经 `relay` 的 `POST /egress/wecom`（受 `X-Synodx-Relay-Auth` 保护、硬锁定上游 `https://qyapi.weixin.qq.com`）转发脱敏 `textcard` 消息；S6 双向回调与出口加固见 §8。
+- **WebPush**：Service Worker 仅展示 `NotifySummary` 并在点击后跳转 `deep_link_fragment`；S6 VAPID 通道与本地桥订阅管理见 §6。
+
+---
+
+## 6. WebPush VAPID 与本地桥订阅管理（S6）
+
+- **端点（E2EE `synodx-rpc/1` 内路由，由 PC Bridge 处理）**：`GET /api/v1/remote/webpush/vapid-key` → `{ enabled, public_key }`；`POST /api/v1/remote/webpush/subscribe`（`{ endpoint, keys: { p256dh, auth } }`）→ `{ ok: true, subscription_id }`；`POST /api/v1/remote/webpush/unsubscribe`（`{ endpoint }`）→ `{ ok: true, removed }`。
+- **密码学**：零依赖实现 RFC 8291（`aes128gcm`）、RFC 8292（ES256 VAPID JWT）与 RFC 8030；`TTL` 与 JWT `exp` 解耦。Push endpoint 强制 HTTPS、禁止凭据，默认拒绝 loopback 与私网目标（解析后固定 IP，禁止重定向）。
+- **载荷与所有权**：载荷仅含 `lockscreen_minimal` 投影的 `NotifySummary` 与规范化 `deep_link_fragment`（`<= 320` 字符）；订阅按 `(deviceId, clientPublicKey, keyEpoch)` 绑定，跨存活设备占用返回原子 `409`，设备吊销按世代围栏撤销清理，上游 `404`/`410` 触发条件清理。
+
+## 7. PWA 离线只读冻结与 7 态审批提交追踪（S6）
+
+- **只读冻结**：以 `(profileGen, connGen, refreshSeq)` 世代令牌判定刷新有效性；断连、宿主机离线、设备吊销、鉴权未就绪或快照过期时冻结全部写操作，直至收到当前世代的新鲜 HTTP `200`。
+- **7 态追踪器**：`ApprovalSubmissionTracker` 严格按 `scope/validity -> non-regression -> transition` 优先级推进（`idle`、`submitting`、`confirmed_success_pending_refresh`、`unknown_outcome_reconciling`、`retry_eligible_same_decision`、`conflict_blocked`、`terminal_blocked`）；仅接受 Bridge 派生的正向 `resolved_help_ids`（`entry.help_id` 且 `entry.status === 'resolved'`）。
+- **Service Worker**：敏感路由（`/api/`、`/ws`、`/synodx-relay/`、`/metrics`、`/health`、`/egress/`、`/callback/`）强制 `no-store`；点击导航仅接受规范化 fragment，并校验 `synodx-sw-nav/1` 消息的 origin 与 controller。
+
+## 8. 企业微信双向回调与受控出口（S6）
+
+- **回调 `/callback/wecom`**：Relay 仅作盲隧道（`GET` challenge + `POST` `template_card_event`，`wecom_callback_req`/`wecom_callback_res` 控制帧），不持有密钥、不解密；准入 fail-closed 返回 `404`/`503`/`405`/`429`/`400`/`413`/`504`。
+- **Bridge 解密与 RBAC**：仅在 PC Bridge 用 `WXBizMsgCrypt`（SHA-1 验签 + AES-256-CBC + 32B PKCS#7）解密；`WECOM_USERID_BINDINGS_JSON` 映射用户，仅 `owner` 放行；`|` 分隔的 `sx1|a|r|host|project|revision|target` 动作码与有界重放去重。
+- **出口 `/egress/wecom`**：硬锁定 `https://qyapi.weixin.qq.com`、`X-Synodx-Relay-Auth` 鉴权与全局限速；有界 LRU `access_token` 缓存，上游 `40014`/`42001` 以相同 `task_id` 重试一次。
