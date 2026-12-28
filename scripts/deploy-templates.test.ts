@@ -1,6 +1,8 @@
+import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { parseEnv } from 'node:util';
 import { describe, expect, it } from 'vitest';
 import { resolveBridgeEnvDefaults } from '../packages/bridge/src/cliCommands.js';
 import { resolveRelayCliConfig } from '../packages/relay/src/cli.js';
@@ -57,9 +59,220 @@ function parseEnvAssignments(content: string): Record<string, string> {
   return result;
 }
 
-// REV-003: assignment-aware secret hygiene across deploy/**.
-// Scans KEY=value and YAML KEY: value assignments for secret/token-bearing keys;
-// only empty values, explicit placeholders, or Compose interpolation are allowed.
+// REV-001: strict XML well-formedness check (no npm deps, no platform assumptions).
+// Rejects `--` inside comments, malformed comments/entities/tags, and unbalanced elements.
+interface XmlNode {
+  name: string;
+  attrs: Record<string, string>;
+  children: XmlNode[];
+  text: string;
+}
+
+function findXmlCommentViolations(xml: string): string[] {
+  const errors: string[] = [];
+  const comments = [...xml.matchAll(/<!--([\s\S]*?)-->/g)];
+  for (const comment of comments) {
+    const body = comment[1]!;
+    if (body.includes('--')) {
+      errors.push(`XML comment contains consecutive double hyphens: ${body.trim()}`);
+    }
+    if (body.endsWith('-')) {
+      errors.push('XML comment must not end with a hyphen');
+    }
+  }
+  const withoutComments = xml.replace(/<!--[\s\S]*?-->/g, '');
+  if (withoutComments.includes('<!--') || withoutComments.includes('-->')) {
+    errors.push('Unterminated or stray XML comment delimiter');
+  }
+  return errors;
+}
+
+function extractXmlComments(xml: string): string[] {
+  return [...xml.matchAll(/<!--([\s\S]*?)-->/g)].map((match) => match[1]!.trim());
+}
+
+function parseStrictXml(xml: string): XmlNode {
+  const errors = findXmlCommentViolations(xml);
+  const root: XmlNode = { name: '#document', attrs: {}, children: [], text: '' };
+  const stack: XmlNode[] = [root];
+  const len = xml.length;
+  let i = 0;
+
+  const appendText = (raw: string): void => {
+    const knownEntity = /&(?:amp|lt|gt|quot|apos|#[0-9]+|#x[0-9a-fA-F]+);/g;
+    if (raw.replace(knownEntity, '').includes('&')) {
+      errors.push(`Invalid or unescaped ampersand in XML text: ${raw.trim()}`);
+    }
+    if (raw.includes(']]>')) {
+      errors.push('CDATA end delimiter is forbidden in XML text');
+    }
+    stack[stack.length - 1]!.text += raw;
+  };
+
+  while (i < len) {
+    const lt = xml.indexOf('<', i);
+    if (lt === -1) {
+      appendText(xml.slice(i));
+      break;
+    }
+    if (lt > i) appendText(xml.slice(i, lt));
+
+    if (xml.startsWith('<!--', lt)) {
+      const end = xml.indexOf('-->', lt + 4);
+      if (end === -1) {
+        errors.push('Unterminated XML comment');
+        break;
+      }
+      i = end + 3;
+      continue;
+    }
+    if (xml.startsWith('<?', lt)) {
+      const end = xml.indexOf('?>', lt + 2);
+      if (end === -1) {
+        errors.push('Unterminated XML processing instruction');
+        break;
+      }
+      i = end + 2;
+      continue;
+    }
+    if (xml.startsWith('<!DOCTYPE', lt)) {
+      let j = lt + 9;
+      let quote = '';
+      while (j < len) {
+        const c = xml[j]!;
+        if (quote) {
+          if (c === quote) quote = '';
+        } else if (c === '"' || c === "'") quote = c;
+        else if (c === '>') break;
+        j++;
+      }
+      if (j >= len) {
+        errors.push('Unterminated XML DOCTYPE');
+        break;
+      }
+      i = j + 1;
+      continue;
+    }
+    if (xml.startsWith('</', lt)) {
+      const end = xml.indexOf('>', lt + 2);
+      if (end === -1) {
+        errors.push('Unterminated XML end tag');
+        break;
+      }
+      const name = xml.slice(lt + 2, end).trim();
+      const current = stack[stack.length - 1]!;
+      if (current.name !== name) {
+        errors.push(`Mismatched end tag </${name}> for <${current.name}>`);
+        break;
+      }
+      stack.pop();
+      i = end + 1;
+      continue;
+    }
+    const startTag =
+      /^<([A-Za-z_][\w.:-]*)((?:\s+[A-Za-z_][\w.:-]*\s*=\s*(?:"[^"]*"|'[^']*'))*)\s*(\/?)>/.exec(
+        xml.slice(lt),
+      );
+    if (!startTag) {
+      errors.push(`Malformed XML start tag near: ${xml.slice(lt, lt + 60)}`);
+      break;
+    }
+    const [, name, attrText, selfClose] = startTag;
+    const attrs: Record<string, string> = {};
+    for (const attr of attrText!.matchAll(/([A-Za-z_][\w.:-]*)\s*=\s*"([^"]*)"/g)) {
+      attrs[attr[1]!] = attr[2]!;
+    }
+    const node: XmlNode = { name: name!, attrs, children: [], text: '' };
+    stack[stack.length - 1]!.children.push(node);
+    if (!selfClose) stack.push(node);
+    i = lt + startTag[0].length;
+  }
+
+  if (stack.length !== 1) {
+    errors.push(`Unclosed XML tags: ${stack.slice(1).map((node) => node.name).join(', ')}`);
+  }
+  if (errors.length > 0) throw new Error(errors.join('; '));
+  return root.children[0]!;
+}
+
+// Validates the plist's structural contract: <plist> -> <dict> of <key>/value pairs.
+function parsePlistRoot(xml: string): XmlNode {
+  const root = parseStrictXml(xml);
+  if (root.name !== 'plist' || root.attrs.version !== '1.0') {
+    throw new Error('Expected <plist version="1.0"> root element');
+  }
+  const allowedValueTags = new Set([
+    'string',
+    'array',
+    'dict',
+    'true',
+    'false',
+    'integer',
+    'real',
+    'date',
+    'data',
+  ]);
+  if (root.children.length !== 1 || root.children[0]!.name !== 'dict') {
+    throw new Error('Expected a single top-level <dict> in <plist>');
+  }
+  const dict = root.children[0]!;
+  if (dict.children.length % 2 !== 0) {
+    throw new Error('Odd number of children in top-level <dict>');
+  }
+  for (let i = 0; i < dict.children.length; i += 2) {
+    if (dict.children[i]!.name !== 'key') {
+      throw new Error(`Expected <key> at top-level dict position ${i}`);
+    }
+    if (!allowedValueTags.has(dict.children[i + 1]!.name)) {
+      throw new Error(`Unexpected plist value tag: ${dict.children[i + 1]!.name}`);
+    }
+  }
+  return dict;
+}
+
+function plistDictEntryKeys(plist: string, dictKey: string): string[] {
+  const topDict = parsePlistRoot(plist);
+  let innerDict: XmlNode | undefined;
+  for (let i = 0; i < topDict.children.length; i += 2) {
+    if (topDict.children[i]!.text.trim() === dictKey) innerDict = topDict.children[i + 1];
+  }
+  if (!innerDict || innerDict.name !== 'dict') return [];
+  if (innerDict.children.length % 2 !== 0) {
+    throw new Error(`Odd number of children in <dict> for key ${dictKey}`);
+  }
+  const keys: string[] = [];
+  for (let i = 0; i < innerDict.children.length; i += 2) {
+    if (innerDict.children[i]!.name !== 'key') {
+      throw new Error(`Expected <key> inside ${dictKey} <dict>`);
+    }
+    keys.push(innerDict.children[i]!.text.trim());
+  }
+  return keys;
+}
+
+// REV-004: mirrors the util.parseEnv validation embedded in install-bridge-task.ps1.example.
+function findEnvValidationErrors(content: string): string[] {
+  const env = parseEnv(content);
+  return ['RELAY_HOST_SECRET', 'RELAY_WS_URL'].filter((key) => {
+    const val = String(env[key] ?? '').trim();
+    return !val || /(replace-with-|changeme|your-|<.*>|example)/i.test(val);
+  });
+}
+
+// Only empty values, explicit placeholders, or non-fallback Compose interpolation
+// may appear for secret/token-bearing keys.
+function isAllowedSecretValue(value: string): boolean {
+  if (value === '') return true;
+  if (/^(?:replace-with-|example|changeme|your-|<[^>]*>)/i.test(value)) return true;
+  // REV-005: allow only ${VAR} or ${VAR:?required message}; reject default-value
+  // fallbacks such as ${VAR:-literal_secret} and ${VAR-literal_secret}.
+  if (/^\$\{[A-Za-z_][A-Za-z0-9_]*(?::\?.+)?\}$/.test(value)) return true;
+  return false;
+}
+
+// REV-003 / REV-005: assignment-aware secret hygiene across deploy/**.
+// Scans KEY=value, YAML KEY: value, and plist <key>/<string> pairs for
+// secret/token-bearing keys.
 function findSecretHygieneViolations(content: string): string[] {
   const violations: string[] = [];
   const withoutXmlComments = content.replace(/<!--[\s\S]*?-->/g, '');
@@ -77,10 +290,18 @@ function findSecretHygieneViolations(content: string): string[] {
       value = value.slice(1, -1).trim();
     }
     value = value.replace(/\s+#.*$/, '').trim();
-    if (value === '') continue;
-    if (/^(?:replace-with-|example|changeme|your-|<[^>]*>)/i.test(value)) continue;
-    if (/^\$\{[^}]*\}$/.test(value)) continue;
-    violations.push(line.trim());
+    if (!isAllowedSecretValue(value)) violations.push(line.trim());
+  }
+  // REV-005: plist <key>SECRET_NAME</key>\s*<string>VALUE</string> pairs.
+  for (const pair of withoutXmlComments.matchAll(
+    /<key>\s*([A-Za-z_][A-Za-z0-9_]*)\s*<\/key>\s*<string>([\s\S]*?)<\/string>/g,
+  )) {
+    const key = pair[1]!;
+    if (!/_(SECRET|TOKEN)\b/i.test(key)) continue;
+    const value = pair[2]!.trim();
+    if (!isAllowedSecretValue(value)) {
+      violations.push(`<key>${key}</key><string>${value}</string>`);
+    }
   }
   return violations;
 }
@@ -344,6 +565,8 @@ describe('AC-S5-03 deploy templates', () => {
       expect(ps1).toContain('RELAY_WS_URL');
       expect(ps1).toContain('--env-file=');
       expect(ps1).toContain('--state-dir');
+      expect(ps1).toContain('util.parseEnv');
+      expect(ps1).toMatch(/\$NodeExe\s+-e\s+\$nodeValidateScript/);
       expect(ps1).not.toMatch(/SetEnvironmentVariable|\[Environment\]::SetEnvironmentVariable/i);
       expect(findSecretHygieneViolations(ps1)).toEqual([]);
     });
@@ -400,6 +623,143 @@ describe('AC-S5-03 deploy templates', () => {
       expect(hasPublishedComposePorts(inline)).toBe(true);
       expect(hasPublishedComposePorts('# ports: ["8790:8790"]\n#   - "8790:8790"')).toBe(false);
       expect(hasPublishedComposePorts(read(COMPOSE_FILE))).toBe(false);
+    });
+  });
+
+  describe('6. REVIEW-1 R3 final audit remediation', () => {
+    const plist = read(LAUNCHD_FILE);
+    const ps1 = read(WINDOWS_FILE);
+
+    it('REV-001: plist is standards-compliant XML with zero double hyphens inside comments', () => {
+      expect(findXmlCommentViolations(plist)).toEqual([]);
+      expect(() => parseStrictXml(plist)).not.toThrow();
+      // Structural <plist>/<dict>/<key>/<value> validation.
+      const dict = parsePlistRoot(plist);
+      const keys: string[] = [];
+      for (let i = 0; i < dict.children.length; i += 2) {
+        keys.push(dict.children[i]!.text.trim());
+      }
+      expect(keys).toContain('ProgramArguments');
+      expect(keys).toContain('EnvironmentVariables');
+      expect(keys).toContain('KeepAlive');
+      // The env-file flag lives ONLY inside <array><string>, never inside a comment.
+      expect(extractXmlComments(plist).join('\n')).not.toContain('--');
+      expect(plist).toContain('<string>--env-file=/etc/synodx/bridge.env</string>');
+    });
+
+    it('REV-001: strict XML checker rejects `--` in comments and malformed structures (negative fixtures)', () => {
+      expect(findXmlCommentViolations('<!-- --env-file --><plist/>')).toHaveLength(1);
+      expect(() => parseStrictXml('<!-- --env-file --><plist/>')).toThrow(/double hyphens/);
+      expect(findXmlCommentViolations(read(LAUNCHD_FILE).replace('env-file flag', '--env-file flag')))
+        .toHaveLength(1);
+      expect(() => parseStrictXml('<plist><dict><key>A</key></dict>')).toThrow();
+      expect(() => parseStrictXml('<plist><dict><key>A</key><string>x</string></wrong></plist>'))
+        .toThrow(/Mismatched end tag/);
+      expect(() => parseStrictXml('<plist version="1.0"><dict><key>A</key><string>a & b</string></dict></plist>'))
+        .toThrow(/ampersand/);
+      // Optional cross-check against Python stdlib's strict XML parser when available.
+      const py = spawnSync('python', ['-c', 'import sys, xml.etree.ElementTree as ET; ET.fromstring(sys.stdin.read())'], {
+        input: plist,
+        encoding: 'utf8',
+      });
+      if (py.error === undefined && py.status === 0) {
+        expect(() => parseStrictXml(plist)).not.toThrow();
+      }
+      const badPy = spawnSync('python', ['-c', 'import sys, xml.etree.ElementTree as ET; ET.fromstring(sys.stdin.read())'], {
+        input: plist.replace('env-file flag', '--env-file flag'),
+        encoding: 'utf8',
+      });
+      if (badPy.error === undefined) {
+        expect(badPy.status).not.toBe(0);
+      }
+    });
+
+    it('REV-002: env file permissions prescribe LaunchAgent account ownership, never root-only 600', () => {
+      const comments = extractXmlComments(plist).join('\n');
+      expect(comments).toMatch(/LaunchAgent/i);
+      expect(comments).toMatch(/chmod 600/);
+      expect(comments).toMatch(/owned by the LaunchAgent user account/i);
+      expect(comments).not.toMatch(/owned by root|root-only/i);
+    });
+
+    it('REV-003: EnvironmentVariables contains only BRIDGE_STATE_DIR, never shadowing --env-file values', () => {
+      expect(plistDictEntryKeys(plist, 'EnvironmentVariables')).toEqual(['BRIDGE_STATE_DIR']);
+      for (const key of ['RELAY_WS_URL', 'PWA_BASE_URL', 'RELAY_HOST_SECRET']) {
+        expect(plistDictEntryKeys(plist, 'EnvironmentVariables')).not.toContain(key);
+      }
+      expect(extractXmlComments(plist).join(' ').replace(/\s+/g, ' ')).toMatch(
+        /all secrets and endpoints come from the env file/i,
+      );
+    });
+
+    it('REV-004: Windows installer delegates $EnvFile validation to util.parseEnv via $NodeExe', () => {
+      expect(ps1).toContain('require(\'node:util\')');
+      expect(ps1).toContain('parseEnv');
+      expect(ps1).toContain('util.parseEnv');
+      expect(ps1).toContain('fs.readFileSync');
+      expect(ps1).toMatch(/\$NodeExe\s+-e\s+\$nodeValidateScript\s+\$EnvFile/);
+      expect(ps1).toContain('$LASTEXITCODE');
+      expect(ps1).not.toContain('$envValues');
+      expect(ps1).not.toMatch(/SetEnvironmentVariable|\[Environment\]::SetEnvironmentVariable/i);
+      expect(ps1).toContain('--env-file=');
+      expect(ps1).toContain('--state-dir');
+      expect(ps1).not.toMatch(/[A-Za-z]:\\Users\\/i);
+    });
+
+    it('REV-004: util.parseEnv validation rejects pending/quoted-empty/placeholder secrets (negative fixtures)', () => {
+      expect(findEnvValidationErrors('RELAY_HOST_SECRET= # pending\nRELAY_WS_URL=wss://relay.synodx.internal/ws'))
+        .toEqual(['RELAY_HOST_SECRET']);
+      expect(findEnvValidationErrors('RELAY_HOST_SECRET=""\nRELAY_WS_URL=wss://relay.synodx.internal/ws'))
+        .toEqual(['RELAY_HOST_SECRET']);
+      expect(findEnvValidationErrors("RELAY_HOST_SECRET=''\nRELAY_WS_URL=wss://relay.synodx.internal/ws"))
+        .toEqual(['RELAY_HOST_SECRET']);
+      expect(findEnvValidationErrors('RELAY_HOST_SECRET=replace-with-strong-random-host-secret\nRELAY_WS_URL=wss://your-domain.example.com/ws'))
+        .toEqual(['RELAY_HOST_SECRET', 'RELAY_WS_URL']);
+      expect(findEnvValidationErrors('')).toEqual(['RELAY_HOST_SECRET', 'RELAY_WS_URL']);
+      // Valid non-placeholder env file passes.
+      expect(
+        findEnvValidationErrors(
+          [
+            '# bridge env',
+            'RELAY_HOST_SECRET=a1b2c3d4e5f60718293a4b5c6d7e8f90',
+            'RELAY_WS_URL=wss://relay.synodx.internal/synodx-relay/ws',
+          ].join('\n'),
+        ),
+      ).toEqual([]);
+    });
+
+    it('REV-005: rejects secret literals in plist <key>/<string> pairs and Compose default fallbacks', () => {
+      const plistFixture = [
+        '<?xml version="1.0" encoding="UTF-8"?>',
+        '<plist version="1.0"><dict>',
+        '  <key>RELAY_HOST_SECRET</key>',
+        '  <string>a1b2c3d4e5f60718293a4b5c6d7e8f90</string>',
+        '</dict></plist>',
+      ].join('\n');
+      expect(findSecretHygieneViolations(plistFixture)).toEqual([
+        '<key>RELAY_HOST_SECRET</key><string>a1b2c3d4e5f60718293a4b5c6d7e8f90</string>',
+      ]);
+      expect(
+        findSecretHygieneViolations(
+          'RELAY_HOST_SECRET: ${RELAY_HOST_SECRET:-a1b2c3d4e5f60718293a4b5c6d7e8f90}',
+        ),
+      ).toEqual(['RELAY_HOST_SECRET: ${RELAY_HOST_SECRET:-a1b2c3d4e5f60718293a4b5c6d7e8f90}']);
+      expect(
+        findSecretHygieneViolations(
+          'RELAY_HOST_SECRET: ${RELAY_HOST_SECRET-a1b2c3d4e5f60718293a4b5c6d7e8f90}',
+        ),
+      ).toEqual(['RELAY_HOST_SECRET: ${RELAY_HOST_SECRET-a1b2c3d4e5f60718293a4b5c6d7e8f90}']);
+      // Safe forms remain allowed: empty, placeholders, ${VAR}, ${VAR:?required message}.
+      expect(
+        findSecretHygieneViolations(
+          [
+            '<key>RELAY_HOST_SECRET</key><string></string>',
+            '<key>RELAY_HOST_SECRET</key><string>replace-with-strong-random-host-secret</string>',
+            'RELAY_HOST_SECRET: ${RELAY_HOST_SECRET}',
+            'RELAY_HOST_SECRET: ${RELAY_HOST_SECRET:?RELAY_HOST_SECRET is required}',
+          ].join('\n'),
+        ),
+      ).toEqual([]);
     });
   });
 });

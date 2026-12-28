@@ -20,28 +20,28 @@ if (-not (Test-Path -LiteralPath $StateDir)) {
 }
 
 # Fail closed if the access-controlled env file is missing or still holds placeholders.
-# Parse non-comment KEY=VALUE lines in memory ONLY to validate mandatory startup
-# configuration; never persist credentials into machine-wide or user-wide env vars.
+# Validate with Node 24's built-in util.parseEnv via $NodeExe: the exact same parser
+# used by --env-file at task runtime, in memory ONLY. Never persist credentials
+# into machine-wide or user-wide env vars.
 if (-not (Test-Path -LiteralPath $EnvFile)) {
   throw "Env file not found: $EnvFile"
 }
-$envValues = @{}
-foreach ($line in Get-Content -LiteralPath $EnvFile) {
-  if ($line -match '^\s*#') { continue }
-  if ($line -match '^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*?)\s*$') {
-    $key = $Matches[1]
-    $val = $Matches[2]
-    if ($val -match '^"(.*)"$' -or $val -match "^'(.*)'$") {
-      $val = $Matches[1]
-    }
-    $envValues[$key] = $val
+$nodeValidateScript = @'
+const fs = require('node:fs');
+const { parseEnv } = require('node:util');
+const envFile = process.argv[1];
+const env = parseEnv(fs.readFileSync(envFile, 'utf8'));
+for (const key of ['RELAY_HOST_SECRET', 'RELAY_WS_URL']) {
+  const val = String(env[key] ?? '').trim();
+  if (!val || /(replace-with-|changeme|your-|<.*>|example)/i.test(val)) {
+    console.error(`Mandatory ${key} is missing or still a placeholder in ${envFile}`);
+    process.exit(1);
   }
 }
-foreach ($requiredKey in @('RELAY_HOST_SECRET', 'RELAY_WS_URL')) {
-  $val = if ($envValues.ContainsKey($requiredKey)) { [string]$envValues[$requiredKey] } else { '' }
-  if ([string]::IsNullOrWhiteSpace($val) -or $val -match '(?i)(replace-with-|changeme|your-|<.*>|example)') {
-    throw "Mandatory $requiredKey is missing or still a placeholder in $EnvFile"
-  }
+'@
+& $NodeExe -e $nodeValidateScript $EnvFile
+if ($LASTEXITCODE -ne 0) {
+  throw "Env file validation failed for $EnvFile (use util.parseEnv-compatible KEY=VALUE syntax)"
 }
 
 # Node 24 --env-file loads $EnvFile into the task process at execution time only.

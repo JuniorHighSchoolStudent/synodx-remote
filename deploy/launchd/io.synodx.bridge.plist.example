@@ -5,9 +5,11 @@
   <key>Label</key>
   <string>io.synodx.bridge</string>
   <!--
-    /etc/synodx/bridge.env (chmod 600, owned by root) must supply mandatory
-    RELAY_HOST_SECRET and other bridge env vars at launch time via Node 24's
-    --env-file flag; never embed secrets inside this plist.
+    /etc/synodx/bridge.env must be owned by the LaunchAgent user account and
+    readable only by that account (chown to the LaunchAgent user; chmod 600
+    /etc/synodx/bridge.env). Node 24 loads it via the env-file flag in
+    ProgramArguments at launch time; all secrets and endpoints come from the
+    env file, so never embed them in this plist.
   -->
   <key>ProgramArguments</key>
   <array>
@@ -22,14 +24,6 @@
   <dict>
     <key>BRIDGE_STATE_DIR</key>
     <string>/usr/local/var/synodx-bridge</string>
-    <key>SYNODX_HOST_ID</key>
-    <string>pc-home</string>
-    <key>SYNODX_LOCAL_URL</key>
-    <string>http://127.0.0.1:8765</string>
-    <key>RELAY_WS_URL</key>
-    <string>wss://your-domain.example.com/synodx-relay/ws</string>
-    <key>PWA_BASE_URL</key>
-    <string>https://your-domain.example.com/synodx</string>
   </dict>
   <key>RunAtLoad</key>
   <true/>
