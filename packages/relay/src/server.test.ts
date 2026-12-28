@@ -1381,4 +1381,186 @@ describe('deterministic graceful shutdown', () => {
     expect(peer.closeFrameCodes).toEqual([1001]);
     expect(relay.wss.clients.size).toBe(0);
   });
+
+  it('lets in-flight WeCom egress finish during the grace period with no premature abort', async () => {
+    let firstFetchStarted!: () => void;
+    const firstFetchStartedPromise = new Promise<void>((resolve) => { firstFetchStarted = resolve; });
+    const seenAborted: boolean[] = [];
+    const fetchFn = ((input: string | URL | Request, init?: RequestInit) => {
+      seenAborted.push(init?.signal?.aborted === true);
+      const body = String(input).includes('gettoken')
+        ? JSON.stringify({ errcode: 0, access_token: 'tok' })
+        : JSON.stringify({ errcode: 0, errmsg: 'ok' });
+      if (String(input).includes('gettoken')) firstFetchStarted();
+      return new Promise<Response>((resolve) => {
+        setTimeout(() => resolve(new Response(body, { status: 200 })), 40);
+      });
+    }) as typeof fetch;
+
+    relay = createBlindRelayServer({
+      hostSecret: HOST_SECRET,
+      ticketSecret: TICKET_SECRET,
+      enableWeComEgress: true,
+      fetchFn,
+    });
+    const bound = await relay.listen(0, '127.0.0.1');
+    const egressPromise = fetch(`${bound.httpUrl}/egress/wecom`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Synodx-Relay-Auth': `Bearer ${HOST_SECRET}` },
+      body: JSON.stringify({
+        corp_id: 'ww1', corp_secret: 'sec1', agent_id: 1, to_user: 'u1',
+        url: 'https://example.com/x',
+        summary: { severity: 'info', project_id: 'p', title: 't', summary: 's' },
+      }),
+    });
+    await firstFetchStartedPromise;
+    const started = Date.now();
+    const closePromise = relay.close({ drainTimeoutMs: 300 });
+    const egressRes = await egressPromise;
+    await closePromise;
+    expect(Date.now() - started).toBeLessThan(250);
+    expect(egressRes.status).toBe(200);
+    expect(await egressRes.json()).toEqual({ ok: true });
+    expect(seenAborted).toEqual([false, false]);
+    expect(relay.metrics().counters.wecom_egress_ok).toBe(1);
+    expect(relay.metrics().counters.wecom_egress_err).toBe(0);
+  });
+
+  it('aborts a stalled WeCom fetch only after the grace period with 503 relay_draining', async () => {
+    let fetchStarted!: () => void;
+    const fetchStartedPromise = new Promise<void>((resolve) => { fetchStarted = resolve; });
+    let seenSignal: AbortSignal | undefined;
+    const fetchFn = ((_input: string | URL | Request, init?: RequestInit) => {
+      seenSignal = init?.signal;
+      fetchStarted();
+      return new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => reject(new Error('aborted_by_shutdown')), { once: true });
+      });
+    }) as typeof fetch;
+
+    relay = createBlindRelayServer({
+      hostSecret: HOST_SECRET,
+      ticketSecret: TICKET_SECRET,
+      enableWeComEgress: true,
+      fetchFn,
+      drainTimeoutMs: 3000,
+    });
+    const bound = await relay.listen(0, '127.0.0.1');
+    const egressPromise = fetch(`${bound.httpUrl}/egress/wecom`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Synodx-Relay-Auth': `Bearer ${HOST_SECRET}` },
+      body: JSON.stringify({
+        corp_id: 'ww1', corp_secret: 'sec1', agent_id: 1, to_user: 'u1',
+        url: 'https://example.com/x',
+        summary: { severity: 'info', project_id: 'p', title: 't', summary: 's' },
+      }),
+    });
+    await fetchStartedPromise;
+    const started = Date.now();
+    const closePromise = relay.close({ drainTimeoutMs: 120 });
+    expect(seenSignal?.aborted).toBe(false);
+    const egressRes = await egressPromise;
+    await closePromise;
+    const elapsed = Date.now() - started;
+    expect(elapsed).toBeGreaterThanOrEqual(60);
+    expect(elapsed).toBeLessThan(400);
+    expect(seenSignal?.aborted).toBe(true);
+    expect(egressRes.status).toBe(503);
+    expect(await egressRes.json()).toEqual({ ok: false, error: 'relay_draining' });
+    expect(relay.metrics().counters.wecom_egress_err).toBe(1);
+  });
+
+  it('admits zero connections when shutdown starts inside the handleUpgrade callback', async () => {
+    relay = createBlindRelayServer({ hostSecret: HOST_SECRET, ticketSecret: TICKET_SECRET });
+    const bound = await relay.listen(0, '127.0.0.1');
+    const orig = relay.wss.handleUpgrade.bind(relay.wss);
+    let callbackHits = 0;
+    let connectionEvents = 0;
+    let closePromise: Promise<void> | null = null;
+    let closeStarted = 0;
+    let callbackReached!: () => void;
+    const callbackReachedPromise = new Promise<void>((resolve) => { callbackReached = resolve; });
+    relay.wss.on('connection', () => { connectionEvents += 1; });
+    relay.wss.handleUpgrade = ((req, socket, head, cb) => {
+      orig(req, socket, head, (ws, upgradeReq) => {
+        callbackHits += 1;
+        closeStarted = Date.now();
+        closePromise = relay!.close({ drainTimeoutMs: 100 });
+        callbackReached();
+        cb(ws, upgradeReq);
+      });
+    }) as typeof relay.wss.handleUpgrade;
+
+    const pending = await startRawUpgrade(bound.port, '/ws?role=host&host_id=h1', {
+      'X-Synodx-Relay-Auth': `Bearer ${HOST_SECRET}`,
+    });
+    openSockets.push(pending.socket);
+    await callbackReachedPromise;
+    await closePromise;
+    expect(Date.now() - closeStarted).toBeLessThan(500);
+    expect(callbackHits).toBe(1);
+    expect(connectionEvents).toBe(0);
+    expect(relay.stats().onlineHosts).toBe(0);
+    expect(relay.stats().onlineClients).toBe(0);
+    expect(relay.wss.clients.size).toBe(0);
+  });
+
+  it('drains an incomplete WeCom egress body with 503 relay_draining and zero fetches', async () => {
+    let fetchCalls = 0;
+    const fetchFn = (async () => {
+      fetchCalls += 1;
+      return new Response(JSON.stringify({ errcode: 0, access_token: 'tok' }), { status: 200 });
+    }) as typeof fetch;
+    relay = createBlindRelayServer({
+      hostSecret: HOST_SECRET,
+      ticketSecret: TICKET_SECRET,
+      enableWeComEgress: true,
+      fetchFn,
+    });
+    const bound = await relay.listen(0, '127.0.0.1');
+    let partialBodyReceived!: () => void;
+    const partialBodyPromise = new Promise<void>((resolve) => { partialBodyReceived = resolve; });
+    relay.server.prependListener('request', (req) => {
+      if (req.method === 'POST' && req.url === '/egress/wecom') {
+        req.once('data', () => partialBodyReceived());
+      }
+    });
+    let rawResponse = '';
+    let socketClosed!: () => void;
+    const socketClosedPromise = new Promise<void>((resolve) => { socketClosed = resolve; });
+    const socket = net.createConnection({ host: '127.0.0.1', port: bound.port }, () => {
+      socket.write([
+        'POST /egress/wecom HTTP/1.1',
+        `Host: 127.0.0.1:${bound.port}`,
+        `X-Synodx-Relay-Auth: Bearer ${HOST_SECRET}`,
+        'Content-Type: application/json',
+        'Content-Length: 512',
+        'Connection: close',
+        '',
+        '{"corp_id":"ww1"',
+      ].join('\r\n'));
+    });
+    openSockets.push(socket);
+    socket.setEncoding('utf8');
+    socket.on('data', (chunk: string) => { rawResponse += chunk; });
+    socket.on('close', () => socketClosed());
+    await partialBodyPromise;
+    expect(rawResponse).toBe('');
+    const started = Date.now();
+    const closePromise = relay.close({ drainTimeoutMs: 120 });
+    await new Promise((r) => setTimeout(r, 30));
+    expect(rawResponse).toBe('');
+    await closePromise;
+    await Promise.race([
+      socketClosedPromise,
+      new Promise<never>((_, reject) => setTimeout(() => reject(new Error('socket_not_closed')), 500)),
+    ]);
+    const elapsed = Date.now() - started;
+    expect(elapsed).toBeGreaterThanOrEqual(60);
+    expect(elapsed).toBeLessThan(500);
+    expect(rawResponse).toContain('503 Service Unavailable');
+    expect(rawResponse).toContain('relay_draining');
+    expect(fetchCalls).toBe(0);
+    expect(relay.metrics().counters.wecom_egress_err).toBe(1);
+  });
 });
