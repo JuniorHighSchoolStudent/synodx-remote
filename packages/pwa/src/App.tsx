@@ -5005,6 +5005,20 @@ async function reconcileS7RestrictedProjects(
   }
 }
 
+function beginRestrictedReconcileLatch(core: S7CoreRefs, allowed: string[] | null): number {
+  const gen = core.projectReconcileGenRef.current.advance();
+  if (allowed !== null) {
+    core.setEffectiveVisibleProjects([]);
+    core.setEmptyIntersection(false);
+    core.setProjectsReconciling(true);
+  } else {
+    core.setProjectsReconciling(false);
+    core.setEmptyIntersection(false);
+    core.setPendingManualProjectSwitch(false);
+  }
+  return gen;
+}
+
 async function runSingleFlightRemoteSession(
   env: S7BridgeEnv,
   transport: RemoteTransport,
@@ -5019,21 +5033,22 @@ async function runSingleFlightRemoteSession(
   try {
     res = await transport.request<unknown>('GET', REMOTE_SESSION_PATH);
   } catch {
+    if (guardHandlers.guard.generationRef.current.isCurrent(gen)) core.setProjectsReconciling(false);
     return;
   }
   if (!guardHandlers.guard.generationRef.current.isCurrent(gen)) return;
   if (res.status === 404) {
+    beginRestrictedReconcileLatch(core, null);
     core.setTicketRenewalEnabled(false);
     core.setSessionRole(null);
     core.setAllowedProjects(null);
-    core.setProjectsReconciling(false);
     core.setEffectiveVisibleProjects([]);
-    core.setEmptyIntersection(false);
-    core.setPendingManualProjectSwitch(false);
     triggerFeed();
     return;
   }
   if (res.status === 403) {
+    core.projectReconcileGenRef.current.advance();
+    core.setProjectsReconciling(false);
     recordNonTerminal({
       kind: extract403ErrorCode(res.body) === 'project_scope_forbidden' ? 'project_forbidden' : 'role_downgraded',
       projectId: local.activeProjectIdRef.current,
@@ -5044,13 +5059,15 @@ async function runSingleFlightRemoteSession(
   }
   const info = res.status === 200 ? parseRemoteSessionInfo(res.body) : null;
   if (!info) {
+    core.projectReconcileGenRef.current.advance();
+    core.setProjectsReconciling(false);
     triggerFeed();
     return;
   }
   if (core.accessRevisionRef.current !== null && info.access_revision < core.accessRevisionRef.current) {
     return;
   }
-  const capturedSessionReconcileGen = core.projectReconcileGenRef.current.advance();
+  const capturedSessionReconcileGen = beginRestrictedReconcileLatch(core, info.allowed_projects);
   core.accessRevisionRef.current = info.access_revision;
   core.setSessionRole(info.role);
   core.setAllowedProjects(info.allowed_projects);
@@ -5061,9 +5078,14 @@ async function runSingleFlightRemoteSession(
     { role: info.role, allowedProjects: info.allowed_projects, accessRevision: info.access_revision },
     fenceKey,
   );
+  if (!guardHandlers.guard.generationRef.current.isCurrent(gen)) {
+    if (core.projectReconcileGenRef.current.isCurrent(capturedSessionReconcileGen)) {
+      core.setProjectsReconciling(false);
+    }
+    return;
+  }
   if (
-    !guardHandlers.guard.generationRef.current.isCurrent(gen)
-    || !core.projectReconcileGenRef.current.isCurrent(capturedSessionReconcileGen)
+    !core.projectReconcileGenRef.current.isCurrent(capturedSessionReconcileGen)
     || (core.accessRevisionRef.current !== null && info.access_revision < core.accessRevisionRef.current)
   ) {
     return;
@@ -5113,14 +5135,7 @@ async function handleS7AccessUpdated(
   if (core.accessRevisionRef.current !== null && payload.access_revision < core.accessRevisionRef.current) {
     return;
   }
-  const capturedAccessReconcileGen = core.projectReconcileGenRef.current.advance();
-  if (payload.allowed_projects !== null) {
-    core.setEffectiveVisibleProjects([]);
-    core.setEmptyIntersection(false);
-    core.setProjectsReconciling(true);
-  } else {
-    core.setProjectsReconciling(false);
-  }
+  const capturedAccessReconcileGen = beginRestrictedReconcileLatch(core, payload.allowed_projects);
   const prevRole = core.sessionRoleRef.current;
   core.accessRevisionRef.current = payload.access_revision;
   const downgradedToViewer = payload.role === 'viewer' && prevRole !== 'viewer';
@@ -5345,7 +5360,6 @@ function handleExternalNonTerminalFence(
     );
     core.setEffectiveVisibleProjects(pruned);
   } else {
-    core.setEffectiveVisibleProjects([]);
     core.setEmptyIntersection(false);
     core.setPendingManualProjectSwitch(false);
   }
@@ -5384,6 +5398,10 @@ function handleExternalNonTerminalFence(
       actions.applyNonTerminalFence,
     );
     return;
+  }
+  if (nextAllowed !== null && core.effectiveVisibleProjectsRef.current.length === 0) {
+    core.setEmptyIntersection(true);
+    core.setPendingManualProjectSwitch(false);
   }
   core.setProjectsReconciling(false);
 }

@@ -13406,6 +13406,8 @@ describe('S7 Wave 2C (WP-S7-4): tabLeadership, accessFence, ticketRenewal, conti
           expect(env.findButtons('proj-a')).toHaveLength(0);
           expect(findOptionValues(env.container)).not.toContain('proj-a');
           expect(findFirstAttr(env.container, 'data-projects-reconciling')).toBeNull();
+          expect(findFirstAttr(env.container, 'data-empty-intersection')).toBe('true');
+          expect(env.findButtons('重新拉取项目列表').length).toBeGreaterThan(0);
         } finally {
           peerFence.dispose();
           await env.dispose();
@@ -13476,6 +13478,234 @@ describe('S7 Wave 2C (WP-S7-4): tabLeadership, accessFence, ticketRenewal, conti
           expect(findOptionValues(env.container)).toEqual(['proj-a']);
           expect(findFirstAttr(env.container, 'data-session-role')).toBe('viewer');
         } finally {
+          peerFence.dispose();
+          await env.dispose();
+        }
+      });
+
+      it('R7-01: reconnect /remote/session narrowing to [A] marks projectsReconciling before fence await so peer viewer [A] fence still runs /projects and renders empty-intersection recovery', async () => {
+        const { storage, profile } = await seedS7Storage();
+        const hub = createMockBroadcastHub();
+        const peerFence = createAccessFenceCoordinator({ storage, locks: null, broadcastChannelFactory: hub });
+        const reconnectFenceEntered = deferred<void>();
+        const reconnectFenceRelease = deferred<void>();
+        let holdNextFenceLock = false;
+        const baseLocks = createSerialLockManager();
+        const gatedLocks: LockManagerLike = {
+          request<T>(name: string, callback: () => Promise<T>): Promise<T> {
+            if (name === ACCESS_FENCE_LOCK_NAME && holdNextFenceLock) {
+              holdNextFenceLock = false;
+              return baseLocks.request(name, async () => {
+                reconnectFenceEntered.resolve();
+                await reconnectFenceRelease.promise;
+                return callback();
+              });
+            }
+            return baseLocks.request(name, callback);
+          },
+        };
+
+        let sessionAllowed = ['proj-a', 'proj-b'];
+        let sessionRev = 1;
+        let coreProjects = ['proj-a', 'proj-b'];
+        let projectsFetches = 0;
+        const mock = createS7RemoteTransport(async (method, path, init) => {
+          if (method === 'GET' && path === REMOTE_SESSION_PATH) {
+            return {
+              status: 200,
+              body: {
+                ok: true, host_id: 'host-s7', device_id: 'dev-s7', role: 'operator',
+                allowed_projects: sessionAllowed, key_epoch: 1, host_key_epoch: 1,
+                access_revision: sessionRev, ticket_renewal_enabled: false,
+              } satisfies RemoteSessionInfoResponse,
+            };
+          }
+          if (method === 'GET' && path === '/api/v1/projects') {
+            projectsFetches += 1;
+            return {
+              status: 200,
+              body: {
+                ok: true, schema: 'synodx-projects-list/2',
+                data: { active_project_id: coreProjects[0] ?? null, projects: coreProjects.map((project_id) => ({ project_id })) },
+              },
+            };
+          }
+          if (method === 'GET' && path === '/api/v1/mobile/feed') {
+            const pid = init?.query?.project ?? 'proj-a';
+            return {
+              status: 200,
+              body: {
+                schema: MOBILE_FEED_SCHEMA, host_id: 'host-s7', project_id: pid, dispatch_state: 'idle',
+                inbox_revision: 1, pending_approvals: [], active_tasks: [], latest_cursor: '1',
+              } satisfies MobileFeedSnapshot,
+            };
+          }
+          return { status: 200, body: { ok: true } };
+        });
+
+        const env = createS7MiniEnv(storage, '#/feed');
+        try {
+          await env.render({
+            locks: gatedLocks,
+            leaderLocks: null,
+            broadcastChannelFactory: hub,
+            transportFactory: () => mock.transport,
+          });
+          await React.act(async () => { mock.emitStatus(ONLINE); await flushMicrotasks(6); });
+          expect(projectsFetches).toBe(1);
+          expect(findOptionValues(env.container)).toEqual(['proj-a', 'proj-b']);
+
+          // Reconnect: /remote/session narrows allowed_projects to [proj-a] (rev 2), while Core now only exposes [proj-b]
+          sessionAllowed = ['proj-a'];
+          sessionRev = 2;
+          coreProjects = ['proj-b'];
+          await React.act(async () => {
+            mock.emitStatus(HOST_OFFLINE);
+            await flushMicrotasks(4);
+          });
+          holdNextFenceLock = true;
+          await React.act(async () => {
+            mock.emitStatus(ONLINE);
+            await flushMicrotasks(4);
+          });
+          await reconnectFenceEntered.promise;
+          expect(projectsFetches).toBe(1);
+          expect(findFirstAttr(env.container, 'data-projects-reconciling')).toBe('true');
+
+          // Peer broadcasts role_downgraded viewer fence retaining [proj-a] (rev 3) while reconnect fence await is in flight!
+          const fenceKey = accessFenceKey(profile);
+          await React.act(async () => {
+            await peerFence.recordFence({
+              key: fenceKey,
+              kind: 'role_downgraded',
+              role: 'viewer',
+              allowedProjects: ['proj-a'],
+              accessRevision: 3,
+              nowMs: Date.now() + 500,
+            }, fenceKey);
+            await flushMicrotasks(8);
+          });
+
+          // Release delayed rev 2 fence lock -> superseded continuation returns cleanly!
+          await React.act(async () => {
+            reconnectFenceRelease.resolve();
+            await flushMicrotasks(8);
+          });
+
+          expect(projectsFetches).toBe(2);
+          expect(findOptionValues(env.container)).toEqual([]);
+          expect(findFirstAttr(env.container, 'data-empty-intersection')).toBe('true');
+          expect(String(env.container.textContent)).toContain('当前无可用授权项目（宿主机未注册或无可见项目），请检查宿主机项目配置或联系管理员');
+          expect(findFirstAttr(env.container, 'data-session-role')).toBe('viewer');
+          expect(findFirstAttr(env.container, 'data-projects-reconciling')).toBeNull();
+        } finally {
+          reconnectFenceRelease.resolve();
+          peerFence.dispose();
+          await env.dispose();
+        }
+      });
+
+      it('SUP-R7-01 & SUP-R7-02: unrestricted peer fence & unrestricted reconnect /remote/session supersede pending restricted reconcile cleanly', async () => {
+        const { storage, profile } = await seedS7Storage();
+        const hub = createMockBroadcastHub();
+        const peerFence = createAccessFenceCoordinator({ storage, locks: null, broadcastChannelFactory: hub });
+        let sessionAllowed: string[] | null = ['proj-a'];
+        let sessionRev = 1;
+        let holdProjects = false;
+        const projectsGate = deferred<void>();
+        const mock = createS7RemoteTransport(async (method, path, init) => {
+          if (method === 'GET' && path === REMOTE_SESSION_PATH) {
+            return {
+              status: 200,
+              body: {
+                ok: true, host_id: 'host-s7', device_id: 'dev-s7', role: 'owner',
+                allowed_projects: sessionAllowed, key_epoch: 1, host_key_epoch: 1,
+                access_revision: sessionRev, ticket_renewal_enabled: false,
+              } satisfies RemoteSessionInfoResponse,
+            };
+          }
+          if (method === 'GET' && path === '/api/v1/projects') {
+            if (holdProjects) {
+              holdProjects = false;
+              await projectsGate.promise;
+            }
+            return {
+              status: 200,
+              body: {
+                ok: true, schema: 'synodx-projects-list/2',
+                data: { active_project_id: 'proj-a', projects: [{ project_id: 'proj-a' }] },
+              },
+            };
+          }
+          if (method === 'GET' && path === '/api/v1/mobile/feed') {
+            const pid = init?.query?.project ?? 'default';
+            return {
+              status: 200,
+              body: {
+                schema: MOBILE_FEED_SCHEMA, host_id: 'host-s7', project_id: pid, dispatch_state: 'idle',
+                inbox_revision: 1, pending_approvals: [], active_tasks: [], latest_cursor: '1',
+              } satisfies MobileFeedSnapshot,
+            };
+          }
+          return { status: 200, body: { ok: true } };
+        });
+
+        const env = createS7MiniEnv(storage, '#/feed');
+        try {
+          await env.render({ leaderLocks: null, broadcastChannelFactory: hub, transportFactory: () => mock.transport });
+          await React.act(async () => { mock.emitStatus(ONLINE); await flushMicrotasks(6); });
+
+          // Part 1 (SUP-R7-01): Start a deferred restricted reconcile, then peer broadcasts unrestricted fence (allowedProjects: null)
+          holdProjects = true;
+          await React.act(async () => {
+            mock.emitEvent({
+              schema: RPC_SCHEMA, kind: 'event', cursor_id: 'c-sup-1', event_type: 'access_updated', state_revision: '2',
+              payload: { role: 'operator', allowed_projects: ['proj-b'], access_revision: 2, host_key_epoch: 1 } satisfies AccessUpdatedEventPayload,
+            });
+            await flushMicrotasks(4);
+          });
+          expect(findFirstAttr(env.container, 'data-projects-reconciling')).toBe('true');
+
+          const fenceKey = accessFenceKey(profile);
+          await React.act(async () => {
+            await peerFence.recordFence({
+              key: fenceKey,
+              kind: 'role_downgraded',
+              role: 'viewer',
+              allowedProjects: null,
+              accessRevision: 3,
+              nowMs: Date.now() + 500,
+            }, fenceKey);
+            await flushMicrotasks(6);
+          });
+          expect(findFirstAttr(env.container, 'data-projects-reconciling')).toBeNull();
+          expect(findFirstAttr(env.container, 'data-empty-intersection')).toBeNull();
+
+          // Part 2 (SUP-R7-02): Start another deferred restricted reconcile, then reconnect /remote/session resolves unrestricted (allowed_projects: null)
+          const projectsGate2 = deferred<void>();
+          projectsGate.resolve();
+          sessionAllowed = null;
+          sessionRev = 5;
+          holdProjects = true;
+          await React.act(async () => {
+            mock.emitEvent({
+              schema: RPC_SCHEMA, kind: 'event', cursor_id: 'c-sup-2', event_type: 'access_updated', state_revision: '4',
+              payload: { role: 'owner', allowed_projects: ['proj-b'], access_revision: 4, host_key_epoch: 1 } satisfies AccessUpdatedEventPayload,
+            });
+            await flushMicrotasks(4);
+          });
+          await React.act(async () => {
+            mock.emitStatus(HOST_OFFLINE);
+            await flushMicrotasks(4);
+            mock.emitStatus(ONLINE);
+            await flushMicrotasks(8);
+          });
+          projectsGate2.resolve();
+          expect(findFirstAttr(env.container, 'data-projects-reconciling')).toBeNull();
+          expect(findFirstAttr(env.container, 'data-empty-intersection')).toBeNull();
+          expect(findFirstAttr(env.container, 'data-session-role')).toBe('owner');
+        } finally {
+          projectsGate.resolve();
           peerFence.dispose();
           await env.dispose();
         }
