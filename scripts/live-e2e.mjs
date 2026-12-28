@@ -1245,6 +1245,7 @@ async function assertPreProbeListenerOwnership(
 async function waitForCoreReady(tree, registryPath, expectedProjectId, tmpProject, timeoutMs = 25000, deps = {}) {
   const getListeners = deps.getListeningEndpointsForPort ?? getListeningEndpointsForPort;
   const probe = deps.probeCoreFeed ?? probeCoreFeed;
+  const sleepFn = deps.sleepFn ?? sleep;
   const start = Date.now();
   while (Date.now() - start < timeoutMs) {
     const before = await tree.getTreeState();
@@ -1267,7 +1268,7 @@ async function waitForCoreReady(tree, registryPath, expectedProjectId, tmpProjec
         }
       }
     }
-    await sleep(100);
+    await sleepFn(100);
   }
   throw new Error('synodx_core_readiness_timeout');
 }
@@ -1422,13 +1423,28 @@ function createSupervisorChannel(proc) {
   };
 }
 
-async function waitForProcExit(proc, timeoutMs = 2000) {
+async function waitForChildExit(proc, timeoutMs = 2000) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     if (proc.exitCode !== null || proc.signalCode !== null) return true;
     await sleep(25);
   }
   return proc.exitCode !== null || proc.signalCode !== null;
+}
+
+async function emergencyCleanupChild(proc) {
+  if (!proc || proc.exitCode !== null || proc.signalCode !== null) return;
+  try {
+    proc.stdin?.end();
+  } catch {
+    // Emergency cleanup must never mask the primary assertion error.
+  }
+  try {
+    proc.kill();
+  } catch {
+    // Emergency cleanup must never mask the primary assertion error.
+  }
+  await waitForChildExit(proc, 2000);
 }
 
 async function terminateStalledSupervisor(proc) {
@@ -1440,7 +1456,7 @@ async function terminateStalledSupervisor(proc) {
   }
   try {
     proc.kill();
-    await waitForProcExit(proc, 2000);
+    await waitForChildExit(proc, 2000);
     if (isPidAlive(proc.pid)) {
       const result = spawnSync('taskkill', ['/PID', String(proc.pid), '/T', '/F'], { encoding: 'utf-8' });
       if (result.status !== 0) {
@@ -1468,6 +1484,14 @@ async function awaitSupervisorReady(proc, channel, timeoutMs = 15000) {
   }
 }
 
+function supervisorResponseDiagnostics(res) {
+  return {
+    terminated: Boolean(res?.terminated),
+    error: typeof res?.error === 'string' ? res.error : null,
+    remaining_pids: Array.isArray(res?.remaining_pids) ? [...res.remaining_pids] : [],
+  };
+}
+
 async function terminateSupervisorViaChannel(channel, proc) {
   let response = null;
   let channelFailure = null;
@@ -1481,7 +1505,13 @@ async function terminateSupervisorViaChannel(channel, proc) {
   if (valid) return response;
   const fallbackErrors = await terminateStalledSupervisor(proc);
   const err = new Error(`supervisor_terminate_channel_failed:${channelFailure?.message ?? 'invalid_response'}`);
-  safeSetErrorProperty(err, 'channelError', channelFailure);
+  const diag = supervisorResponseDiagnostics(response);
+  safeSetErrorProperty(err, 'channelErrorMessage', channelFailure ? String(channelFailure.message ?? channelFailure) : null);
+  safeSetErrorProperty(err, 'channelErrorName', channelFailure && typeof channelFailure === 'object'
+    && typeof channelFailure.name === 'string' ? channelFailure.name : null);
+  safeSetErrorProperty(err, 'supervisorError', diag.error);
+  safeSetErrorProperty(err, 'remainingPids', [...diag.remaining_pids]);
+  safeSetErrorProperty(err, 'supervisorResponse', diag);
   appendCleanupErrors(err, fallbackErrors);
   throw err;
 }
@@ -2062,6 +2092,7 @@ async function checkFreshPostProbeOwnershipNegative(cleanups) {
     return [{ address: '127.0.0.1', family: 'ipv4', port, pid }];
   };
   let probeCalls = 0;
+  let sleepCalls = 0;
   let caught = null;
   try {
     await waitForCoreReady(tree, registryPath, projectId, tmpRoot, 2000, {
@@ -2070,12 +2101,17 @@ async function checkFreshPostProbeOwnershipNegative(cleanups) {
         probeCalls += 1;
         return { status: 503, body: null };
       },
+      sleepFn: async () => {
+        sleepCalls += 1;
+        throw new Error('unexpected_second_poll_iteration');
+      },
     });
   } catch (err) {
     caught = err;
   }
   assert(probeCalls === 1, 'post_probe_expected_single_probe');
   assert(enumerateCalls === 2, 'post_probe_expected_two_enumerations');
+  assert(sleepCalls === 0, 'post_probe_reentered_polling_loop');
   assert(String(caught?.message ?? '').includes('core_listener_not_owned'), 'post_probe_ownership_change_failed_open');
   return true;
 }
@@ -2169,39 +2205,142 @@ const SUPERVISOR_CHANNEL_FAILURE_STUB = [
   "setInterval(() => {}, 1000);",
 ].join('\n');
 
+const SUPERVISOR_CHANNEL_TERMINATE_FAILURE_STUB = [
+  "process.stdout.write(JSON.stringify({event:'ready',leader_pid:process.pid})+'\\n');",
+  "process.stdin.setEncoding('utf8');",
+  "let buf='';",
+  "process.stdin.on('data', (c) => {",
+  "  buf += c; let i;",
+  "  while ((i = buf.indexOf('\\n')) >= 0) {",
+  "    const cmd = buf.slice(0, i).trim(); buf = buf.slice(i + 1);",
+  "    if (cmd === 'TERMINATE') process.stdout.write(JSON.stringify({terminated:false,error:'job_pids still reported processes after deadline',remaining_pids:[999]})+'\\n');",
+  "  }",
+  "});",
+  "setInterval(() => {}, 1000);",
+].join('\n');
+
+function spawnSupervisorStubProc(code) {
+  const proc = spawn(process.execPath, ['-e', code], {
+    windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'],
+  });
+  proc.on('error', () => {});
+  return proc;
+}
+
 async function checkSupervisorChannelTeardownFallback(logFile) {
   let supervisorProc = null;
-  const tree = await spawnWindowsSupervisedTree(process.execPath, [], {
-    logFile,
-    spawnProc: () => {
-      supervisorProc = spawn(process.execPath, ['-e', SUPERVISOR_CHANNEL_FAILURE_STUB], {
-        windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'],
-      });
-      supervisorProc.on('error', () => {});
-      return supervisorProc;
-    },
-  });
-  let channelErr = null;
+  const spawnProc = () => {
+    supervisorProc = spawnSupervisorStubProc(SUPERVISOR_CHANNEL_FAILURE_STUB);
+    return supervisorProc;
+  };
+  const tree = await spawnWindowsSupervisedTree(process.execPath, [], { logFile, spawnProc });
   try {
-    await tree.getTreeState();
-  } catch (err) {
-    channelErr = err;
-  }
-  assert(String(channelErr?.message ?? '').includes('supervisor_malformed_json'),
-    'post_handshake_channel_error_not_detected');
-  let teardownErr = null;
-  try {
-    await terminateProcessTree(tree);
-  } catch (err) {
-    teardownErr = err;
-  }
-  assert(teardownErr instanceof Error, 'post_handshake_teardown_failure_missing');
-  assert(teardownErr !== channelErr, 'post_handshake_channel_error_returned_as_teardown_result');
-  assert(supervisorProc.exitCode !== null || supervisorProc.killed === true,
+    let channelErr = null;
+    try {
+      await tree.getTreeState();
+    } catch (err) {
+      channelErr = err;
+    }
+    assert(String(channelErr?.message ?? '').includes('supervisor_malformed_json'),
+      'post_handshake_channel_error_not_detected');
+    let teardownErr = null;
+    try {
+      await terminateProcessTree(tree);
+    } catch (err) {
+      teardownErr = err;
+    }
+    assert(teardownErr instanceof Error, 'post_handshake_teardown_failure_missing');
+    assert(teardownErr !== channelErr, 'post_handshake_channel_error_returned_as_teardown_result');
+    assert(!Object.prototype.hasOwnProperty.call(teardownErr, 'channelError'),
+      'post_handshake_raw_channel_error_attached');
+    assert(String(teardownErr.channelErrorMessage ?? '').includes('supervisor_malformed_json'),
+      'post_handshake_channel_error_message_lost');
+    assert(teardownErr.channelErrorName === 'Error', 'post_handshake_channel_error_name_lost');
+    assert(await waitForChildExit(supervisorProc, 2000)
+      && (supervisorProc.exitCode !== null || supervisorProc.signalCode !== null),
     'post_handshake_supervisor_survived_teardown');
-  assert(supervisorProc.stdin.writableEnded === true, 'post_handshake_supervisor_stdin_not_closed');
-  assertNoSelfCleanupError(channelErr);
-  assertNoSelfCleanupError(teardownErr);
+    assert(supervisorProc.stdin.writableEnded === true, 'post_handshake_supervisor_stdin_not_closed');
+    assertNoSelfCleanupError(channelErr);
+    assertNoSelfCleanupError(teardownErr);
+  } finally {
+    await emergencyCleanupChild(supervisorProc);
+  }
+  await checkMalformedPidsAcyclicDiagnostics(logFile);
+  return true;
+}
+
+async function checkSupervisorChannelStructuredFailure(logFile) {
+  let supervisorProc = null;
+  const spawnProc = () => {
+    supervisorProc = spawnSupervisorStubProc(SUPERVISOR_CHANNEL_TERMINATE_FAILURE_STUB);
+    return supervisorProc;
+  };
+  const tree = await spawnWindowsSupervisedTree(process.execPath, [], { logFile, spawnProc });
+  try {
+    let caught = null;
+    try {
+      await terminateProcessTree(tree);
+    } catch (err) {
+      caught = err;
+    }
+    assert(caught instanceof Error, 'structured_terminate_failure_missing');
+    assert(caught.supervisorError === 'job_pids still reported processes after deadline',
+      'structured_supervisor_error_lost');
+    assert(JSON.stringify(caught.remainingPids) === '[999]', 'structured_remaining_pids_lost');
+    assert(caught.supervisorResponse?.terminated === false
+      && caught.supervisorResponse?.error === 'job_pids still reported processes after deadline'
+      && JSON.stringify(caught.supervisorResponse?.remaining_pids) === '[999]',
+    'structured_supervisor_response_lost');
+    assert(await waitForChildExit(supervisorProc, 2000)
+      && (supervisorProc.exitCode !== null || supervisorProc.signalCode !== null),
+    'structured_failure_stub_survived_teardown');
+    assertNoSelfCleanupError(caught);
+  } finally {
+    await emergencyCleanupChild(supervisorProc);
+  }
+  return true;
+}
+
+async function checkMalformedPidsAcyclicDiagnostics(logFile) {
+  let supervisorProc = null;
+  const spawnProc = () => {
+    supervisorProc = spawnSupervisorStubProc(SUPERVISOR_CHANNEL_FAILURE_STUB);
+    return supervisorProc;
+  };
+  try {
+    let caughtErr = null;
+    try {
+      await spawnRealCoreChild('python', {}, 'proj', '/tmp', logFile, {
+        findFreeLoopbackPort: async () => 45123,
+        spawnSupervisedTree: (_pythonExe, commandArgs, options) => spawnWindowsSupervisedTree(
+          process.execPath, commandArgs, { ...options, spawnProc },
+        ),
+        waitForCoreReady: async (tree) => {
+          await tree.getTreeState();
+          throw new Error('unexpected_malformed_pids_ready');
+        },
+      });
+    } catch (err) {
+      caughtErr = err;
+    }
+    assert(String(caughtErr?.message ?? '').includes('supervisor_malformed_json'),
+      'malformed_pids_primary_error_lost');
+    assert(Array.isArray(caughtErr?.cleanupErrors) && caughtErr.cleanupErrors.length > 0,
+      'malformed_pids_fallback_error_missing');
+    assertNoSelfCleanupError(caughtErr);
+    for (const item of caughtErr.cleanupErrors) {
+      assert(!Object.prototype.hasOwnProperty.call(item, 'channelError'), 'detached_channel_error_leaked');
+    }
+    const serialized = JSON.stringify(caughtErr, (_k, v) => (
+      v instanceof Error ? { name: v.name, message: v.message, ...v } : v
+    ));
+    assert(typeof serialized === 'string', 'malformed_pids_diagnostics_not_serializable');
+    assert(await waitForChildExit(supervisorProc, 2000)
+      && (supervisorProc.exitCode !== null || supervisorProc.signalCode !== null),
+    'malformed_pids_stub_survived_teardown');
+  } finally {
+    await emergencyCleanupChild(supervisorProc);
+  }
   return true;
 }
 
@@ -2332,6 +2471,7 @@ async function runNegativeSelfChecks(options = {}) {
   await checkFalsyTeardownRejections();
   await checkSupervisorChannelMalformedJson();
   await checkSupervisorChannelTeardownFallback(path.join(tempDir, 'supervisor-channel-failure.log'));
+  await checkSupervisorChannelStructuredFailure(path.join(tempDir, 'supervisor-channel-structured-failure.log'));
   const pythonBin = options.pythonBin ?? process.env.SYNODX_PYTHON ?? 'python';
   await checkStalledHandshakeNegative(pythonBin);
   if (options.pythonBin) {
