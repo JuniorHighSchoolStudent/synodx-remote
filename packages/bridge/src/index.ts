@@ -5,3 +5,11 @@ export * from './mobileFeedAdapter.js';
 export * from './sseSubscriber.js';
 export * from './bridge.js';
 export * from './feishuLongConn.js';
+export * from './webpushStore.js';
+export * from './wecomCallbackHandler.js';
+export {
+  buildNotifierFromEnv,
+  createBridgeDaemonFromEnv,
+  resolveWebPushEnv,
+  resolveWeComCallbackEnv,
+} from './cli.js';

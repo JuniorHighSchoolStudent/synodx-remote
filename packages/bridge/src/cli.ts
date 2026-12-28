@@ -1,20 +1,34 @@
+import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   FeishuAppNotifier,
   FeishuWebhookNotifier,
   NotificationDispatcher,
+  WebPushNotifier,
   WeComNotifier,
   parseFeishuBindingsJson,
+  parseWeComBindingsJson,
+  validateVapidConfig,
   type FeishuAppNotifierConfig,
   type FeishuReceiveIdType,
   type NotifierChannel,
+  type WebPushLookupFn,
+  type WebPushVapidKeyPair,
 } from '@synodx/notifier';
 import { HostOutboundBridge } from './bridge.js';
 import { resolveBridgeEnvDefaults, runBridgeCliCommand } from './cliCommands.js';
 import { FeishuLongConnClient, type FeishuLongConnClientOptions } from './feishuLongConn.js';
-import { HostBridgeStore, type HostBridgeState } from './hostStore.js';
+import { HostBridgeStore, readAuthoritativeHostState, type HostBridgeState } from './hostStore.js';
 import { LoopbackSynodxClient } from './localClient.js';
+import {
+  WebPushSubscriptionCoordinator,
+  type ReadAuthStateFn,
+} from './webpushStore.js';
+import {
+  WeComCallbackHandler,
+  type WeComCallbackHandlerConfig,
+} from './wecomCallbackHandler.js';
 
 const RECEIVE_ID_TYPES = new Set<FeishuReceiveIdType>(['chat_id', 'open_id', 'user_id', 'union_id', 'email']);
 
@@ -113,34 +127,304 @@ export function resolveFeishuLongConnEnv(
   };
 }
 
-function buildNotifierFromEnv(pwaBaseUrl?: string): NotificationDispatcher | undefined {
+export interface ResolvedWebPushEnv {
+  vapidKeys: WebPushVapidKeyPair;
+  subject: string;
+}
+
+function loadExistingVapidKeys(stateDir: string, subject: string): WebPushVapidKeyPair {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(readFileSync(path.join(stateDir, 'vapid-keys.json'), 'utf-8'));
+  } catch {
+    throw new Error('missing_webpush_vapid_keys');
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error('missing_webpush_vapid_keys');
+  }
+  const rec = parsed as Record<string, unknown>;
+  if (typeof rec.publicKey !== 'string' || typeof rec.privateKey !== 'string') {
+    throw new Error('missing_webpush_vapid_keys');
+  }
+  const vapidKeys = { publicKey: rec.publicKey, privateKey: rec.privateKey };
+  try {
+    validateVapidConfig(vapidKeys, subject);
+  } catch {
+    throw new Error('missing_webpush_vapid_keys');
+  }
+  return vapidKeys;
+}
+
+export function resolveWebPushEnv(
+  env: NodeJS.ProcessEnv,
+  stateDir: string,
+): ResolvedWebPushEnv | undefined {
+  const subject = env.WEBPUSH_VAPID_SUBJECT?.trim() || '';
+  const publicKey = env.WEBPUSH_VAPID_PUBLIC_KEY?.trim() || '';
+  const privateKey = env.WEBPUSH_VAPID_PRIVATE_KEY?.trim() || '';
+  if (!subject && !publicKey && !privateKey) return undefined;
+  if (!subject) throw new Error('missing_webpush_vapid_subject');
+  if (Boolean(publicKey) !== Boolean(privateKey)) throw new Error('incomplete_webpush_vapid_env');
+  const vapidKeys = publicKey && privateKey
+    ? (() => {
+      const keys = { publicKey, privateKey };
+      validateVapidConfig(keys, subject);
+      return keys;
+    })()
+    : loadExistingVapidKeys(stateDir, subject);
+  return { vapidKeys, subject };
+}
+
+function isValidWeComAesKey(aesKey: string): boolean {
+  if (!/^[A-Za-z0-9+/]{43}$/.test(aesKey)) return false;
+  const raw = Buffer.from(`${aesKey}=`, 'base64');
+  return raw.length === 32 && raw.toString('base64').replace(/=+$/, '') === aesKey;
+}
+
+function parseStrictDeadlineMs(raw: string): number {
+  if (!/^[1-9]\d*$/.test(raw)) throw new Error('invalid_wecom_callback_deadline_ms');
+  const value = Number(raw);
+  if (!Number.isSafeInteger(value) || value < 1 || value > 2500) {
+    throw new Error('invalid_wecom_callback_deadline_ms');
+  }
+  return value;
+}
+
+function parseStrictPositiveInt(raw: string, errorCode: string): number {
+  if (!/^[1-9]\d*$/.test(raw)) throw new Error(errorCode);
+  const value = Number(raw);
+  if (!Number.isSafeInteger(value) || value < 1) throw new Error(errorCode);
+  return value;
+}
+
+export interface WeComCallbackEnvDeps {
+  stateDir?: string;
+  stateFilePath?: string;
+  store?: { hostId: string; hostPublicKey: string };
+  hostId?: string;
+  hostPublicKey?: string;
+  localClient: Pick<LoopbackSynodxClient, 'executeRpc'>;
+  nowMs?: () => number;
+  readAuthoritativeState?: ReadAuthStateFn;
+}
+
+export function resolveWeComCallbackEnv(
+  env: NodeJS.ProcessEnv,
+  deps: WeComCallbackEnvDeps,
+): WeComCallbackHandlerConfig | undefined {
+  const token = env.WECOM_CALLBACK_TOKEN?.trim() || '';
+  const aesKey = env.WECOM_ENCODING_AES_KEY?.trim() || '';
+  const bindingsRaw = env.WECOM_USERID_BINDINGS_JSON?.trim() || '';
+  if (!token && !aesKey && !bindingsRaw) return undefined;
+  const corpId = env.WECOM_CORP_ID?.trim() || '';
+  if (!token || !aesKey || !bindingsRaw || !corpId) throw new Error('incomplete_wecom_callback_env');
+  if (!isValidWeComAesKey(aesKey)) throw new Error('invalid_wecom_encoding_aes_key');
+  const bindings = parseWeComBindingsJson(bindingsRaw);
+  if (bindings.length === 0) throw new Error('invalid_wecom_bindings');
+  const deadlineRaw = env.WECOM_CALLBACK_DEADLINE_MS?.trim() || '';
+  const callbackDeadlineMs = deadlineRaw ? parseStrictDeadlineMs(deadlineRaw) : 2200;
+  const skewRaw = env.WECOM_MAX_SKEW_SEC?.trim() || '';
+  const maxSkewSec = skewRaw ? parseStrictPositiveInt(skewRaw, 'invalid_wecom_max_skew_sec') : 300;
+  const agentRaw = env.WECOM_AGENT_ID?.trim() || '';
+  const expectedAgentId = agentRaw
+    ? parseStrictPositiveInt(agentRaw, 'invalid_wecom_agent_id')
+    : undefined;
+  const stateDir = deps.stateDir ?? resolveBridgeEnvDefaults(env).stateDir;
+  const stateFilePath = deps.stateFilePath ?? path.join(stateDir, 'bridge-state.json');
+  const hostId = deps.store?.hostId ?? deps.hostId ?? '';
+  const hostPublicKey = deps.store?.hostPublicKey ?? deps.hostPublicKey ?? '';
+  if (!hostId || !hostPublicKey) throw new Error('wecom_callback_host_identity_missing');
+  return {
+    token,
+    encodingAesKey: aesKey,
+    corpId,
+    hostId,
+    hostPublicKey,
+    stateFilePath,
+    localClient: deps.localClient,
+    bindings,
+    ...(expectedAgentId !== undefined ? { expectedAgentId } : {}),
+    callbackDeadlineMs,
+    maxSkewSec,
+    nowMs: deps.nowMs,
+    readAuthoritativeState: deps.readAuthoritativeState,
+  };
+}
+
+export interface BuildNotifierFromEnvOptions {
+  env: NodeJS.ProcessEnv;
+  pwaBaseUrl?: string;
+  webPush?: {
+    vapidKeys: WebPushVapidKeyPair;
+    subject: string;
+    coordinator: WebPushSubscriptionCoordinator;
+    readAuthState: ReadAuthStateFn;
+    allowLoopbackEndpoint?: boolean;
+    fetchFn?: typeof fetch;
+    lookupFn?: WebPushLookupFn;
+  };
+}
+
+export function buildNotifierFromEnv(options: BuildNotifierFromEnvOptions): NotificationDispatcher | undefined {
+  const env = options.env;
   const channels: NotifierChannel[] = [];
-  const baseUrl = pwaBaseUrl || process.env.PWA_BASE_URL || 'https://localhost/synodx';
-  const feishuApp = resolveFeishuAppNotifierEnv(process.env, baseUrl);
+  const baseUrl = options.pwaBaseUrl || env.PWA_BASE_URL || 'https://localhost/synodx';
+  const feishuApp = resolveFeishuAppNotifierEnv(env, baseUrl);
   if (feishuApp) channels.push(new FeishuAppNotifier(feishuApp));
-  if (process.env.FEISHU_WEBHOOK_URL) {
+  if (env.FEISHU_WEBHOOK_URL) {
     channels.push(
       new FeishuWebhookNotifier({
-        webhookUrl: process.env.FEISHU_WEBHOOK_URL,
-        signingSecret: process.env.FEISHU_WEBHOOK_SECRET || undefined,
+        webhookUrl: env.FEISHU_WEBHOOK_URL,
+        signingSecret: env.FEISHU_WEBHOOK_SECRET || undefined,
         pwaBaseUrl: baseUrl,
       }),
     );
   }
-  if (process.env.WECOM_CORP_ID && process.env.WECOM_CORP_SECRET && process.env.WECOM_AGENT_ID && process.env.WECOM_TO_USER) {
+  if (env.WECOM_CORP_ID && env.WECOM_CORP_SECRET && env.WECOM_AGENT_ID && env.WECOM_TO_USER) {
     channels.push(
       new WeComNotifier({
-        corpId: process.env.WECOM_CORP_ID,
-        corpSecret: process.env.WECOM_CORP_SECRET,
-        agentId: Number.parseInt(process.env.WECOM_AGENT_ID, 10),
-        toUser: process.env.WECOM_TO_USER,
+        corpId: env.WECOM_CORP_ID,
+        corpSecret: env.WECOM_CORP_SECRET,
+        agentId: Number.parseInt(env.WECOM_AGENT_ID, 10),
+        toUser: env.WECOM_TO_USER,
         pwaBaseUrl: baseUrl,
-        relayEgressUrl: process.env.RELAY_WECOM_EGRESS_URL || undefined,
-        relayAuthToken: process.env.RELAY_HOST_SECRET || undefined,
+        relayEgressUrl: env.RELAY_WECOM_EGRESS_URL || undefined,
+        relayAuthToken: env.RELAY_HOST_SECRET || undefined,
+        enableInteractiveButtons: env.WECOM_ENABLE_INTERACTIVE_BUTTONS === 'true',
       }),
     );
   }
+  if (options.webPush) {
+    const wp = options.webPush;
+    channels.push(new WebPushNotifier({
+      vapidKeys: wp.vapidKeys,
+      subject: wp.subject,
+      getSubscriptions: () => wp.coordinator.listActiveSubscriptions(wp.readAuthState),
+      onSubscriptionExpired: async (info) => { await wp.coordinator.removeIfMatching(info); },
+      allowLoopbackEndpoint: wp.allowLoopbackEndpoint,
+      fetchFn: wp.fetchFn,
+      lookupFn: wp.lookupFn,
+    }));
+  }
   return channels.length > 0 ? new NotificationDispatcher(channels) : undefined;
+}
+
+export interface CreateBridgeDaemonFromEnvArgs {
+  env?: NodeJS.ProcessEnv;
+  stateDir: string;
+  explicitHostId?: string;
+  fallbackHostId?: string;
+  localSynodxUrl: string;
+  relayWsUrl: string;
+  relayHostSecret: string;
+  pwaBaseUrl?: string;
+  enableSseSubscription?: boolean;
+  sseAuthToken?: string;
+  sseAuthMode?: 'bearer' | 'session_token';
+  sseProjectId?: string;
+  sseTelemetryThrottleMs?: number;
+  sseMaxEventBytes?: number;
+  pingIntervalMs?: number;
+  initialBackoffMs?: number;
+  maxBackoffMs?: number;
+  fetchFn?: typeof fetch;
+  feishuLongConnOptions?: FeishuLongConnClientOptions;
+  readAuthoritativeState?: ReadAuthStateFn;
+  nowMs?: () => number;
+  webPushAllowLoopbackEndpoint?: boolean;
+  webPushLookupFn?: WebPushLookupFn;
+  webPushFetchFn?: typeof fetch;
+}
+
+export interface BridgeDaemonFromEnv {
+  bridge: HostOutboundBridge;
+  store: HostBridgeStore;
+  localClient: LoopbackSynodxClient;
+  webPushCoordinator: WebPushSubscriptionCoordinator;
+  webPushEnv: ResolvedWebPushEnv | undefined;
+  wecomCallbackHandler: WeComCallbackHandler | undefined;
+  notifier: NotificationDispatcher | undefined;
+  feishuLongConn: FeishuLongConnClient | undefined;
+}
+
+export async function createBridgeDaemonFromEnv(
+  args: CreateBridgeDaemonFromEnvArgs,
+): Promise<BridgeDaemonFromEnv> {
+  const env = args.env ?? process.env;
+  const store = await HostBridgeStore.open(args.stateDir, undefined, {
+    explicitHostId: args.explicitHostId,
+    fallbackHostId: args.fallbackHostId,
+  });
+  const localClient = new LoopbackSynodxClient(args.localSynodxUrl, {
+    hostId: store.hostId,
+    fetchFn: args.fetchFn,
+  });
+  const readAuthState: ReadAuthStateFn = args.readAuthoritativeState ?? (() =>
+    readAuthoritativeHostState(store.stateFilePath, store.hostId, store.hostPublicKey));
+  const webPushCoordinator = new WebPushSubscriptionCoordinator(args.stateDir);
+  const webPushEnv = resolveWebPushEnv(env, args.stateDir);
+  const wecomCallbackConfig = resolveWeComCallbackEnv(env, {
+    stateDir: args.stateDir,
+    store,
+    localClient,
+    nowMs: args.nowMs,
+    readAuthoritativeState: readAuthState,
+  });
+  const wecomCallbackHandler = wecomCallbackConfig
+    ? new WeComCallbackHandler(wecomCallbackConfig)
+    : undefined;
+  const notifier = buildNotifierFromEnv({
+    env,
+    pwaBaseUrl: args.pwaBaseUrl,
+    webPush: webPushEnv ? {
+      vapidKeys: webPushEnv.vapidKeys,
+      subject: webPushEnv.subject,
+      coordinator: webPushCoordinator,
+      readAuthState,
+      allowLoopbackEndpoint: args.webPushAllowLoopbackEndpoint,
+      fetchFn: args.webPushFetchFn,
+      lookupFn: args.webPushLookupFn,
+    } : undefined,
+  });
+  const feishuLongConnOptions = args.feishuLongConnOptions ?? resolveFeishuLongConnEnv(env, {
+    stateDir: args.stateDir,
+    store,
+    localClient,
+    sseProjectId: args.sseProjectId,
+  });
+  const feishuLongConn = args.feishuLongConnOptions
+    ? undefined
+    : feishuLongConnOptions
+      ? new FeishuLongConnClient(feishuLongConnOptions)
+      : undefined;
+  const bridge = new HostOutboundBridge({
+    relayWsUrl: args.relayWsUrl,
+    relayHostSecret: args.relayHostSecret,
+    localSynodxUrl: args.localSynodxUrl,
+    store,
+    notifier,
+    pingIntervalMs: args.pingIntervalMs,
+    initialBackoffMs: args.initialBackoffMs,
+    maxBackoffMs: args.maxBackoffMs,
+    fetchFn: args.fetchFn,
+    enableSseSubscription: args.enableSseSubscription,
+    sseAuthToken: args.sseAuthToken,
+    sseAuthMode: args.sseAuthMode,
+    sseProjectId: args.sseProjectId,
+    sseTelemetryThrottleMs: args.sseTelemetryThrottleMs,
+    sseMaxEventBytes: args.sseMaxEventBytes,
+    feishuLongConn,
+    webPushCoordinator,
+    webPushVapidPublicKey: webPushEnv?.vapidKeys.publicKey,
+    webPushAllowLoopbackEndpoint: args.webPushAllowLoopbackEndpoint,
+    webPushLookupFn: args.webPushLookupFn,
+    wecomCallbackHandler,
+    readAuthoritativeState: readAuthState,
+  });
+  return {
+    bridge, store, localClient, webPushCoordinator, webPushEnv,
+    wecomCallbackHandler, notifier, feishuLongConn,
+  };
 }
 
 export function isMainEntry(): boolean {
@@ -170,32 +454,23 @@ async function main(): Promise<void> {
   if (!relayWsUrl || !relayHostSecret) {
     throw new Error('RELAY_WS_URL and RELAY_HOST_SECRET are required');
   }
-  const store = await HostBridgeStore.open(cfg.stateDir, undefined, {
-    explicitHostId: cfg.explicitHostId,
-    fallbackHostId: cfg.fallbackHostId,
-  });
   const enableSse = process.env.SYNODX_ENABLE_SSE === 'true' || process.env.SYNODX_ENABLE_SSE === '1';
   const sseProjectId = process.env.SYNODX_PROJECT_ID || undefined;
-  const localClient = new LoopbackSynodxClient(cfg.localSynodxUrl, { hostId: store.hostId });
-  const feishuLongConnOptions = resolveFeishuLongConnEnv(process.env, {
+  const daemon = await createBridgeDaemonFromEnv({
+    env: process.env,
     stateDir: cfg.stateDir,
-    store,
-    localClient,
-    sseProjectId,
-  });
-  const feishuLongConn = feishuLongConnOptions ? new FeishuLongConnClient(feishuLongConnOptions) : undefined;
-  const bridge = new HostOutboundBridge({
+    explicitHostId: cfg.explicitHostId,
+    fallbackHostId: cfg.fallbackHostId,
+    localSynodxUrl: cfg.localSynodxUrl,
     relayWsUrl,
     relayHostSecret,
-    localSynodxUrl: cfg.localSynodxUrl,
-    store,
-    notifier: buildNotifierFromEnv(cfg.pwaBaseUrl),
+    pwaBaseUrl: cfg.pwaBaseUrl,
     enableSseSubscription: enableSse,
     sseAuthToken: process.env.SYNODX_SSE_TOKEN || undefined,
     sseAuthMode: process.env.SYNODX_SSE_AUTH_MODE === 'session_token' ? 'session_token' : 'bearer',
     sseProjectId,
-    feishuLongConn,
   });
+  const { bridge, store } = daemon;
   await bridge.start();
   console.log(JSON.stringify({ ok: true, host_id: store.hostId, host_pubkey: store.hostPublicKey, relay: relayWsUrl }));
 

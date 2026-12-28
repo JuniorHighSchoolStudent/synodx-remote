@@ -464,6 +464,50 @@ export function readBridgeStateWithSig(filePath: string): { state: HostBridgeSta
   return result;
 }
 
+export type AuthoritativeHostStateResult =
+  | { ok: true; state: HostBridgeState }
+  | { ok: false; reason: 'missing' | 'corrupt' | 'unreadable' | 'host_mismatch' };
+
+/** Fresh authoritative disk read; never returns in-memory cached state. */
+export async function readAuthoritativeHostState(
+  stateFilePath: string,
+  expectedHostId: string,
+  expectedHostPublicKey: string,
+): Promise<AuthoritativeHostStateResult> {
+  let fd: number;
+  try {
+    fd = openSync(stateFilePath, 'r');
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') return { ok: false, reason: 'missing' };
+    return { ok: false, reason: 'unreadable' };
+  }
+  let raw: string;
+  try {
+    raw = readFileSync(fd, 'utf-8');
+  } catch {
+    return { ok: false, reason: 'unreadable' };
+  } finally {
+    closeSync(fd);
+  }
+  bridgeStateReadHook?.();
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return { ok: false, reason: 'corrupt' };
+  }
+  let state: HostBridgeState;
+  try {
+    state = validateBridgeState(parsed);
+  } catch {
+    return { ok: false, reason: 'corrupt' };
+  }
+  if (state.hostId !== expectedHostId || state.hostKeyPair.publicKey !== expectedHostPublicKey) {
+    return { ok: false, reason: 'host_mismatch' };
+  }
+  return { ok: true, state };
+}
+
 function readBridgeStateIfExists(filePath: string): HostBridgeState | null {
   return readBridgeStateWithSig(filePath)?.state ?? null;
 }
@@ -748,6 +792,10 @@ export class HostBridgeStore {
       },
       params.lockOptions ?? undefined,
     );
+  }
+
+  get stateFilePath(): string {
+    return this.filePath;
   }
 
   get hostId(): string {

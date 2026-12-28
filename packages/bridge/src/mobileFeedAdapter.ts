@@ -1,4 +1,5 @@
 import {
+  isSafeTargetId,
   MOBILE_FEED_SCHEMA,
   type MobileApprovalItem,
   type MobileFeedSnapshot,
@@ -15,9 +16,12 @@ export interface MobileFeedAdapterParams {
   hostId: string;
   projectId: string;
   latestCursor: string;
+  /** Independent feed revision to match against `/api/v1/inbox` for resolved_help_ids. */
+  expectedFeedRevision?: number;
 }
 
 const ACTIVE_TASK_STATUSES = new Set(['queued', 'running', 'awaiting_approval']);
+const MAX_RESOLVED_HELP_IDS = 256;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return !!value && typeof value === 'object' && !Array.isArray(value);
@@ -27,8 +31,58 @@ function nonEmptyString(value: unknown): string {
   return typeof value === 'string' && value.trim() ? value : '';
 }
 
+function isPositiveSafeInt(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 1;
+}
+
 function optionalCreatedAt(value: unknown): number | undefined {
   return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
+}
+
+/**
+ * Positive, per-item `resolved_help_ids` extraction. Only emits safe `help_id`
+ * strings explicitly observed with `status === 'resolved'` at an exact matching
+ * revision; never infers resolution from empty or filtered arrays.
+ */
+export function extractPositiveResolvedHelpIds(
+  rawHelpRequests: unknown,
+  inboxRevision: unknown,
+  expectedFeedRevision: number,
+  pendingApprovalIds: ReadonlySet<string>,
+): string[] | undefined {
+  if (
+    !isPositiveSafeInt(inboxRevision) ||
+    !isPositiveSafeInt(expectedFeedRevision) ||
+    inboxRevision !== expectedFeedRevision ||
+    !Array.isArray(rawHelpRequests)
+  ) {
+    return undefined;
+  }
+  const resolved: string[] = [];
+  const seen = new Set<string>();
+  for (const entry of rawHelpRequests) {
+    if (resolved.length >= MAX_RESOLVED_HELP_IDS) break;
+    if (!isRecord(entry) || entry.status !== 'resolved') continue;
+    if (!isSafeTargetId(entry.help_id)) continue;
+    const helpId = entry.help_id.trim();
+    if (!helpId || seen.has(helpId) || pendingApprovalIds.has(helpId)) continue;
+    seen.add(helpId);
+    resolved.push(helpId);
+  }
+  return resolved;
+}
+
+function collectPendingApprovalIds(raw: unknown): Set<string> {
+  const ids = new Set<string>();
+  if (!Array.isArray(raw)) return ids;
+  for (const entry of raw) {
+    if (!isRecord(entry)) continue;
+    for (const field of ['turn_id', 'id', 'help_id']) {
+      const value = entry[field];
+      if (isSafeTargetId(value)) ids.add(value.trim());
+    }
+  }
+  return ids;
 }
 
 function mapHelpRequests(raw: unknown, inboxRevision: number): MobileApprovalItem[] {
@@ -94,20 +148,35 @@ function buildSnapshot(
   inbox: Record<string, unknown>,
   turns: Record<string, unknown>,
 ): MobileFeedSnapshot {
-  const inboxRevision = Number.isInteger(inbox.inbox_revision) ? (inbox.inbox_revision as number) : 0;
-  return {
+  const inboxRevision = isPositiveSafeInt(inbox.inbox_revision) ? inbox.inbox_revision : 0;
+  const helpRequestsValid = inbox.help_requests === undefined || Array.isArray(inbox.help_requests);
+  const pendingApprovalsValid = turns.pending_approvals === undefined || Array.isArray(turns.pending_approvals);
+  const expectedFeedRevision = params.expectedFeedRevision ?? (isPositiveSafeInt(turns.inbox_revision) ? turns.inbox_revision : 0);
+  const resolvedHelpIds = inboxRevision >= 1 && helpRequestsValid && pendingApprovalsValid
+    ? extractPositiveResolvedHelpIds(
+      inbox.help_requests,
+      inbox.inbox_revision,
+      expectedFeedRevision,
+      collectPendingApprovalIds(turns.pending_approvals),
+    )
+    : undefined;
+  const snapshot: MobileFeedSnapshot = {
     schema: MOBILE_FEED_SCHEMA,
     host_id: params.hostId || 'local-host',
     project_id: params.projectId.trim() || 'default',
     dispatch_state: typeof inbox.dispatch_state === 'string' ? inbox.dispatch_state : 'unknown',
     inbox_revision: inboxRevision,
     pending_approvals: [
-      ...mapHelpRequests(inbox.help_requests, inboxRevision),
-      ...mapTurnApprovals(turns.pending_approvals),
+      ...mapHelpRequests(helpRequestsValid ? inbox.help_requests : undefined, inboxRevision),
+      ...mapTurnApprovals(pendingApprovalsValid ? turns.pending_approvals : undefined),
     ],
     active_tasks: mapActiveTasks(turns.turns),
     latest_cursor: params.latestCursor || '',
   };
+  if (resolvedHelpIds !== undefined && resolvedHelpIds.length > 0) {
+    snapshot.resolved_help_ids = resolvedHelpIds;
+  }
+  return snapshot;
 }
 
 /** Aggregate live agent-coop /api/v1/inbox + /api/v1/turns when native mobile feed is 404. */

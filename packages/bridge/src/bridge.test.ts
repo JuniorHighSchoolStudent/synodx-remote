@@ -1,4 +1,5 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { createECDH, createHash, createPrivateKey, randomBytes } from 'node:crypto';
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import http, { type IncomingHttpHeaders, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import os from 'node:os';
@@ -6,12 +7,18 @@ import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   deriveE2eeSession,
+  encodeWeComActionKey,
+  fromBase64Url,
   generateX25519KeyPair,
   isValidE2eeWireFrame,
   mintRelayTicket,
   MOBILE_FEED_SCHEMA,
   parsePairingInput,
   RPC_SCHEMA,
+  toBase64Url,
+  WEBPUSH_SUBSCRIBE_PATH,
+  WEBPUSH_UNSUBSCRIBE_PATH,
+  WEBPUSH_VAPID_KEY_PATH,
   type DeviceRole,
   type E2eeChannelSession,
   type E2eeWireFrame,
@@ -22,6 +29,7 @@ import {
   type RpcEventEnvelope,
   type RpcRequestEnvelope,
   type RpcResponseEnvelope,
+  type WebPushSubscriptionInput,
 } from '@synodx/protocol';
 import {
   FeishuAppNotifier,
@@ -30,7 +38,10 @@ import {
   buildFeishuDataResponseFrame,
   buildFeishuPingFrame,
   decodeFeishuFrame,
+  decryptWebPushPayload,
   encodeFeishuFrame,
+  encryptWeComMessage,
+  generateVapidKeyPair,
   getFeishuHeader,
   parseFeishuBindingsJson,
   type FeishuOpenIdBinding,
@@ -47,17 +58,29 @@ import {
   LoopbackSynodxClient,
   LoopbackSseSubscriber,
   MAX_CALLBACK_DEADLINE_MS,
+  WebPushSubscriptionCoordinator,
+  WeComCallbackHandler,
   assertLoopbackBaseUrl,
+  buildNotifierFromEnv,
+  createBridgeDaemonFromEnv,
+  extractPositiveResolvedHelpIds,
+  fetchAggregatedMobileFeed,
+  loadOrCreateVapidKeys,
   parseBridgeCliArgs,
   parsePositiveIntRevision,
   readAuthoritativeBridgeStateAsync,
+  readAuthoritativeHostState,
   readBridgeStateWithSig,
   resolveBridgeEnvDefaults,
+  resolveWebPushEnv,
+  resolveWeComCallbackEnv,
   runBridgeCliCommand,
   setBridgeStateReadHook,
   statSig,
   withStateLock,
   type BridgeCliResult,
+  type WeComCallbackReqFrame,
+  type WeComCallbackResFrame,
 } from './index.js';
 import { resolveFeishuAppNotifierEnv, resolveFeishuLongConnEnv } from './cli.js';
 import { SseFrameParser } from './sseSubscriber.js';
@@ -3405,5 +3428,746 @@ describe('WP-S3-1 Part B: @synodx/bridge longconn + multihost deeplink', () => {
     const replay = await harness.waitForBinary((r) => isResponseToast(r, '审批已提交'), 1000);
     expect(responseCode(replay)).toBe(200);
     expect(rpcs).toHaveLength(2);
+  });
+});
+
+describe('WP-S6-3B: bridge WebPush RPCs, vapid-keygen, NotificationDispatcher & WeCom callback wiring', () => {
+  const cleanups: Array<() => Promise<void> | void> = [];
+  const clientSockets: WebSocket[] = [];
+  let sseServer: SseTestServer | null = null;
+  let relay: BlindRelayInstance | null = null;
+  let bridge: HostOutboundBridge | null = null;
+
+  const makeDir = (): string => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), 'synodx-wp3b-'));
+    cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+    return dir;
+  };
+
+  const waitForAsync = async (cond: () => Promise<boolean>, timeoutMs = 5000): Promise<void> => {
+    const start = Date.now();
+    while (!await cond()) {
+      if (Date.now() - start > timeoutMs) throw new Error('wait_for_async_timeout');
+      await new Promise((r) => setTimeout(r, 10));
+    }
+  };
+
+  afterEach(async () => {
+    for (const ws of clientSockets.splice(0)) {
+      if (ws.readyState !== WebSocket.CLOSED) ws.terminate();
+    }
+    if (bridge) { await bridge.stop(); bridge = null; }
+    if (sseServer) { await sseServer.close(); sseServer = null; }
+    if (relay) { await relay.close(); relay = null; }
+    for (const fn of cleanups.splice(0)) await fn();
+  });
+
+  const makeUaKeys = () => {
+    const scalar = randomBytes(32);
+    const ecdh = createECDH('prime256v1');
+    ecdh.setPrivateKey(scalar);
+    const rawPublic = ecdh.getPublicKey();
+    const privateKey = createPrivateKey({
+      key: {
+        kty: 'EC', crv: 'P-256', d: scalar.toString('base64url'),
+        x: rawPublic.subarray(1, 33).toString('base64url'),
+        y: rawPublic.subarray(33, 65).toString('base64url'),
+      },
+      format: 'jwk',
+    });
+    const auth = randomBytes(16);
+    return { p256dh: toBase64Url(rawPublic), auth: toBase64Url(auth), privateKey, rawPublic };
+  };
+
+  const authReaderFor = (store: HostBridgeStore) => () =>
+    readAuthoritativeHostState(store.stateFilePath, store.hostId, store.hostPublicKey);
+
+  const startPushServer = async (
+    decideStatus: (urlPath: string) => number = (u) => (u.includes('/gone') ? 410 : 201),
+  ) => {
+    const requests: Array<{ path: string; headers: IncomingHttpHeaders; body: Buffer }> = [];
+    const server = http.createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on('data', (c: Buffer) => chunks.push(c));
+      req.on('end', () => {
+        const urlPath = req.url ?? '/';
+        requests.push({ path: urlPath, headers: req.headers, body: Buffer.concat(chunks) });
+        res.writeHead(decideStatus(urlPath)).end();
+      });
+    });
+    await new Promise<void>((r) => server.listen(0, '127.0.0.1', () => r()));
+    const port = (server.address() as AddressInfo).port;
+    cleanups.push(() => new Promise<void>((r) => server.close(() => r())));
+    return { url: `http://127.0.0.1:${port}`, requests };
+  };
+
+  const startFakeRelay = async () => {
+    let hostSocket: WebSocket | null = null;
+    const inbound: Record<string, unknown>[] = [];
+    const waiters: Array<(f: Record<string, unknown>) => void> = [];
+    let resolveHost!: (ws: WebSocket) => void;
+    const hostPromise = new Promise<WebSocket>((r) => { resolveHost = r; });
+    const wss = new WebSocketServer({ port: 0, host: '127.0.0.1' });
+    wss.on('connection', (ws) => {
+      hostSocket = ws;
+      ws.send(JSON.stringify({ type: 'welcome', role: 'host', host_online: true, max_frame_bytes: 1048576, server_time: 1 }));
+      resolveHost(ws);
+      ws.on('message', (data) => {
+        const parsed = JSON.parse(data.toString('utf-8')) as Record<string, unknown>;
+        const waiter = waiters.shift();
+        if (waiter) waiter(parsed);
+        else inbound.push(parsed);
+      });
+    });
+    await new Promise<void>((r) => wss.once('listening', () => r()));
+    const port = (wss.address() as AddressInfo).port;
+    cleanups.push(() => {
+      hostSocket?.terminate();
+      return new Promise<void>((r) => wss.close(() => r()));
+    });
+    return {
+      wsUrl: `ws://127.0.0.1:${port}`,
+      waitHost: () => hostPromise,
+      sendToHost(frame: Record<string, unknown>) { hostSocket?.send(JSON.stringify(frame)); },
+      nextFromHost(): Promise<Record<string, unknown>> {
+        const queued = inbound.shift();
+        if (queued) return Promise.resolve(queued);
+        return new Promise((resolve) => waiters.push(resolve));
+      },
+    };
+  };
+
+  const weComSignature = (token: string, timestamp: string, nonce: string, encrypted: string): string =>
+    createHash('sha1').update([token, timestamp, nonce, encrypted].sort().join(''), 'utf8').digest('hex');
+
+  const buildWeComReq = (args: {
+    token: string;
+    aesKey: string;
+    corpId: string;
+    userId: string;
+    eventKey: string;
+    nowSec: number;
+    callbackId: string;
+    msgId: string;
+    remainingMs?: number;
+  }): WeComCallbackReqFrame => {
+    const fields = {
+      ToUserName: args.corpId,
+      FromUserName: args.userId,
+      CreateTime: String(args.nowSec),
+      MsgType: 'event',
+      Event: 'template_card_event',
+      EventKey: args.eventKey,
+      TaskId: 'task-1',
+      AgentID: '1000002',
+      MsgId: args.msgId,
+    };
+    const plaintext = `<xml>${Object.entries(fields).map(([k, v]) => `<${k}><![CDATA[${v}]]></${k}>`).join('')}</xml>`;
+    const encrypted = encryptWeComMessage(args.aesKey, args.corpId, plaintext);
+    const timestamp = String(args.nowSec);
+    const nonce = 'nonce-1';
+    return {
+      type: 'wecom_callback_req',
+      callback_id: args.callbackId,
+      remaining_ms: args.remainingMs ?? 3500,
+      method: 'POST',
+      query: { msg_signature: weComSignature(args.token, timestamp, nonce, encrypted), timestamp, nonce },
+      raw_body: `<xml><ToUserName><![CDATA[${args.corpId}]]></ToUserName><Encrypt><![CDATA[${encrypted}]]></Encrypt></xml>`,
+    };
+  };
+
+  it('AC-S6-01b: SSE -> NotificationDispatcher -> WebPushNotifier -> real loopback push server (aes128gcm, RFC 8030, 410 cleanup, revocation)', async () => {
+    const dir = makeDir();
+    const push = await startPushServer();
+    const vapidKeys = loadOrCreateVapidKeys(dir);
+    const subject = 'mailto:ops@example.com';
+    const store = await HostBridgeStore.open(dir, 'host-wp');
+    const ownerKeys = await generateX25519KeyPair();
+    store.registerDevice({ deviceId: 'dev-owner', deviceToken: 'tok-owner', clientPublicKey: ownerKeys.publicKey, role: 'owner' });
+    const readAuthState = authReaderFor(store);
+    const coordinator = new WebPushSubscriptionCoordinator(dir);
+    const identity = { deviceId: 'dev-owner', clientPublicKey: ownerKeys.publicKey, keyEpoch: 1 };
+    const uaHealthy = makeUaKeys();
+    const uaGone = makeUaKeys();
+    const okEndpoint = `${push.url}/push/ok`;
+    const goneEndpoint = `${push.url}/push/gone`;
+    const subOk = await coordinator.upsertSubscription(identity, { endpoint: okEndpoint, keys: { p256dh: uaHealthy.p256dh, auth: uaHealthy.auth } }, readAuthState);
+    expect(subOk.ok).toBe(true);
+    await coordinator.upsertSubscription(identity, { endpoint: goneEndpoint, keys: { p256dh: uaGone.p256dh, auth: uaGone.auth } }, readAuthState);
+
+    const notifier = buildNotifierFromEnv({
+      env: {},
+      webPush: { vapidKeys, subject, coordinator, readAuthState, allowLoopbackEndpoint: true },
+    });
+    expect(notifier).toBeInstanceOf(NotificationDispatcher);
+    sseServer = await createSseTestServer('ep-wp:99', (req, res) => {
+      if (req.url?.startsWith('/api/v1/mobile/feed') && req.headers.authorization === 'Bearer tok-owner') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true }));
+        return true;
+      }
+      return false;
+    });
+    relay = createBlindRelayServer({ hostSecret: HOST_SECRET, ticketSecret: TICKET_SECRET });
+    const bound = await relay.listen(0, '127.0.0.1');
+    bridge = new HostOutboundBridge({
+      relayWsUrl: bound.wsUrl, relayHostSecret: HOST_SECRET, localSynodxUrl: sseServer.url,
+      store, notifier, enableSseSubscription: true, sseAuthToken: 'sse-secret',
+      sseProjectId: 'proj-1', initialBackoffMs: 30, maxBackoffMs: 60,
+    });
+    await bridge.start();
+    await waitFor(() => sseServer!.requests.length >= 1);
+
+    sseServer.push(
+      'id: ep-wp:1\nevent: delta\ndata: {"event_type":"help_request_opened","state_revision":"30","cursor_id":"ep-wp:1",'
+      + '"payload":{"help_id":"help-1","title":"SECRET RAW PROMPT /Users/june/secret.txt","summary":"Bearer sk-abcdefghijklmnop","project_id":"proj-1"}}\n\n',
+    );
+    await waitFor(() => push.requests.length >= 2, 5000);
+    expect(push.requests).toHaveLength(2);
+    const byPath = new Map(push.requests.map((r) => [r.path, r]));
+    const healthy = byPath.get('/push/ok')!;
+    const gone = byPath.get('/push/gone')!;
+    for (const entry of [healthy, gone]) {
+      expect(entry.headers['content-encoding']).toBe('aes128gcm');
+      expect(entry.headers['content-type']).toBe('application/octet-stream');
+      expect(entry.headers['content-length']).toBe(String(entry.body.byteLength));
+      expect(entry.headers['ttl']).toBe('300');
+      expect(entry.headers['urgency']).toBe('high');
+      const auth = String(entry.headers['authorization']);
+      expect(auth).toMatch(/^vapid t=/);
+      const jwt = /^vapid t=([A-Za-z0-9_.-]+), k=([A-Za-z0-9_-]+)$/.exec(auth)!;
+      const claims = JSON.parse(Buffer.from(fromBase64Url(jwt[1]!.split('.')[1]!)).toString('utf8')) as Record<string, unknown>;
+      expect(claims).toMatchObject({ sub: subject, aud: push.url });
+      expect(jwt[2]).toBe(vapidKeys.publicKey);
+    }
+    const plainHealthy = Buffer.from(decryptWebPushPayload(healthy.body, uaHealthy.privateKey, uaHealthy.rawPublic, fromBase64Url(uaHealthy.auth))).toString('utf8');
+    const plainGone = Buffer.from(decryptWebPushPayload(gone.body, uaGone.privateKey, uaGone.rawPublic, fromBase64Url(uaGone.auth))).toString('utf8');
+    for (const plain of [plainHealthy, plainGone]) {
+      expect(JSON.parse(plain)).toMatchObject({
+        schema: 'synodx-webpush-msg/1', severity: 'action_required', action_kind: 'help_request',
+        project_id: 'proj-1', target_id: 'help-1', title: 'SynodX · proj-1',
+        summary: '有一项协助请求待处理，请打开控制台查看', deep_link_fragment: '#/approvals',
+      });
+      expect(plain).not.toContain('SECRET RAW');
+      expect(plain).not.toContain('sk-abcdefghijklmnop');
+    }
+    await waitForAsync(async () => (await coordinator.listActiveSubscriptions(readAuthState)).length === 1);
+    expect((await coordinator.listActiveSubscriptions(readAuthState))[0]?.endpoint).toBe(okEndpoint);
+
+    // Delayed 410 for a replaced subscriptionId must NOT delete the new subscription.
+    expect(await coordinator.removeOwnSubscription(identity, okEndpoint, readAuthState)).toMatchObject({ ok: true, removed: true });
+    const uaReplacement = makeUaKeys();
+    const replacement = await coordinator.upsertSubscription(identity, {
+      endpoint: okEndpoint, keys: { p256dh: uaReplacement.p256dh, auth: uaReplacement.auth },
+    }, readAuthState);
+    expect(replacement.ok).toBe(true);
+    expect(await coordinator.removeIfMatching({ endpoint: okEndpoint, subscriptionId: subOk.ok ? subOk.subscription_id : 'stale' })).toBe(false);
+    expect(await coordinator.listActiveSubscriptions(readAuthState)).toHaveLength(1);
+    expect(await coordinator.removeIfMatching({
+      endpoint: okEndpoint,
+      subscriptionId: replacement.ok ? replacement.subscription_id : 'none',
+    })).toBe(true);
+    expect(await coordinator.listActiveSubscriptions(readAuthState)).toHaveLength(0);
+
+    // Zero delivery after revocation.
+    await coordinator.upsertSubscription(identity, { endpoint: okEndpoint, keys: { p256dh: uaHealthy.p256dh, auth: uaHealthy.auth } }, readAuthState);
+    await bridge.revokeDeviceAsync('dev-owner');
+    expect(await coordinator.listActiveSubscriptions(readAuthState)).toHaveLength(0);
+    const beforeRevokedPush = push.requests.length;
+    sseServer.push(
+      'id: ep-wp:2\nevent: delta\ndata: {"event_type":"help_request_opened","state_revision":"31","cursor_id":"ep-wp:2",'
+      + '"payload":{"help_id":"help-2","title":"again","project_id":"proj-1"}}\n\n',
+    );
+    await new Promise((r) => setTimeout(r, 200));
+    expect(push.requests.length).toBe(beforeRevokedPush);
+  });
+
+  it('AC-S6-01b: bridge vapid-keygen and bridge info never leak private keys unless requested', async () => {
+    const dir = makeDir();
+    const parsed = parseBridgeCliArgs(['vapid-keygen', '--force', '--show-private-key', '--state-dir', dir]);
+    expect(parsed.errors).toEqual([]);
+    expect(parsed.force).toBe(true);
+    expect(parsed.showPrivateKey).toBe(true);
+    expect(parsed.stateDir).toBe(dir);
+
+    const first = await runBridgeCliCommand(['vapid-keygen', '--state-dir', dir], {});
+    expect(first.exitCode).toBe(0);
+    const firstOut = JSON.parse(first.stdout) as Record<string, unknown>;
+    expect(firstOut.ok).toBe(true);
+    expect(firstOut.created).toBe(true);
+    expect(typeof firstOut.public_key).toBe('string');
+    expect(firstOut.vapid_keys_file).toBe(path.join(dir, 'vapid-keys.json'));
+    expect('private_key' in firstOut).toBe(false);
+    const file = JSON.parse(readFileSync(path.join(dir, 'vapid-keys.json'), 'utf-8')) as { publicKey: string; privateKey: string };
+    expect(firstOut.public_key).toBe(file.publicKey);
+    expect(first.stdout).not.toContain(file.privateKey);
+    if (process.platform !== 'win32') expect(statSync(path.join(dir, 'vapid-keys.json')).mode & 0o777).toBe(0o600);
+
+    const reused = await runBridgeCliCommand(['vapid-keygen', '--state-dir', dir], {});
+    const reusedOut = JSON.parse(reused.stdout) as Record<string, unknown>;
+    expect(reusedOut.created).toBe(false);
+    expect(reusedOut.public_key).toBe(file.publicKey);
+    expect('private_key' in reusedOut).toBe(false);
+
+    const forced = await runBridgeCliCommand(['vapid-keygen', '--state-dir', dir, '--force', '--show-private-key'], {});
+    const forcedOut = JSON.parse(forced.stdout) as Record<string, unknown>;
+    expect(forcedOut.created).toBe(true);
+    expect(forcedOut.public_key).not.toBe(file.publicKey);
+    const nextFile = JSON.parse(readFileSync(path.join(dir, 'vapid-keys.json'), 'utf-8')) as { publicKey: string; privateKey: string };
+    expect(forcedOut.private_key).toBe(nextFile.privateKey);
+
+    await HostBridgeStore.open(dir, 'host-info');
+    const aesKey = randomBytes(32).toString('base64').replace(/=+$/, '');
+    const bindings = JSON.stringify([{ userId: 'u1', deviceId: 'dev-owner', role: 'owner' }]);
+    const infoPlain = JSON.parse((await runBridgeCliCommand(['info', '--state-dir', dir], {
+      WECOM_CORP_ID: 'corp-1',
+      WECOM_CALLBACK_TOKEN: 'tok-callback',
+      WECOM_ENCODING_AES_KEY: aesKey,
+      WECOM_USERID_BINDINGS_JSON: bindings,
+    })).stdout) as Record<string, unknown>;
+    expect(infoPlain).toMatchObject({ ok: true, webpush_enabled: false, wecom_callback_enabled: true });
+    expect(JSON.stringify(infoPlain)).not.toContain('tok-callback');
+    expect(JSON.stringify(infoPlain)).not.toContain(aesKey);
+    expect(JSON.stringify(infoPlain)).not.toContain(bindings);
+    expect(JSON.stringify(infoPlain)).not.toContain(nextFile.privateKey);
+
+    const infoWebPush = JSON.parse((await runBridgeCliCommand(['info', '--state-dir', dir], {
+      WEBPUSH_VAPID_SUBJECT: 'mailto:ops@example.com',
+    })).stdout) as Record<string, unknown>;
+    expect(infoWebPush.webpush_enabled).toBe(true);
+    expect(infoWebPush.wecom_callback_enabled).toBe(false);
+    expect(Object.keys(infoWebPush).sort()).toEqual([
+      'active_devices', 'host_id', 'host_pubkey', 'ok', 'total_devices', 'webpush_enabled', 'wecom_callback_enabled',
+    ]);
+  });
+
+  it('AC-S6-02b: WebPushSubscriptionCoordinator + E2EE RPCs, cross-owner 409, 503 fail-closed, held purge & CLI revoke', async () => {
+    const dir = makeDir();
+    const vapid = generateVapidKeyPair();
+    const store = await HostBridgeStore.open(dir, 'host-rpc');
+    const keysA = await generateX25519KeyPair();
+    const keysB = await generateX25519KeyPair();
+    store.registerDevice({ deviceId: 'dev-a', deviceToken: 'tok-a', clientPublicKey: keysA.publicKey, role: 'owner' });
+    store.registerDevice({ deviceId: 'dev-b', deviceToken: 'tok-b', clientPublicKey: keysB.publicKey, role: 'operator' });
+    const coordinator = new WebPushSubscriptionCoordinator(dir);
+    const readAuthState = authReaderFor(store);
+    const lookupFn = async () => [{ address: '127.0.0.1', family: 4 }];
+    relay = createBlindRelayServer({ hostSecret: HOST_SECRET, ticketSecret: TICKET_SECRET });
+    const bound = await relay.listen(0, '127.0.0.1');
+    bridge = new HostOutboundBridge({
+      relayWsUrl: bound.wsUrl, relayHostSecret: HOST_SECRET, localSynodxUrl: 'http://127.0.0.1:8765',
+      store, webPushCoordinator: coordinator, webPushVapidPublicKey: vapid.publicKey,
+      webPushAllowLoopbackEndpoint: true, webPushLookupFn: lookupFn,
+    });
+    await bridge.start();
+    const clientA = await connectE2eeClient(bound.wsUrl, store, 'dev-a', 'owner', keysA);
+    const clientB = await connectE2eeClient(bound.wsUrl, store, 'dev-b', 'operator', keysB);
+    clientSockets.push(clientA.ws, clientB.ws);
+    const rpc = async (c: typeof clientA, reqId: string, path: string, method: 'GET' | 'POST', body?: Record<string, unknown>) =>
+      sendRpc(c.ws, c.session, c.collector, { schema: RPC_SCHEMA, kind: 'req', req_id: reqId, method, path, body });
+
+    expect(await rpc(clientA, 'vk-1', WEBPUSH_VAPID_KEY_PATH, 'GET')).toMatchObject({
+      status: 200, body: { enabled: true, public_key: vapid.publicKey },
+    });
+    const uaA = makeUaKeys();
+    const uaB = makeUaKeys();
+    const ep1 = 'http://push.example.test/push/ep1';
+    const ep2 = 'http://push.example.test/push/ep2';
+    const subA: WebPushSubscriptionInput = { endpoint: ep1, keys: { p256dh: uaA.p256dh, auth: uaA.auth } };
+    const subB1: WebPushSubscriptionInput = { endpoint: ep1, keys: { p256dh: uaB.p256dh, auth: uaB.auth } };
+    const subB2: WebPushSubscriptionInput = { endpoint: ep2, keys: { p256dh: uaB.p256dh, auth: uaB.auth } };
+    expect(await rpc(clientA, 'sub-bad', WEBPUSH_SUBSCRIBE_PATH, 'POST', {
+      endpoint: 'http://169.254.169.254/push', keys: subA.keys,
+    })).toMatchObject({ status: 400, body: { error: 'invalid_webpush_endpoint' } });
+    const first = await rpc(clientA, 'sub-a1', WEBPUSH_SUBSCRIBE_PATH, 'POST', subA as unknown as Record<string, unknown>);
+    expect(first.status).toBe(200);
+    const subIdA = (first.body as { subscription_id: string }).subscription_id;
+    expect(await rpc(clientA, 'sub-a2', WEBPUSH_SUBSCRIBE_PATH, 'POST', {
+      endpoint: ep1, keys: { p256dh: uaB.p256dh, auth: uaA.auth },
+    })).toMatchObject({ status: 200, body: { ok: true, subscription_id: subIdA } });
+    expect(await rpc(clientB, 'sub-b-conflict', WEBPUSH_SUBSCRIBE_PATH, 'POST', subB1 as unknown as Record<string, unknown>))
+      .toMatchObject({ status: 409, body: { error: 'subscription_endpoint_owned_by_other_device' } });
+    const persistedA = (await coordinator.listActiveSubscriptions(readAuthState)).find((s) => s.endpoint === ep1);
+    expect(persistedA?.keys.p256dh).toBe(uaB.p256dh);
+    expect(persistedA?.deviceId).toBe('dev-a');
+    expect((await rpc(clientB, 'sub-b-ok', WEBPUSH_SUBSCRIBE_PATH, 'POST', subB2 as unknown as Record<string, unknown>)).status).toBe(200);
+    expect(await rpc(clientB, 'unsub-other', WEBPUSH_UNSUBSCRIBE_PATH, 'POST', { endpoint: ep1 }))
+      .toMatchObject({ status: 200, body: { ok: true, removed: false } });
+    expect((await coordinator.listActiveSubscriptions(readAuthState)).some((s) => s.endpoint === ep1 && s.deviceId === 'dev-a')).toBe(true);
+    expect(await rpc(clientA, 'unsub-bad', WEBPUSH_UNSUBSCRIBE_PATH, 'POST', { endpoint: '' }))
+      .toMatchObject({ status: 400, body: { error: 'invalid_endpoint' } });
+    expect(await rpc(clientA, 'unsub-a', WEBPUSH_UNSUBSCRIBE_PATH, 'POST', { endpoint: ep1 }))
+      .toMatchObject({ status: 200, body: { ok: true, removed: true } });
+    expect(await rpc(clientA, 'unsub-a-again', WEBPUSH_UNSUBSCRIBE_PATH, 'POST', { endpoint: ep1 }))
+      .toMatchObject({ status: 200, body: { ok: true, removed: false } });
+
+    // Missing / corrupt / mismatched-host state -> 503 without purging persisted subscriptions.
+    await rpc(clientA, 'sub-hold', WEBPUSH_SUBSCRIBE_PATH, 'POST', subA as unknown as Record<string, unknown>);
+    const subsFile = path.join(dir, 'webpush-subscriptions.json');
+    const subsBytes = readFileSync(subsFile, 'utf-8');
+    const stateFile = path.join(dir, 'bridge-state.json');
+    const stateBytes = readFileSync(stateFile, 'utf-8');
+    writeFileSync(stateFile, '{corrupt', 'utf-8');
+    expect((await rpc(clientA, 'vk-corrupt', WEBPUSH_VAPID_KEY_PATH, 'GET')).status).toBe(503);
+    expect((await rpc(clientA, 'sub-corrupt', WEBPUSH_SUBSCRIBE_PATH, 'POST', subB2 as unknown as Record<string, unknown>)).status).toBe(503);
+    expect((await rpc(clientA, 'unsub-corrupt', WEBPUSH_UNSUBSCRIBE_PATH, 'POST', { endpoint: ep1 })).status).toBe(503);
+    expect(readFileSync(subsFile, 'utf-8')).toBe(subsBytes);
+    const mismatch = JSON.parse(stateBytes) as Record<string, unknown>;
+    mismatch.hostId = 'host-other';
+    writeFileSync(stateFile, JSON.stringify(mismatch), 'utf-8');
+    expect((await rpc(clientA, 'vk-mismatch', WEBPUSH_VAPID_KEY_PATH, 'GET')).status).toBe(503);
+    expect(readFileSync(subsFile, 'utf-8')).toBe(subsBytes);
+    unlinkSync(stateFile);
+    expect((await rpc(clientA, 'vk-missing', WEBPUSH_VAPID_KEY_PATH, 'GET')).status).toBe(503);
+    expect(readFileSync(subsFile, 'utf-8')).toBe(subsBytes);
+    writeFileSync(stateFile, stateBytes, 'utf-8');
+    await waitForAsync(async () => (await coordinator.listActiveSubscriptions(readAuthState)).length === 2);
+
+    // Revoke -> held purge -> same-ID re-pair (higher keyEpoch) survival.
+    await bridge.revokeDeviceAsync('dev-a');
+    await waitForAsync(async () => (await coordinator.listActiveSubscriptions(readAuthState)).length === 1);
+    expect((await coordinator.listActiveSubscriptions(readAuthState))[0]?.deviceId).toBe('dev-b');
+    const keysA2 = await generateX25519KeyPair();
+    const repaired = await store.registerDeviceAsync({
+      deviceId: 'dev-a', deviceToken: 'tok-a2', clientPublicKey: keysA2.publicKey, role: 'owner',
+    });
+    expect(repaired.keyEpoch).toBe(2);
+    const epNew = 'http://push.example.test/push/new-epoch';
+    expect((await coordinator.upsertSubscription({
+      deviceId: 'dev-a', clientPublicKey: keysA2.publicKey, keyEpoch: 2,
+    }, { endpoint: epNew, keys: { p256dh: uaA.p256dh, auth: uaA.auth } }, readAuthState)).ok).toBe(true);
+    expect(await coordinator.removeSubscriptionsUpToEpoch('dev-a', 1)).toBe(0);
+    expect((await coordinator.listActiveSubscriptions(readAuthState)).map((s) => s.endpoint).sort())
+      .toEqual([ep2, epNew].sort());
+
+    // CLI bridge revoke cleans persisted WebPush subscriptions up to the revoked epoch.
+    const cliRevoke = await runBridgeCliCommand(['revoke', '--state-dir', dir, '--device-id', 'dev-b'], {});
+    expect(cliRevoke.exitCode).toBe(0);
+    await waitForAsync(async () => (await coordinator.listActiveSubscriptions(readAuthState)).length === 1);
+    expect((await coordinator.listActiveSubscriptions(readAuthState))[0]?.endpoint).toBe(epNew);
+  });
+
+  it('AC-S6-02b: localClient & mobileFeedAdapter positive resolved_help_ids are strictly validated', async () => {
+    const nativeFeed = (overrides: Record<string, unknown> = {}): Record<string, unknown> => ({
+      schema: MOBILE_FEED_SCHEMA, host_id: 'host-pc', project_id: 'proj-1',
+      inbox_revision: 7, pending_approvals: [], active_tasks: [], latest_cursor: '', ...overrides,
+    });
+    const callNative = async (feed: Record<string, unknown>, inbox: unknown): Promise<Record<string, unknown>> => {
+      const core = await startMockCore((req, res) => {
+        if (req.url?.startsWith('/api/v1/mobile/feed') || req.url?.startsWith('/api/v1/inbox')) {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify(req.url?.startsWith('/api/v1/inbox') ? inbox : feed));
+          return true;
+        }
+        return false;
+      });
+      try {
+        const client = new LoopbackSynodxClient(core.url, { hostId: 'host-pc' });
+        const res = await client.executeRpc({
+          schema: RPC_SCHEMA, kind: 'req', req_id: 'feed', method: 'GET',
+          path: '/api/v1/mobile/feed', query: { project: 'proj-1' },
+        }, 'tok-owner');
+        expect(res.status).toBe(200);
+        return res.body as Record<string, unknown>;
+      } finally {
+        await new Promise<void>((r) => core.server.close(() => r()));
+      }
+    };
+
+    // Exact core wire shape { help_id: 'hlp-123', status: 'resolved' } (no `id` alias!).
+    const exact = await callNative(nativeFeed(), {
+      inbox_revision: 7, project_id: 'proj-1',
+      help_requests: [{ help_id: 'hlp-123', status: 'resolved' }],
+    });
+    expect(exact.resolved_help_ids).toEqual(['hlp-123']);
+
+    // Negative fixture with ONLY { id: 'hlp-999', status: 'resolved' } -> excluded.
+    const idAliasOnly = await callNative(nativeFeed(), {
+      inbox_revision: 7, project_id: 'proj-1',
+      help_requests: [{ id: 'hlp-999', status: 'resolved' }],
+    });
+    expect(idAliasOnly.resolved_help_ids).toBeUndefined();
+
+    // Unsupported statuses at matched revision -> excluded.
+    const unsupported = ['pending', 'unknown', 'approved', 'rejected', 'closed', 'cancelled'];
+    const statuses = await callNative(nativeFeed(), {
+      inbox_revision: 7, project_id: 'proj-1',
+      help_requests: unsupported.map((status) => ({ help_id: `hlp-${status}`, status })),
+    });
+    expect(statuses.resolved_help_ids).toBeUndefined();
+
+    // Identical lossy empty projections -> empty / no fabricated IDs.
+    const empty = await callNative(nativeFeed(), { inbox_revision: 7, project_id: 'proj-1', help_requests: [] });
+    expect(empty.resolved_help_ids).toBeUndefined();
+
+    // Missing or mismatched inbox_revision -> omitted.
+    const missingRev = await callNative(nativeFeed(), {
+      project_id: 'proj-1', help_requests: [{ help_id: 'hlp-123', status: 'resolved' }],
+    });
+    expect(missingRev.resolved_help_ids).toBeUndefined();
+    const mismatchRev = await callNative(nativeFeed(), {
+      inbox_revision: 8, project_id: 'proj-1', help_requests: [{ help_id: 'hlp-123', status: 'resolved' }],
+    });
+    expect(mismatchRev.resolved_help_ids).toBeUndefined();
+
+    // Wrong-project inbox snapshot -> omitted.
+    const wrongProject = await callNative(nativeFeed(), {
+      inbox_revision: 7, project_id: 'proj-other', help_requests: [{ help_id: 'hlp-123', status: 'resolved' }],
+    });
+    expect(wrongProject.resolved_help_ids).toBeUndefined();
+
+    // turn_approval never added to resolved_help_ids.
+    const withTurnApproval = await callNative(nativeFeed({
+      pending_approvals: [{ id: 'turn-1', kind: 'turn_approval', status: 'awaiting_approval', expected_revision: 7 }],
+    }), {
+      inbox_revision: 7, project_id: 'proj-1',
+      help_requests: [{ help_id: 'turn-1', status: 'resolved' }],
+    });
+    expect(withTurnApproval.resolved_help_ids).toBeUndefined();
+
+    // Aggregated 404 fallback path (mobileFeedAdapter).
+    const callAggregated = async (inbox: unknown, turns: unknown) => {
+      const core = await startMockCore((req, res) => {
+        res.writeHead(req.url?.startsWith('/api/v1/inbox') || req.url?.startsWith('/api/v1/turns') ? 200 : 404, {
+          'Content-Type': 'application/json',
+        });
+        res.end(JSON.stringify(req.url?.startsWith('/api/v1/inbox') ? inbox : turns));
+        return true;
+      });
+      try {
+        const result = await fetchAggregatedMobileFeed({
+          fetchJson: async (p) => {
+            const url = `${core.url}${p}`;
+            const response = await fetch(url, { headers: { Authorization: 'Bearer tok-owner' } });
+            return { status: response.status, body: await response.json() };
+          },
+          hostId: 'host-pc', projectId: 'proj-1', latestCursor: '',
+        });
+        return result.body as Record<string, unknown>;
+      } finally {
+        await new Promise<void>((r) => core.server.close(() => r()));
+      }
+    };
+    const turns = { inbox_revision: 9, turns: [], pending_approvals: [] };
+    expect((await callAggregated({
+      inbox_revision: 9, help_requests: [{ help_id: 'hlp-123', status: 'resolved' }],
+    }, turns)).resolved_help_ids).toEqual(['hlp-123']);
+    expect((await callAggregated({
+      inbox_revision: 9, help_requests: [{ id: 'hlp-999', status: 'resolved' }],
+    }, turns)).resolved_help_ids).toBeUndefined();
+    expect((await callAggregated({
+      inbox_revision: 9, help_requests: unsupported.map((status) => ({ help_id: `hlp-${status}`, status })),
+    }, turns)).resolved_help_ids).toBeUndefined();
+    expect((await callAggregated({
+      inbox_revision: 10, help_requests: [{ help_id: 'hlp-123', status: 'resolved' }],
+    }, turns)).resolved_help_ids).toBeUndefined();
+    expect(extractPositiveResolvedHelpIds([{ help_id: 'hlp-1', status: 'resolved' }], 7, 7, new Set(['hlp-1']))).toEqual([]);
+  });
+
+  it('AC-S6-03b: egress-only & tuning-only env disables WeCom callback; partial credentials fail closed', async () => {
+    const dir = makeDir();
+    const store = await HostBridgeStore.open(dir, 'host-wecom-env');
+    const localClient = new LoopbackSynodxClient('http://127.0.0.1:8765', { hostId: store.hostId });
+    const deps = { store, localClient };
+    const aesKey = randomBytes(32).toString('base64').replace(/=+$/, '');
+    const bindings = JSON.stringify([{ userId: 'u1', deviceId: 'dev-1', role: 'owner' }]);
+    expect(resolveWeComCallbackEnv({ WECOM_CORP_ID: 'corp-1' }, deps)).toBeUndefined();
+    expect(resolveWeComCallbackEnv({ WECOM_CALLBACK_DEADLINE_MS: '100', WECOM_MAX_SKEW_SEC: '10' }, deps)).toBeUndefined();
+    expect(resolveWeComCallbackEnv({ WECOM_AGENT_ID: '1000002' }, deps)).toBeUndefined();
+
+    const partials: NodeJS.ProcessEnv[] = [
+      { WECOM_CALLBACK_TOKEN: 'tok' },
+      { WECOM_ENCODING_AES_KEY: aesKey },
+      { WECOM_USERID_BINDINGS_JSON: bindings },
+      { WECOM_CALLBACK_TOKEN: 'tok', WECOM_ENCODING_AES_KEY: aesKey },
+      { WECOM_CALLBACK_TOKEN: 'tok', WECOM_USERID_BINDINGS_JSON: bindings },
+      { WECOM_ENCODING_AES_KEY: aesKey, WECOM_USERID_BINDINGS_JSON: bindings },
+      { WECOM_CALLBACK_TOKEN: 'tok', WECOM_ENCODING_AES_KEY: aesKey, WECOM_USERID_BINDINGS_JSON: bindings },
+      { WECOM_CALLBACK_TOKEN: 'tok', WECOM_ENCODING_AES_KEY: 'short', WECOM_USERID_BINDINGS_JSON: bindings, WECOM_CORP_ID: 'corp-1' },
+      { WECOM_CALLBACK_TOKEN: 'tok', WECOM_ENCODING_AES_KEY: aesKey, WECOM_USERID_BINDINGS_JSON: 'not-json', WECOM_CORP_ID: 'corp-1' },
+      { WECOM_CALLBACK_TOKEN: 'tok', WECOM_ENCODING_AES_KEY: aesKey, WECOM_USERID_BINDINGS_JSON: '[]', WECOM_CORP_ID: 'corp-1' },
+    ];
+    for (const env of partials) expect(() => resolveWeComCallbackEnv(env, deps)).toThrow();
+    for (const deadline of ['0', '2501', '-1', 'abc']) {
+      expect(() => resolveWeComCallbackEnv({
+        WECOM_CALLBACK_TOKEN: 'tok', WECOM_ENCODING_AES_KEY: aesKey,
+        WECOM_USERID_BINDINGS_JSON: bindings, WECOM_CORP_ID: 'corp-1',
+        WECOM_CALLBACK_DEADLINE_MS: deadline,
+      }, deps)).toThrow('invalid_wecom_callback_deadline_ms');
+    }
+    for (const skew of ['0', '-1', 'abc']) {
+      expect(() => resolveWeComCallbackEnv({
+        WECOM_CALLBACK_TOKEN: 'tok', WECOM_ENCODING_AES_KEY: aesKey,
+        WECOM_USERID_BINDINGS_JSON: bindings, WECOM_CORP_ID: 'corp-1',
+        WECOM_MAX_SKEW_SEC: skew,
+      }, deps)).toThrow('invalid_wecom_max_skew_sec');
+    }
+
+    // End-to-end disabled callback replies 503 through HostOutboundBridge.
+    const fakeRelay = await startFakeRelay();
+    for (const env of [
+      { WECOM_CORP_ID: 'corp-1' },
+      { WECOM_CALLBACK_DEADLINE_MS: '300', WECOM_MAX_SKEW_SEC: '120' },
+    ]) {
+      const daemon = await createBridgeDaemonFromEnv({
+        env, stateDir: dir, localSynodxUrl: 'http://127.0.0.1:8765',
+        relayWsUrl: fakeRelay.wsUrl, relayHostSecret: HOST_SECRET,
+      });
+      cleanups.push(() => daemon.bridge.stop());
+      expect(daemon.wecomCallbackHandler).toBeUndefined();
+      await daemon.bridge.start();
+      await fakeRelay.waitHost();
+      fakeRelay.sendToHost({ type: 'wecom_callback_req', callback_id: 'cb-off', remaining_ms: 3000, method: 'GET', query: {} });
+      expect(await fakeRelay.nextFromHost()).toEqual({
+        type: 'wecom_callback_res', callback_id: 'cb-off', status: 503,
+        content_type: 'text/plain; charset=utf-8', body: 'wecom_callback_disabled',
+      });
+      await daemon.bridge.stop();
+      cleanups.pop();
+    }
+
+    // WebPush env fail-closed resolvers.
+    expect(resolveWebPushEnv({}, dir)).toBeUndefined();
+    expect(() => resolveWebPushEnv({ WEBPUSH_VAPID_PUBLIC_KEY: 'pub' }, dir)).toThrow('missing_webpush_vapid_subject');
+    expect(() => resolveWebPushEnv({
+      WEBPUSH_VAPID_SUBJECT: 'mailto:ops@example.com', WEBPUSH_VAPID_PUBLIC_KEY: 'pub',
+    }, dir)).toThrow('incomplete_webpush_vapid_env');
+    expect(() => resolveWebPushEnv({ WEBPUSH_VAPID_SUBJECT: 'mailto:ops@example.com' }, dir))
+      .toThrow('missing_webpush_vapid_keys');
+    const generated = loadOrCreateVapidKeys(dir);
+    expect(resolveWebPushEnv({ WEBPUSH_VAPID_SUBJECT: 'mailto:ops@example.com' }, dir)?.vapidKeys)
+      .toEqual({ publicKey: generated.publicKey, privateKey: generated.privateKey });
+    expect(resolveWebPushEnv({
+      WEBPUSH_VAPID_SUBJECT: 'mailto:ops@example.com',
+      WEBPUSH_VAPID_PUBLIC_KEY: generated.publicKey,
+      WEBPUSH_VAPID_PRIVATE_KEY: generated.privateKey,
+    }, dir)?.subject).toBe('mailto:ops@example.com');
+  });
+
+  it('AC-S6-03b: complete env -> createBridgeDaemonFromEnv wires WeComCallbackHandler through HostOutboundBridge', async () => {
+    const dir = makeDir();
+    const token = 'wecom-token-xyz';
+    const aesKey = randomBytes(32).toString('base64').replace(/=+$/, '');
+    const corpId = 'corp-wecom';
+    const bindings = JSON.stringify([
+      { userId: 'u_owner', deviceId: 'dev-owner', role: 'owner' },
+      { userId: 'u_operator', deviceId: 'dev-operator', role: 'operator' },
+      { userId: 'u_viewer', deviceId: 'dev-viewer', role: 'viewer' },
+    ]);
+    let intentMode: 'ok' | '500' | '429' | 'hang' = 'ok';
+    let intentCount = 0;
+    const intentAuth: string[] = [];
+    const core = await startMockCore((req, res) => {
+      if (req.url?.startsWith('/api/v1/intents') && req.method === 'POST') {
+        intentCount += 1;
+        intentAuth.push(String(req.headers.authorization ?? ''));
+        const chunks: Buffer[] = [];
+        req.on('data', (c: Buffer) => chunks.push(c));
+        req.on('end', () => {
+          if (intentMode === 'hang') return;
+          res.writeHead(intentMode === 'ok' ? 200 : Number(intentMode), { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: intentMode === 'ok' }));
+        });
+        return true;
+      }
+      return false;
+    });
+    cleanups.push(() => new Promise<void>((r) => core.server.close(() => r())));
+    const store = await HostBridgeStore.open(dir, 'host-wecom');
+    for (const [id, role] of [['dev-owner', 'owner'], ['dev-operator', 'operator'], ['dev-viewer', 'viewer']] as const) {
+      const keys = await generateX25519KeyPair();
+      store.registerDevice({ deviceId: id, deviceToken: `tok-${id}`, clientPublicKey: keys.publicKey, role });
+    }
+    const env: NodeJS.ProcessEnv = {
+      WECOM_CORP_ID: corpId,
+      WECOM_CALLBACK_TOKEN: token,
+      WECOM_ENCODING_AES_KEY: aesKey,
+      WECOM_USERID_BINDINGS_JSON: bindings,
+      WECOM_AGENT_ID: '1000002',
+      WECOM_CALLBACK_DEADLINE_MS: '800',
+      WECOM_MAX_SKEW_SEC: '300',
+    };
+    const fakeRelay = await startFakeRelay();
+    const daemon = await createBridgeDaemonFromEnv({
+      env, stateDir: dir, localSynodxUrl: core.url,
+      relayWsUrl: fakeRelay.wsUrl, relayHostSecret: HOST_SECRET,
+    });
+    cleanups.push(() => daemon.bridge.stop());
+    expect(daemon.wecomCallbackHandler).toBeInstanceOf(WeComCallbackHandler);
+    await daemon.bridge.start();
+    await fakeRelay.waitHost();
+
+    const send = async (frame: WeComCallbackReqFrame): Promise<WeComCallbackResFrame> => {
+      fakeRelay.sendToHost(frame as unknown as Record<string, unknown>);
+      return (await fakeRelay.nextFromHost()) as unknown as WeComCallbackResFrame;
+    };
+    const ts = String(Math.floor(Date.now() / 1000));
+    const echostr = encryptWeComMessage(aesKey, corpId, 'verify-echo-123');
+    const challenge = await send({
+      type: 'wecom_callback_req', callback_id: 'cb-get', remaining_ms: 3500, method: 'GET',
+      query: { msg_signature: weComSignature(token, ts, 'nonce-g', echostr), timestamp: ts, nonce: 'nonce-g', echostr },
+    });
+    expect(challenge).toMatchObject({
+      type: 'wecom_callback_res', callback_id: 'cb-get', status: 200,
+      content_type: 'text/plain; charset=utf-8', body: 'verify-echo-123',
+    });
+    const eventKey = encodeWeComActionKey({
+      decision: 'approve', hostId: 'host-wecom', projectId: 'proj-1', expectedRevision: 3, targetId: 'hlp-1',
+    })!;
+    const post = (userId: string, callbackId: string, msgId: string, remainingMs?: number) => buildWeComReq({
+      token, aesKey, corpId, userId, eventKey, nowSec: Number(ts), callbackId, msgId, remainingMs,
+    });
+    expect(await send(post('u_owner', 'cb-owner', 'msg-owner'))).toMatchObject({
+      callback_id: 'cb-owner', status: 200, body: 'success',
+    });
+    expect(intentCount).toBe(1);
+    expect(intentAuth).toEqual(['Bearer tok-dev-owner']);
+    expect(await send(post('u_owner', 'cb-owner-dup', 'msg-owner'))).toMatchObject({
+      callback_id: 'cb-owner-dup', status: 200, body: 'success',
+    });
+    expect(intentCount).toBe(1);
+    expect(await send(post('u_operator', 'cb-op', 'msg-op'))).toMatchObject({ status: 403, body: 'forbidden' });
+    expect(await send(post('u_viewer', 'cb-view', 'msg-view'))).toMatchObject({ status: 403, body: 'forbidden' });
+    expect(intentCount).toBe(1);
+
+    for (const mode of ['500', '429'] as const) {
+      intentMode = mode;
+      expect(await send(post('u_owner', `cb-${mode}`, `msg-${mode}`))).toMatchObject({ status: 503, body: 'retry_later' });
+    }
+    intentMode = 'hang';
+    expect(await send(post('u_owner', 'cb-hang', 'msg-hang'))).toMatchObject({ status: 503, body: 'retry_later' });
+    expect(await send(post('u_owner', 'cb-expired', 'msg-expired', 0))).toMatchObject({ status: 503, body: 'retry_later' });
+    intentMode = 'ok';
+
+    store.revokeDevice('dev-owner');
+    expect(await send(post('u_owner', 'cb-revoked', 'msg-revoked'))).toMatchObject({ status: 403, body: 'forbidden' });
+
+    // WECOM_ENABLE_INTERACTIVE_BUTTONS=true wires WeComNotifier interactive buttons.
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = String(input);
+      return new Response(JSON.stringify(url.includes('gettoken')
+        ? { errcode: 0, access_token: 'access-token' }
+        : { errcode: 0 }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    });
+    const notifier = buildNotifierFromEnv({
+      env: {
+        WECOM_CORP_ID: corpId, WECOM_CORP_SECRET: 'corp-secret',
+        WECOM_AGENT_ID: '1000002', WECOM_TO_USER: 'u1',
+        WECOM_ENABLE_INTERACTIVE_BUTTONS: 'true',
+      },
+    });
+    expect(notifier).toBeInstanceOf(NotificationDispatcher);
+    try {
+      await notifier!.dispatch({
+        severity: 'action_required', project_id: 'proj-1', title: 'SECRET', summary: 'SECRET',
+        action_kind: 'help_request', target_id: 'hlp-1', host_id: 'host-wecom',
+        scope_project_id: 'proj-1', expected_revision: 3, deep_link_fragment: '#/approvals/hlp-1',
+      });
+      const sent = fetchSpy.mock.calls.map((c) => String(c[1]?.body ?? '')).join('\n');
+      expect(sent).toContain('template_card');
+      expect(sent).toContain('button_list');
+    } finally {
+      fetchSpy.mockRestore();
+    }
   });
 });

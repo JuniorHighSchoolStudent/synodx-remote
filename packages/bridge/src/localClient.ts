@@ -1,6 +1,10 @@
 import type { RpcRequestEnvelope, RpcResponseEnvelope } from '@synodx/protocol';
-import { RPC_SCHEMA } from '@synodx/protocol';
-import { fetchAggregatedMobileFeed, type AdapterFetchJson } from './mobileFeedAdapter.js';
+import { isSafeTargetId, MOBILE_FEED_SCHEMA, RPC_SCHEMA } from '@synodx/protocol';
+import {
+  extractPositiveResolvedHelpIds,
+  fetchAggregatedMobileFeed,
+  type AdapterFetchJson,
+} from './mobileFeedAdapter.js';
 
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);
 
@@ -167,6 +171,13 @@ export class LoopbackSynodxClient {
       { method: 'GET', headers, redirect: 'error', signal },
       this.fetchImpl,
     );
+    if (upstream.status === 200 && isValidNativeFeedBody(upstream.body, req.query?.expected_revision)) {
+      try {
+        return await this.attachResolvedHelpIds(req, deviceToken, headers, signal, upstream.body);
+      } catch {
+        return upstream;
+      }
+    }
     if (upstream.status !== 404) return upstream;
     return fetchAggregatedMobileFeed({
       fetchJson: createLoopbackFetchJson(this.baseUrl.toString(), deviceToken, this.fetchImpl),
@@ -175,4 +186,71 @@ export class LoopbackSynodxClient {
       latestCursor: this.getLatestCursor?.() ?? '',
     });
   }
+
+  private async attachResolvedHelpIds(
+    req: RpcRequestEnvelope,
+    deviceToken: string,
+    headers: Record<string, string>,
+    signal: AbortSignal | undefined,
+    feedBody: Record<string, unknown>,
+  ): Promise<JsonFetchResult> {
+    const query = typeof req.query?.project === 'string' ? { project: req.query.project } : undefined;
+    const inbox = await fetchJsonResponse(
+      this.buildTarget('/api/v1/inbox', query),
+      { method: 'GET', headers, redirect: 'error', signal },
+      this.fetchImpl,
+    );
+    if (inbox.status !== 200 || !isRecord(inbox.body)) return { status: 200, body: feedBody };
+    const inboxBody = inbox.body;
+    const feedRevision = feedBody.inbox_revision;
+    if (!isPositiveSafeInt(inboxBody.inbox_revision) || inboxBody.inbox_revision !== feedRevision) {
+      return { status: 200, body: feedBody };
+    }
+    if (
+      typeof inboxBody.project_id === 'string' &&
+      inboxBody.project_id.trim() &&
+      inboxBody.project_id !== feedBody.project_id
+    ) {
+      return { status: 200, body: feedBody };
+    }
+    const pendingApprovalIds = new Set<string>();
+    for (const entry of feedBody.pending_approvals as Array<Record<string, unknown>>) {
+      if (isSafeTargetId(entry.id)) pendingApprovalIds.add(entry.id.trim());
+    }
+    const resolved = extractPositiveResolvedHelpIds(
+      inboxBody.help_requests,
+      inboxBody.inbox_revision,
+      feedRevision,
+      pendingApprovalIds,
+    );
+    if (resolved === undefined || resolved.length === 0) return { status: 200, body: feedBody };
+    return { status: 200, body: { ...feedBody, resolved_help_ids: resolved } };
+  }
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return !!value && typeof value === 'object' && !Array.isArray(value);
+}
+
+function isPositiveSafeInt(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 1;
+}
+
+function isValidNativeFeedBody(body: unknown, queryExpectedRevision?: string): body is Record<string, unknown> {
+  if (!isRecord(body) || body.schema !== MOBILE_FEED_SCHEMA) return false;
+  if (typeof body.host_id !== 'string' || !body.host_id.trim()) return false;
+  if (typeof body.project_id !== 'string' || !body.project_id.trim()) return false;
+  if (!isPositiveSafeInt(body.inbox_revision)) return false;
+  const revision = body.inbox_revision;
+  if (body.expected_revision !== undefined && body.expected_revision !== revision) return false;
+  if (queryExpectedRevision !== undefined && Number(queryExpectedRevision) !== revision) return false;
+  if (!Array.isArray(body.pending_approvals)) return false;
+  for (const entry of body.pending_approvals) {
+    if (!isRecord(entry)) return false;
+    if (typeof entry.id !== 'string' || !entry.id.trim()) return false;
+    if (entry.kind !== 'help_request' && entry.kind !== 'turn_approval') return false;
+    if (typeof entry.status !== 'string' || !entry.status.trim()) return false;
+    if (entry.expected_revision !== undefined && entry.expected_revision !== revision) return false;
+  }
+  return true;
 }
