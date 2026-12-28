@@ -23,11 +23,11 @@ import {
   HostBridgeStore,
   HostOutboundBridge,
   WebPushSubscriptionCoordinator,
+  buildNotifierFromEnv,
   readAuthoritativeHostState,
   runBridgeCliCommand,
 } from '@synodx/bridge';
 import {
-  NotificationDispatcher,
   WebPushNotifier,
   decryptWebPushPayload,
   generateVapidKeyPair,
@@ -218,6 +218,78 @@ function isApprovalIntentCall(call: CoreCall): boolean {
 
 function isVoiceCall(call: CoreCall): boolean {
   return call.path.endsWith('/voice/transcribe') || call.path.endsWith('/voice/intake');
+}
+
+interface VapidPushDeliveryLike {
+  headers: IncomingHttpHeaders;
+}
+
+/**
+ * REV-003: verify EVERY captured push delivery end-to-end — VAPID header shape/key,
+ * ES256 JWT header/claims (`aud`, `sub`, integer `exp` within the expected lifetime window),
+ * cryptographic signature, `aes128gcm` content-encoding, and delivery `TTL`.
+ */
+function verifyVapidPushDelivery(
+  delivery: VapidPushDeliveryLike,
+  expected: {
+    publicKey: string;
+    expectedAudienceOrigin: string;
+    expectedSubject: string;
+    expectedTtlSec: number;
+    expectedJwtTtlSec: number;
+    nowSec: number;
+  },
+): { header: { alg?: string; typ?: string }; claims: { aud?: string; sub?: string; exp?: number }; exp: number } {
+  const authorization = String(delivery.headers.authorization ?? '');
+  const match = /^vapid t=([A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+), k=([A-Za-z0-9_-]+)$/.exec(
+    authorization,
+  );
+  if (!match) throw new Error(`vapid_authorization_malformed: ${authorization}`);
+  expect(match[2]).toBe(expected.publicKey);
+  expect(delivery.headers['content-encoding']).toBe('aes128gcm');
+  expect(Number(delivery.headers.ttl)).toBe(expected.expectedTtlSec);
+
+  const [headerSegment, payloadSegment, signatureSegment] = match[1]!.split('.') as [
+    string,
+    string,
+    string,
+  ];
+  const header = JSON.parse(
+    Buffer.from(fromBase64Url(headerSegment)).toString('utf8'),
+  ) as { alg?: string; typ?: string };
+  expect(header.alg).toBe('ES256');
+  expect(header.typ).toBe('JWT');
+  const claims = JSON.parse(
+    Buffer.from(fromBase64Url(payloadSegment)).toString('utf8'),
+  ) as { aud?: string; sub?: string; exp?: number };
+  expect(claims.aud).toBe(expected.expectedAudienceOrigin);
+  expect(claims.sub).toBe(expected.expectedSubject);
+  expect(typeof claims.exp).toBe('number');
+  expect(Number.isFinite(claims.exp)).toBe(true);
+  expect(Number.isInteger(claims.exp)).toBe(true);
+  const exp = claims.exp as number;
+  expect(exp).toBeGreaterThanOrEqual(expected.nowSec + expected.expectedJwtTtlSec - 60);
+  expect(exp).toBeLessThanOrEqual(expected.nowSec + expected.expectedJwtTtlSec + 60);
+
+  const vapidPublicKeyRaw = Buffer.from(fromBase64Url(expected.publicKey));
+  expect(vapidPublicKeyRaw).toHaveLength(65);
+  expect(vapidPublicKeyRaw[0]).toBe(0x04);
+  const pubKeyObj = createPublicKey({
+    key: {
+      kty: 'EC',
+      crv: 'P-256',
+      x: vapidPublicKeyRaw.subarray(1, 33).toString('base64url'),
+      y: vapidPublicKeyRaw.subarray(33, 65).toString('base64url'),
+    },
+    format: 'jwk',
+  });
+  expect(verify(
+    'sha256',
+    Buffer.from(`${headerSegment}.${payloadSegment}`, 'ascii'),
+    { key: pubKeyObj, dsaEncoding: 'ieee-p1363' },
+    Buffer.from(fromBase64Url(signatureSegment)),
+  )).toBe(true);
+  return { header, claims, exp };
 }
 
 /**
@@ -1448,6 +1520,11 @@ describe('S6 Wave 2D live WebPush delivery & live approval tracker E2E (AC-S6-01
   const PUSH_PATH_DEVICE_2 = '/push/dev2-gone';
   const PUSH_PATH_DEVICE_3 = '/push/dev3-ok';
   const SECRET_PROMPT = 'SECRET_PROMPT_DO_NOT_LEAK';
+  const LIVE_EVENT2_HELP_ID = 'help:s6-live-2';
+  // Defaults from packages/notifier/src/webpush.ts (DEFAULT_DELIVERY_TTL_SEC / DEFAULT_JWT_TTL_SEC),
+  // which is what the production buildNotifierFromEnv(...) assembly path uses.
+  const PRODUCTION_DEFAULT_DELIVERY_TTL_SEC = 300;
+  const PRODUCTION_DEFAULT_JWT_TTL_SEC = 43200;
 
   interface SseLiveCore {
     url: string;
@@ -1748,18 +1825,31 @@ describe('S6 Wave 2D live WebPush delivery & live approval tracker E2E (AC-S6-01
         const coordinator = new WebPushSubscriptionCoordinator(stateDir);
         const vapidKeys = generateVapidKeyPair();
         const subject = 'mailto:ops@example.com';
-        const notifier = new NotificationDispatcher([
-          new WebPushNotifier({
+        // REV-004: build the Bridge notifier through the REAL production factory so
+        // subscription selection, conditional 410 expiration cleanup, and WebPush enablement
+        // wiring all execute through the production assembly path (default TTLs: 300s / 43200s).
+        const completedDispatches: Array<{ targetId: string; settledAt: number }> = [];
+        const innerNotifier = buildNotifierFromEnv({
+          env: {},
+          pwaBaseUrl: PWA_BASE_URL,
+          webPush: {
             vapidKeys,
             subject,
-            getSubscriptions: () => coordinator.listActiveSubscriptions(readAuthState),
-            onSubscriptionExpired: async (info) => { await coordinator.removeIfMatching(info); },
+            coordinator,
+            readAuthState,
             allowLoopbackEndpoint: true,
-            // REV-006: keep delivery TTL (120s) independent from JWT lifetime (3600s).
-            deliveryTtlSec: 120,
-            jwtTtlSec: 3600,
-          }),
-        ]);
+          },
+        });
+        if (!innerNotifier) throw new Error('s6_live_build_notifier_from_env_failed');
+        // REV-002: deterministic completion barrier. NotificationDispatcher.dispatch resolves
+        // only after WebPushNotifier.send has settled Promise.allSettled across ALL recipients.
+        const innerDispatch = innerNotifier.dispatch.bind(innerNotifier);
+        innerNotifier.dispatch = async (summary) => {
+          const result = await innerDispatch(summary);
+          completedDispatches.push({ targetId: summary.target_id, settledAt: Date.now() });
+          return result;
+        };
+        const notifier = innerNotifier;
         const bridge = new HostOutboundBridge({
           relayWsUrl: bound.wsUrl,
           relayHostSecret: HOST_SECRET,
@@ -2001,6 +2091,12 @@ describe('S6 Wave 2D live WebPush delivery & live approval tracker E2E (AC-S6-01
             },
           })}\n\n`,
         );
+        // REV-002: wait on the deterministic dispatch-completion barrier (all recipients settled).
+        await waitForAsyncCondition(
+          () => completedDispatches.some((entry) => entry.targetId === 'help:601'),
+          5000,
+          's6_live_event1_dispatch_settled_timeout',
+        );
         await waitForAsyncCondition(() => push.requests.length >= 3, 5000, 's6_live_webpush_delivery_timeout');
         expect(push.requests).toHaveLength(3);
         const device1Push = push.requests.find((entry) => entry.path === PUSH_PATH_DEVICE_1);
@@ -2012,64 +2108,19 @@ describe('S6 Wave 2D live WebPush delivery & live approval tracker E2E (AC-S6-01
         expect(device1Push!.status).toBe(201);
         expect(device2Push!.status).toBe(410);
         expect(device3Push!.status).toBe(201);
-        for (const entry of [device1Push!, device3Push!, device2Push!]) {
-          const authorization = String(entry.headers.authorization ?? '');
-          expect(authorization).toMatch(/^vapid t=/);
-          expect(entry.headers['content-encoding']).toBe('aes128gcm');
-          expect(String(entry.headers.ttl)).toBe('120');
-          const jwtMatch = /^vapid t=([A-Za-z0-9_.-]+), k=([A-Za-z0-9_-]+)$/.exec(authorization);
-          expect(jwtMatch).not.toBeNull();
-          expect(jwtMatch![2]).toBe(vapidKeys.publicKey);
+        // REV-003 / REV-004: verify the full ES256 VAPID + TTL contract (production defaults)
+        // on EVERY Event 1 delivery: Device 1 (201), Device 2 (410), and Device 3 (201).
+        const event1NowSec = Math.floor(Date.now() / 1000);
+        for (const entry of [device1Push!, device2Push!, device3Push!]) {
+          verifyVapidPushDelivery(entry, {
+            publicKey: vapidKeys.publicKey,
+            expectedAudienceOrigin: push.url,
+            expectedSubject: subject,
+            expectedTtlSec: PRODUCTION_DEFAULT_DELIVERY_TTL_SEC,
+            expectedJwtTtlSec: PRODUCTION_DEFAULT_JWT_TTL_SEC,
+            nowSec: event1NowSec,
+          });
         }
-
-        // REV-006: Device 1's push request carries a real ES256 VAPID JWT whose lifetime
-        // is independent from the 120s delivery TTL.
-        const device1Authorization = String(device1Push!.headers.authorization ?? '');
-        const device1VapidMatch = /^vapid t=([A-Za-z0-9_.-]+), k=([A-Za-z0-9_-]+)$/.exec(device1Authorization);
-        expect(device1VapidMatch).not.toBeNull();
-        expect(device1VapidMatch![2]).toBe(vapidKeys.publicKey);
-        const jwtSegments = device1VapidMatch![1]!.split('.');
-        expect(jwtSegments).toHaveLength(3);
-        const [jwtHeaderSegment, jwtPayloadSegment, jwtSignatureSegment] = jwtSegments as [string, string, string];
-        const jwtHeader = JSON.parse(
-          Buffer.from(fromBase64Url(jwtHeaderSegment)).toString('utf8'),
-        ) as { alg?: string; typ?: string };
-        expect(jwtHeader.alg).toBe('ES256');
-        expect(jwtHeader.typ).toBe('JWT');
-        const jwtClaims = JSON.parse(
-          Buffer.from(fromBase64Url(jwtPayloadSegment)).toString('utf8'),
-        ) as { aud?: string; sub?: string; exp?: number };
-        expect(jwtClaims.aud).toBe(push.url);
-        expect(jwtClaims.sub).toBe(subject);
-        expect(typeof jwtClaims.exp).toBe('number');
-        expect(Number.isFinite(jwtClaims.exp)).toBe(true);
-        expect(Number.isInteger(jwtClaims.exp)).toBe(true);
-        const vapidPublicKeyRaw = Buffer.from(fromBase64Url(vapidKeys.publicKey));
-        expect(vapidPublicKeyRaw).toHaveLength(65);
-        expect(vapidPublicKeyRaw[0]).toBe(0x04);
-        const vapidPublicKey = createPublicKey({
-          key: {
-            kty: 'EC',
-            crv: 'P-256',
-            x: vapidPublicKeyRaw.subarray(1, 33).toString('base64url'),
-            y: vapidPublicKeyRaw.subarray(33, 65).toString('base64url'),
-          },
-          format: 'jwk',
-        });
-        const jwtSignatureValid = verify(
-          'sha256',
-          Buffer.from(`${jwtHeaderSegment}.${jwtPayloadSegment}`, 'ascii'),
-          { key: vapidPublicKey, dsaEncoding: 'ieee-p1363' },
-          Buffer.from(fromBase64Url(jwtSignatureSegment)),
-        );
-        expect(jwtSignatureValid).toBe(true);
-        const device1TtlHeader = device1Push!.headers.ttl;
-        expect(device1TtlHeader).toBe('120');
-        expect(Number(device1TtlHeader)).toBe(120);
-        const nowSec = Math.floor(Date.now() / 1000);
-        const jwtLifetimeRemainingSec = (jwtClaims.exp as number) - nowSec;
-        expect(jwtLifetimeRemainingSec).toBeGreaterThanOrEqual(3540);
-        expect(jwtLifetimeRemainingSec).toBeLessThanOrEqual(3660);
 
         const plainDevice1 = Buffer.from(decryptWebPushPayload(
           device1Push!.body,
@@ -2250,13 +2301,20 @@ describe('S6 Wave 2D live WebPush delivery & live approval tracker E2E (AC-S6-01
             state_revision: '22',
             cursor_id: 'ep-s6-live:3',
             payload: {
-              help_id: 'help:602',
+              help_id: LIVE_EVENT2_HELP_ID,
               title: SECRET_PROMPT,
               summary: SECRET_PROMPT,
               project_id: LIVE_PROJECT,
               expected_revision: 1,
             },
           })}\n\n`,
+        );
+        // REV-002: deterministic completion barrier — wait until the Event 2 dispatch has
+        // completely settled across ALL recipients before asserting final delivery counts.
+        await waitForAsyncCondition(
+          () => completedDispatches.some((entry) => entry.targetId === LIVE_EVENT2_HELP_ID),
+          5000,
+          's6_live_event2_dispatch_settled_timeout',
         );
         // REV-004: deterministic positive dispatch witness — Device 3 receives its 2nd 201
         // delivery while revoked Device 1 receives zero post-revocation deliveries.
@@ -2272,11 +2330,41 @@ describe('S6 Wave 2D live WebPush delivery & live approval tracker E2E (AC-S6-01
         expect(device3DeliveriesAfterRevoke).toHaveLength(2);
         expect(device3DeliveriesAfterRevoke[1]!.status).toBe(201);
         expect(device3DeliveriesAfterRevoke.every((entry) => entry.status === 201)).toBe(true);
+        const secondDevice3Push = device3DeliveriesAfterRevoke[1]!;
+        // REV-003: Event 2 (post-revocation) -> Device 3 (201) also satisfies the full VAPID contract.
+        verifyVapidPushDelivery(secondDevice3Push, {
+          publicKey: vapidKeys.publicKey,
+          expectedAudienceOrigin: push.url,
+          expectedSubject: subject,
+          expectedTtlSec: PRODUCTION_DEFAULT_DELIVERY_TTL_SEC,
+          expectedJwtTtlSec: PRODUCTION_DEFAULT_JWT_TTL_SEC,
+          nowSec: Math.floor(Date.now() / 1000),
+        });
+        // REV-002: decrypt Device 3's 2nd aes128gcm payload and prove it is the
+        // lockscreen_minimal projection of Event 2 (canonical route/target, no secret leak).
+        const plainDevice3Second = Buffer.from(decryptWebPushPayload(
+          secondDevice3Push.body,
+          ua3.privateKey,
+          ua3.rawPublic,
+          fromBase64Url(ua3.auth),
+        )).toString('utf8');
+        expect(JSON.parse(plainDevice3Second)).toMatchObject({
+          schema: 'synodx-webpush-msg/1',
+          severity: 'action_required',
+          action_kind: 'help_request',
+          project_id: LIVE_PROJECT,
+          target_id: LIVE_EVENT2_HELP_ID,
+          title: `SynodX · ${LIVE_PROJECT}`,
+          summary: '有一项协助请求待处理，请打开控制台查看',
+          deep_link_fragment: '#/approvals',
+        });
+        expect(plainDevice3Second).not.toContain(SECRET_PROMPT);
         const device1DeliveriesAfterRevoke = push.requests
           .filter((entry) => entry.path === PUSH_PATH_DEVICE_1);
         expect(device1DeliveriesAfterRevoke).toHaveLength(device1PushCountBeforeRevoke);
         expect(device1DeliveriesAfterRevoke).toHaveLength(1);
         expect(push.requests.filter((entry) => entry.path === PUSH_PATH_DEVICE_2)).toHaveLength(1);
+        expect(push.requests.filter((entry) => entry.path === PUSH_PATH_DEVICE_3)).toHaveLength(2);
         expect(push.requests).toHaveLength(pushCountBeforeRevoke + 1);
       } catch (err) {
         originalFailure = err;
@@ -2287,4 +2375,66 @@ describe('S6 Wave 2D live WebPush delivery & live approval tracker E2E (AC-S6-01
     },
     60_000,
   );
+
+  it('keeps VAPID JWT exp lifetime independent from delivery TTL', async () => {
+    const push = await startLoopbackPushService(() => 201);
+    try {
+      const vapidKeys = generateVapidKeyPair();
+      const subject = 'mailto:ops@example.com';
+      const ua = makeUaKeys();
+      const endpoint = `${push.url}/push/ttl-independent`;
+      const summary = {
+        severity: 'action_required' as const,
+        project_id: 'proj-ttl',
+        title: 'TTL independence',
+        summary: 'TTL independence',
+        action_kind: 'help_request' as const,
+        target_id: 'help:ttl-independent',
+        deep_link_fragment: '#/approvals',
+      };
+      const makeNotifier = (deliveryTtlSec: number, jwtTtlSec: number): WebPushNotifier =>
+        new WebPushNotifier({
+          vapidKeys,
+          subject,
+          getSubscriptions: async () => [{
+            subscriptionId: 'sub-ttl',
+            deviceId: 'mob-ttl',
+            clientPublicKey: 'client-ttl',
+            keyEpoch: 1,
+            endpoint,
+            keys: { p256dh: ua.p256dh, auth: ua.auth },
+          }],
+          allowLoopbackEndpoint: true,
+          deliveryTtlSec,
+          jwtTtlSec,
+        });
+      expect(await makeNotifier(120, 3600).send(summary)).toEqual({ channel: 'webpush', ok: true });
+      expect(await makeNotifier(600, 3600).send(summary)).toEqual({ channel: 'webpush', ok: true });
+      expect(push.requests).toHaveLength(2);
+      const [push120, push600] = push.requests as [PushRequest, PushRequest];
+      const nowSec = Math.floor(Date.now() / 1000);
+      const delivery120 = verifyVapidPushDelivery(push120, {
+        publicKey: vapidKeys.publicKey,
+        expectedAudienceOrigin: push.url,
+        expectedSubject: subject,
+        expectedTtlSec: 120,
+        expectedJwtTtlSec: 3600,
+        nowSec,
+      });
+      const delivery600 = verifyVapidPushDelivery(push600, {
+        publicKey: vapidKeys.publicKey,
+        expectedAudienceOrigin: push.url,
+        expectedSubject: subject,
+        expectedTtlSec: 600,
+        expectedJwtTtlSec: 3600,
+        nowSec,
+      });
+      // Changing delivery TTL (120 -> 600) never changes the VAPID JWT exp lifetime (~3600s).
+      expect(Math.abs(delivery120.exp - delivery600.exp)).toBeLessThanOrEqual(1);
+      expect(delivery120.exp - nowSec).toBeGreaterThan(3000);
+      expect(delivery600.exp - nowSec).toBeGreaterThan(3000);
+    } finally {
+      await push.close();
+    }
+  });
 });

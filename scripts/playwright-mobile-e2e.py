@@ -11,7 +11,6 @@ import ctypes
 import json
 from contextlib import ExitStack
 import os
-import re
 import shutil
 import signal
 import subprocess
@@ -30,6 +29,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 RELAY_CLI = REPO_ROOT / "packages" / "relay" / "dist" / "cli.js"
 BRIDGE_CLI = REPO_ROOT / "packages" / "bridge" / "dist" / "cli.js"
 PWA_INDEX = REPO_ROOT / "packages" / "pwa" / "dist" / "index.html"
+PWA_SW = REPO_ROOT / "packages" / "pwa" / "dist" / "sw.js"
 HOST_SECRET = "e2e-mobile-host-secret-min-16"
 TICKET_SECRET = "e2e-mobile-ticket-secret-min-16"
 MOBILE_FEED_SCHEMA = "synodx-mobile-feed/1"
@@ -47,6 +47,11 @@ SENSITIVE_ROUTE_FAMILIES = (
     ("/egress/", "/egress/wecom"),
     ("/callback/", "/callback/wecom"),
 )
+
+# R3A-REV-001: real same-origin HTTP-cache probe paths.
+CACHE_PROBE_ORDINARY_PATH = "/ordinary-cacheable"
+CACHE_PROBE_SENSITIVE_PATH_SET = frozenset(path for _, path in SENSITIVE_ROUTE_FAMILIES)
+CACHE_PROBE_HTML = b"<!doctype html><html><body>cache-probe</body></html>"
 
 # Win32 job-object constants (S5-WP2-R2-REV-004).
 JOB_OBJECT_BASIC_PROCESS_ID_LIST = 3
@@ -351,6 +356,65 @@ def start_core(state: CoreState) -> ThreadingHTTPServer:
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     return server
+
+
+class CacheProbeState:
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.hits: dict[str, int] = {}
+
+    def record_hit(self, path: str) -> int:
+        with self.lock:
+            hit = self.hits.get(path, 0) + 1
+            self.hits[path] = hit
+            return hit
+
+    def snapshot(self) -> dict[str, int]:
+        with self.lock:
+            return dict(self.hits)
+
+
+def make_cache_probe_handler(state: CacheProbeState,
+                             sw_path: Path) -> type[BaseHTTPRequestHandler]:
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, fmt: str, *args: Any) -> None:
+            return
+
+        def _send(self, status: int, body: bytes, content_type: str,
+                  cache_control: str) -> None:
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Cache-Control", cache_control)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self) -> None:
+            path = self.path.split("?", 1)[0]
+            if path == "/sw.js":
+                try:
+                    body = sw_path.read_bytes()
+                except OSError:
+                    self._send(404, b'{"error":"not_found"}',
+                               "application/json", "no-store")
+                    return
+                self._send(200, body, "application/javascript; charset=utf-8", "no-store")
+                return
+            if path == "/cache-probe.html":
+                self._send(200, CACHE_PROBE_HTML, "text/html; charset=utf-8", "no-store")
+                return
+            if path == CACHE_PROBE_ORDINARY_PATH or path in CACHE_PROBE_SENSITIVE_PATH_SET:
+                hit = state.record_hit(path)
+                body = json.dumps(
+                    {"ok": True, "path": path, "hit": hit}).encode("utf-8")
+                self._send(200, body, "application/json", "public, max-age=3600")
+                return
+            self._send(404, b'{"error":"not_found"}', "application/json", "no-store")
+
+    return Handler
 
 
 # --- Exact 64-bit-safe Win32 job-object structures ---------------------------
@@ -2037,93 +2101,183 @@ def main() -> None:
                 unsafe.get("opened") == [scope_harness.get("expectedDefaultFragmentUrl")],
                 f"sw_unsafe_fragment_not_defaulted:{unsafe.get('opened')}")
 
-            # REV-003 / SUP-003: real installed-worker default-cache HTTP-cache
-            # bypass proof. The controlled page calls default-cache fetch(path)
-            # (no `cache` init option) twice for all 7 sensitive route families.
-            # The installed sw.js must forward each one with cache: 'no-store',
-            # so both fetches reach the context.route counter and the cacheable
-            # 200 responses advance hit 1 -> 2 instead of being HTTP-cached.
-            sensitive_route_hits: dict[str, int] = {}
-            sensitive_route_lock = threading.Lock()
-            route_pattern = re.compile(re.escape(relay_base) + r"/.*")
-
-            def handle_sensitive_route(route: Any) -> None:
-                path = urllib.parse.urlsplit(route.request.url).path
-                if path not in sensitive_paths:
-                    route.continue_()
-                    return
-                with sensitive_route_lock:
-                    hit = sensitive_route_hits.get(path, 0) + 1
-                    sensitive_route_hits[path] = hit
-                route.fulfill(
-                    status=200,
-                    headers={
-                        "Cache-Control": "public, max-age=3600",
-                        "Content-Type": "application/json",
-                    },
-                    body=json.dumps({"ok": True, "hit": hit}),
+            # REV-001: real same-origin HTTP-cache experiment with ZERO Playwright
+            # routing. A Python ThreadingHTTPServer on 127.0.0.1:<ephemeral> serves
+            # sw.js, a probe page, one ordinary cacheable path and all seven
+            # sensitive route families with identical cacheable headers, recording
+            # real per-path HTTP hits.
+            assert_true(PWA_SW.is_file(), "cache_probe_sw_script_missing")
+            probe_state = CacheProbeState()
+            probe_server = ThreadingHTTPServer(
+                ("127.0.0.1", 0), make_cache_probe_handler(probe_state, PWA_SW))
+            probe_server.daemon_threads = True
+            probe_thread = threading.Thread(target=probe_server.serve_forever, daemon=True)
+            probe_thread.start()
+            probe_base = f"http://127.0.0.1:{probe_server.server_address[1]}"
+            probe_context = None
+            try:
+                # Fresh context with NO context.route / page.route calls.
+                probe_context = browser.new_context(viewport={"width": 390, "height": 844})
+                probe_page = probe_context.new_page()
+                probe_page.goto(
+                    f"{probe_base}/cache-probe.html", wait_until="domcontentloaded")
+                probe_page.evaluate(
+                    """async () => {
+                        const reg = await navigator.serviceWorker.register('/sw.js');
+                        await navigator.serviceWorker.ready;
+                        return reg.scope;
+                    }"""
+                )
+                probe_page.reload(wait_until="domcontentloaded")
+                wait_until(
+                    lambda: probe_page.evaluate("() => !!navigator.serviceWorker.controller"),
+                    15000, "cache_probe_sw_controller_missing",
+                )
+                probe_controller_url = probe_page.evaluate(
+                    "() => navigator.serviceWorker.controller.scriptURL")
+                assert_true(
+                    isinstance(probe_controller_url, str)
+                    and probe_controller_url.endswith("/sw.js"),
+                    f"cache_probe_controller_script_url_invalid:{probe_controller_url}",
                 )
 
-            context.route(route_pattern, handle_sensitive_route)
-            try:
-                default_cache_fetches = page_b.evaluate(
+                # Positive HTTP-cache control: two consecutive DEFAULT-cache
+                # fetches (no `cache` init option) of a max-age=3600 response must
+                # reuse Chromium's HTTP cache, so the real server records exactly
+                # one hit and both bodies report hit=1.
+                ordinary_probe = probe_page.evaluate(
+                    """async (path) => {
+                        const url = path + '?v=1';
+                        const first = await fetch(url);
+                        const firstBody = await first.json();
+                        const second = await fetch(url);
+                        const secondBody = await second.json();
+                        return {
+                            firstStatus: first.status,
+                            firstBody,
+                            secondStatus: second.status,
+                            secondBody,
+                        };
+                    }""",
+                    CACHE_PROBE_ORDINARY_PATH,
+                )
+                assert_true(ordinary_probe.get("firstStatus") == 200
+                            and ordinary_probe.get("secondStatus") == 200,
+                            f"http_cache_control_status_invalid:{ordinary_probe}")
+                for label in ("firstBody", "secondBody"):
+                    body = ordinary_probe.get(label) or {}
+                    assert_true(
+                        body.get("ok") is True
+                        and body.get("hit") == 1
+                        and body.get("path") == CACHE_PROBE_ORDINARY_PATH,
+                        f"http_cache_control_body_invalid:{label}:{body}",
+                    )
+                ordinary_hits = probe_state.snapshot().get(CACHE_PROBE_ORDINARY_PATH, 0)
+                assert_true(ordinary_hits == 1,
+                            f"http_cache_control_server_hits_invalid:{ordinary_hits}")
+
+                # All seven sensitive route families: default-cache fetch twice.
+                # The installed sw.js must forward with cache: 'no-store', so both
+                # requests reach the real server (hit 1 then hit 2).
+                sensitive_probe_results = probe_page.evaluate(
                     """async (paths) => {
                         const results = [];
                         for (const path of paths) {
-                            const first = await fetch(path);
-                            const firstText = await first.text();
-                            const second = await fetch(path);
-                            const secondText = await second.text();
+                            const url = path + '?v=1';
+                            const first = await fetch(url);
+                            const firstBody = await first.json();
+                            const second = await fetch(url);
+                            const secondBody = await second.json();
                             results.push({
                                 path,
                                 firstStatus: first.status,
-                                firstText,
+                                firstBody,
                                 secondStatus: second.status,
-                                secondText,
+                                secondBody,
                             });
                         }
                         return results;
                     }""",
                     sensitive_paths,
                 )
-            finally:
-                try:
-                    context.unroute(route_pattern, handle_sensitive_route)
-                except Exception as exc:  # noqa: BLE001
-                    cleanup_errors.append(f"sensitive_route_unroute_failed:{exc}")
+                assert_true(len(sensitive_probe_results) == len(sensitive_paths),
+                            "sw_default_cache_fetch_count_mismatch")
+                sensitive_probe_by_path = {
+                    item.get("path"): item for item in sensitive_probe_results
+                }
+                for token, path in SENSITIVE_ROUTE_FAMILIES:
+                    item = sensitive_probe_by_path.get(path)
+                    assert_true(item is not None,
+                                f"sw_default_cache_path_not_fetched:{token}:{path}")
+                    assert_true(item.get("firstStatus") == 200
+                                and item.get("secondStatus") == 200,
+                                f"sw_default_cache_status_invalid:{path}")
+                    first_body = item.get("firstBody") or {}
+                    second_body = item.get("secondBody") or {}
+                    assert_true(
+                        first_body.get("ok") is True
+                        and first_body.get("hit") == 1
+                        and first_body.get("path") == path,
+                        f"sw_default_cache_first_hit_invalid:{path}:{first_body}",
+                    )
+                    assert_true(
+                        second_body.get("ok") is True
+                        and second_body.get("hit") == 2
+                        and second_body.get("path") == path,
+                        f"sw_default_cache_second_hit_invalid:{path}:{second_body}",
+                    )
+                probe_hits = probe_state.snapshot()
+                for token, path in SENSITIVE_ROUTE_FAMILIES:
+                    assert_true(
+                        probe_hits.get(path, 0) == 2,
+                        f"sw_default_cache_server_hits_invalid:{token}:{path}:"
+                        f"{probe_hits.get(path, 0)}",
+                    )
+                assert_true(
+                    sorted(probe_hits) == sorted(
+                        [CACHE_PROBE_ORDINARY_PATH] + sensitive_paths),
+                    f"http_cache_probe_unexpected_paths:{probe_hits}",
+                )
 
-            assert_true(len(default_cache_fetches) == len(sensitive_paths),
-                        "sw_default_cache_fetch_count_mismatch")
-            default_cache_by_path = {
-                item.get("path"): item for item in default_cache_fetches
-            }
-            for token, path in SENSITIVE_ROUTE_FAMILIES:
-                item = default_cache_by_path.get(path)
-                assert_true(item is not None,
-                            f"sw_default_cache_path_not_fetched:{token}:{path}")
-                assert_true(item.get("firstStatus") == 200
-                            and item.get("secondStatus") == 200,
-                            f"sw_default_cache_status_invalid:{path}")
+                cache_probe_snapshot = probe_page.evaluate(
+                    """async () => {
+                        const names = await caches.keys();
+                        const urls = [];
+                        for (const name of names) {
+                            const cache = await caches.open(name);
+                            const requests = await cache.keys();
+                            for (const request of requests) urls.push(request.url);
+                        }
+                        return { names, urls };
+                    }"""
+                )
+                for name in cache_probe_snapshot.get("names") or []:
+                    for token in sensitive_tokens:
+                        assert_true(token not in name,
+                                    f"sw_default_cache_key_sensitive:{name}")
+                        assert_true(token not in urllib.parse.unquote(name),
+                                    f"sw_default_cache_key_sensitive_decoded:{name}")
+                for stored_url in cache_probe_snapshot.get("urls") or []:
+                    for token in sensitive_tokens:
+                        assert_true(token not in stored_url,
+                                    f"sw_default_cache_sensitive_response_cached:{stored_url}")
+                        assert_true(token not in urllib.parse.unquote(stored_url),
+                                    f"sw_default_cache_sensitive_response_cached_decoded:{stored_url}")
+            finally:
+                if probe_context is not None:
+                    try:
+                        probe_context.close()
+                    except Exception as exc:  # noqa: BLE001
+                        cleanup_errors.append(f"cache_probe_context_close_failed:{exc}")
                 try:
-                    first_body = json.loads(item.get("firstText") or "")
-                    second_body = json.loads(item.get("secondText") or "")
-                except (TypeError, ValueError) as exc:
-                    raise AssertionError(
-                        f"sw_default_cache_body_invalid:{path}:{exc}") from exc
-                assert_true(first_body == {"ok": True, "hit": 1},
-                            f"sw_default_cache_first_hit_invalid:{path}:{first_body}")
-                assert_true(second_body == {"ok": True, "hit": 2},
-                            f"sw_default_cache_second_hit_invalid:{path}:{second_body}")
-                assert_true(sensitive_route_hits.get(path, 0) == 2,
-                            f"sw_default_cache_route_hits_invalid:"
-                            f"{path}:{sensitive_route_hits.get(path, 0)}")
-            assert_true(len(sensitive_route_hits) == 7
-                        and all(sensitive_route_hits.get(path, 0) >= 2
-                                for _, path in SENSITIVE_ROUTE_FAMILIES),
-                        f"sw_default_cache_hits_incomplete:{sensitive_route_hits}")
-            cache_snapshot_after_default_cache = read_cache_storage_snapshot()
-            assert_no_sensitive_cache_entries(
-                "sw_default_cache", cache_snapshot_after_default_cache)
+                    probe_server.shutdown()
+                except Exception as exc:  # noqa: BLE001
+                    cleanup_errors.append(f"cache_probe_server_shutdown_failed:{exc}")
+                try:
+                    probe_server.server_close()
+                except Exception as exc:  # noqa: BLE001
+                    cleanup_errors.append(f"cache_probe_server_close_failed:{exc}")
+                probe_thread.join(timeout=5.0)
             page_b.close()
         finally:
             # Release any armed/held feed gate before closing the browser or servers.
