@@ -5889,8 +5889,9 @@ describe('WP-S6-3 R3 audit regressions (REV-001..011 + SUP-001..002)', () => {
     const bindings: readonly WeComUserIdBinding[] = [{ userId: 'u_owner', deviceId: 'dev-owner', role: 'owner' }];
     const wallClock = Date.now();
     const deadlineAtMs = 100;
-    // Calls: receivedAt, handlePost, begin, initialRemainingMs, pre-dispatch check (= deadline), abort().
-    const monoSequence = [0, 0, 0, 0, deadlineAtMs, deadlineAtMs];
+    // Calls: receivedAt, handlePost, begin, initial fast check, timerDelayMs,
+    // post-auth guard, pre-dispatch check (= deadline), abort().
+    const monoSequence = [0, 0, 0, 0, 0, 0, deadlineAtMs, deadlineAtMs];
     let monoIdx = 0;
     let coreCalls = 0;
     const commitSpy = vi.spyOn(BoundedEventDeduper.prototype, 'commit');
@@ -6240,22 +6241,37 @@ describe('WP-S6-3 R3 audit regressions (REV-001..011 + SUP-001..002)', () => {
       const holder = withStateLock(lockPath, () => lockHeld);
       try {
         if (mode === 'sync') {
-          expect(() => store.revokeDeviceWithEpoch('dev-1', { timeoutMs: 0 })).toThrow('state_lock_timeout');
+          const waitSpy = vi.spyOn(Atomics, 'wait');
+          try {
+            const t0 = Date.now();
+            expect(() => store.revokeDeviceWithEpoch('dev-1', { timeoutMs: 0 }))
+              .toThrow('state_lock_timeout');
+            expect(waitSpy).toHaveBeenCalledTimes(0); // zero retry sleeps: immediate timeout
+            expect(Date.now() - t0).toBeLessThan(50);
+            expect(store.getDevice('dev-1')?.revoked).toBe(false);
+            // Control: without { timeoutMs: 0 } the default timeout retries until the lock is released.
+            waitSpy.mockImplementation(() => { unlinkSync(lockPath); return 'ok'; });
+            expect(store.revokeDeviceWithEpoch('dev-1'))
+              .toMatchObject({ revoked: true, revokedKeyEpoch: 1 });
+            expect(waitSpy.mock.calls.length).toBeGreaterThanOrEqual(1);
+          } finally {
+            waitSpy.mockRestore();
+          }
         } else {
+          const t0 = Date.now();
           await expect(store.revokeDeviceWithEpochAsync('dev-1', { timeoutMs: 0 }))
             .rejects.toThrow('state_lock_timeout');
+          expect(Date.now() - t0).toBeLessThan(50); // immediate, well before the 3000ms default
+          expect(store.getDevice('dev-1')?.revoked).toBe(false);
+          // Control: without { timeoutMs: 0 } the call waits for the 20ms release and succeeds.
+          const releaseTimer = setTimeout(releaseLock, 20);
+          await expect(store.revokeDeviceWithEpochAsync('dev-1'))
+            .resolves.toMatchObject({ revoked: true, revokedKeyEpoch: 1 });
+          clearTimeout(releaseTimer);
         }
-        expect(store.getDevice('dev-1')?.revoked).toBe(false);
       } finally {
         releaseLock();
         await holder;
-      }
-      if (mode === 'sync') {
-        expect(store.revokeDeviceWithEpoch('dev-1', { timeoutMs: 0 }))
-          .toMatchObject({ revoked: true, revokedKeyEpoch: 1 });
-      } else {
-        await expect(store.revokeDeviceWithEpochAsync('dev-1', { timeoutMs: 0 }))
-          .resolves.toMatchObject({ revoked: true, revokedKeyEpoch: 1 });
       }
     }
   });
@@ -6486,6 +6502,197 @@ describe('WP-S6-3 R3 audit regressions (REV-001..011 + SUP-001..002)', () => {
         expect(vi.getTimerCount()).toBe(0);
       }
     } finally {
+      setSpy.mockRestore();
+      clearSpy.mockRestore();
+      commitSpy.mockRestore();
+      abortSpy.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
+  it('S6-WP3-R6-REV-003: controller-prep virtual clock and post-auth expiry guard', async () => {
+    const deadlineAtMs = 100;
+    vi.useFakeTimers();
+    const commitSpy = vi.spyOn(BoundedEventDeduper.prototype, 'commit');
+    const abortSpy = vi.spyOn(BoundedEventDeduper.prototype, 'abort');
+    const setSpy = vi.spyOn(globalThis, 'setTimeout');
+    const clearSpy = vi.spyOn(globalThis, 'clearTimeout');
+    const RealAbortController = globalThis.AbortController;
+    try {
+      vi.setSystemTime(1_700_000_000_000);
+      const setup = async (opts: {
+        authAdvanceMs?: number;
+        revokedDevice?: boolean;
+      }) => {
+        const dir = makeDir();
+        const token = 'wecom-token-r6-virtual';
+        const aesKey = randomBytes(32).toString('base64').replace(/=+$/, '');
+        const corpId = 'corp-r6-virtual';
+        const store = await HostBridgeStore.open(dir, 'host-r6-virtual');
+        const keys = await generateX25519KeyPair();
+        store.registerDevice({
+          deviceId: 'dev-owner', deviceToken: 'tok-owner', clientPublicKey: keys.publicKey, role: 'owner',
+        });
+        if (opts.revokedDevice) store.revokeDevice('dev-owner');
+        let authOk = await readAuthoritativeHostState(store.stateFilePath, store.hostId, store.hostPublicKey);
+        if (!authOk.ok) throw new Error('state_unavailable');
+        const bindings: readonly WeComUserIdBinding[] = [{ userId: 'u_owner', deviceId: 'dev-owner', role: 'owner' }];
+        let authCalls = 0;
+        let rpcCalls = 0;
+        let abortEvents = 0;
+        let capturedSignal: AbortSignal | undefined;
+        let releaseRpc!: (res: RpcResponseEnvelope) => void;
+        let hangRpc = true;
+        const handler = new WeComCallbackHandler({
+          token, encodingAesKey: aesKey, corpId, hostId: 'host-r6-virtual',
+          hostPublicKey: store.hostPublicKey, stateFilePath: store.stateFilePath,
+          bindings, callbackDeadlineMs: deadlineAtMs,
+          nowMs: () => Date.now(),
+          monotonicNowMs: () => Date.now(),
+          readAuthoritativeState: async () => {
+            authCalls += 1;
+            if (authCalls === 1 && opts.authAdvanceMs) vi.setSystemTime(Date.now() + opts.authAdvanceMs);
+            return authOk;
+          },
+          localClient: {
+            executeRpc: (_rpc, _deviceToken, rpcOpts) => {
+              rpcCalls += 1;
+              capturedSignal = rpcOpts?.signal;
+              capturedSignal?.addEventListener('abort', () => { abortEvents += 1; });
+              if (!hangRpc) return Promise.resolve(okRpcResponse());
+              return new Promise<RpcResponseEnvelope>((resolve) => { releaseRpc = resolve; });
+            },
+          },
+        });
+        const eventKey = encodeWeComActionKey({
+          decision: 'approve', hostId: 'host-r6-virtual', projectId: 'proj-1',
+          expectedRevision: 3, targetId: 'hlp-1',
+        })!;
+        const post = (callbackId: string, msgId: string) => buildWeComReq({
+          token, aesKey, corpId, userId: 'u_owner', eventKey,
+          nowSec: Math.floor(Date.now() / 1000), callbackId, msgId, remainingMs: deadlineAtMs,
+        });
+        return {
+          post, handler,
+          getRpcCalls: () => rpcCalls,
+          getSignal: () => capturedSignal,
+          getAbortEvents: () => abortEvents,
+          releaseRpc: (res: RpcResponseEnvelope) => releaseRpc(res),
+          allowRpcSuccess: () => { hangRpc = false; },
+          makeDeviceValid: async () => {
+            store.registerDevice({
+              deviceId: 'dev-owner', deviceToken: 'tok-owner', clientPublicKey: keys.publicKey, role: 'owner',
+            });
+            const next = await readAuthoritativeHostState(store.stateFilePath, store.hostId, store.hostPublicKey);
+            if (!next.ok) throw new Error('state_unavailable');
+            authOk = next;
+          },
+        };
+      };
+      const stubControllerPrep = (prepMs: number) => {
+        globalThis.AbortController = class extends RealAbortController {
+          constructor() {
+            super();
+            vi.advanceTimersByTime(prepMs);
+          }
+        } as unknown as typeof AbortController;
+      };
+
+      // Case C: +40ms AbortController prep inside budget -> single 60ms timer installed.
+      {
+        stubControllerPrep(40);
+        const ctx = await setup({});
+        const commitBefore = commitSpy.mock.calls.length;
+        const abortBefore = abortSpy.mock.calls.length;
+        const setStart = setSpy.mock.calls.length;
+        const clearStart = clearSpy.mock.calls.length;
+        const pending = ctx.handler.handleRequest(ctx.post('cb-c', 'msg-c'));
+        expect(setSpy.mock.calls.slice(setStart).map((c) => c[1])).toEqual([60]);
+        const opened = setSpy.mock.results.slice(setStart).map((r) => r.value);
+        await vi.advanceTimersByTimeAsync(59);
+        expect(ctx.getRpcCalls()).toBe(1);
+        expect(ctx.getSignal()?.aborted).toBe(false);
+        expect(ctx.getAbortEvents()).toBe(0);
+        expect(clearSpy.mock.calls.slice(clearStart)).toHaveLength(0);
+        await vi.advanceTimersByTimeAsync(1); // exact t = 100ms receipt deadline
+        expect(ctx.getSignal()?.aborted).toBe(true);
+        expect(ctx.getAbortEvents()).toBe(1);
+        expect(await pending).toMatchObject({
+          status: 503, content_type: 'text/plain; charset=utf-8', body: 'retry_later',
+        });
+        expect(abortSpy).toHaveBeenCalledTimes(abortBefore + 1);
+        expect(abortSpy.mock.calls[abortBefore]?.[0]).toBe('msgid:msg-c');
+        expect(commitSpy).toHaveBeenCalledTimes(commitBefore);
+        expect(clearSpy.mock.calls.slice(clearStart).map((c) => c[0])).toEqual([opened[0]]);
+        expect(vi.getTimerCount()).toBe(0);
+        ctx.releaseRpc(okRpcResponse());
+        await vi.advanceTimersByTimeAsync(0);
+        expect(commitSpy).toHaveBeenCalledTimes(commitBefore);
+        expect(abortSpy).toHaveBeenCalledTimes(abortBefore + 1);
+        ctx.allowRpcSuccess();
+        globalThis.AbortController = RealAbortController;
+        expect(await ctx.handler.handleRequest(ctx.post('cb-c-retry', 'msg-c'))).toMatchObject({
+          status: 200, body: 'success',
+        });
+        expect(ctx.getRpcCalls()).toBe(2);
+        expect(commitSpy).toHaveBeenCalledTimes(commitBefore + 1);
+        expect(abortSpy).toHaveBeenCalledTimes(abortBefore + 1);
+        expect(vi.getTimerCount()).toBe(0);
+      }
+
+      // Case D: +101ms controller prep crosses deadline -> ZERO timers, ZERO executeRpc, 503, 1 abort.
+      {
+        stubControllerPrep(101);
+        const ctx = await setup({});
+        const commitBefore = commitSpy.mock.calls.length;
+        const abortBefore = abortSpy.mock.calls.length;
+        const setStart = setSpy.mock.calls.length;
+        expect(await ctx.handler.handleRequest(ctx.post('cb-d', 'msg-d'))).toMatchObject({
+          status: 503, content_type: 'text/plain; charset=utf-8', body: 'retry_later',
+        });
+        expect(setSpy.mock.calls.slice(setStart)).toHaveLength(0);
+        expect(ctx.getRpcCalls()).toBe(0);
+        expect(abortSpy).toHaveBeenCalledTimes(abortBefore + 1);
+        expect(abortSpy.mock.calls[abortBefore]?.[0]).toBe('msgid:msg-d');
+        expect(commitSpy).toHaveBeenCalledTimes(commitBefore);
+        expect(vi.getTimerCount()).toBe(0);
+        ctx.allowRpcSuccess();
+        globalThis.AbortController = RealAbortController;
+        expect(await ctx.handler.handleRequest(ctx.post('cb-d-retry', 'msg-d'))).toMatchObject({
+          status: 200, body: 'success',
+        });
+        expect(ctx.getRpcCalls()).toBe(1);
+        expect(vi.getTimerCount()).toBe(0);
+      }
+
+      // Case E: authorization crosses deadline with a revoked device BEFORE timer callback -> 503, no FORBIDDEN commit.
+      {
+        globalThis.AbortController = RealAbortController;
+        const ctx = await setup({ revokedDevice: true, authAdvanceMs: deadlineAtMs });
+        const commitBefore = commitSpy.mock.calls.length;
+        const abortBefore = abortSpy.mock.calls.length;
+        const setStart = setSpy.mock.calls.length;
+        const pending = ctx.handler.handleRequest(ctx.post('cb-e', 'msg-e'));
+        expect(setSpy.mock.calls.slice(setStart).map((c) => c[1])).toEqual([deadlineAtMs]);
+        expect(await pending).toMatchObject({
+          status: 503, content_type: 'text/plain; charset=utf-8', body: 'retry_later',
+        });
+        expect(ctx.getRpcCalls()).toBe(0);
+        expect(abortSpy).toHaveBeenCalledTimes(abortBefore + 1);
+        expect(abortSpy.mock.calls[abortBefore]?.[0]).toBe('msgid:msg-e');
+        expect(commitSpy).toHaveBeenCalledTimes(commitBefore);
+        expect(vi.getTimerCount()).toBe(0);
+        await ctx.makeDeviceValid();
+        ctx.allowRpcSuccess();
+        expect(await ctx.handler.handleRequest(ctx.post('cb-e-retry', 'msg-e'))).toMatchObject({
+          status: 200, body: 'success',
+        });
+        expect(ctx.getRpcCalls()).toBe(1);
+        expect(commitSpy).toHaveBeenCalledTimes(commitBefore + 1);
+        expect(vi.getTimerCount()).toBe(0);
+      }
+    } finally {
+      globalThis.AbortController = RealAbortController;
       setSpy.mockRestore();
       clearSpy.mockRestore();
       commitSpy.mockRestore();

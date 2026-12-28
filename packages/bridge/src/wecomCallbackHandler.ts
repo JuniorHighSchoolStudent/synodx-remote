@@ -218,22 +218,26 @@ export class WeComCallbackHandler {
     deadlineMonoMs: number,
   ): Promise<WeComCallbackResFrame> {
     const settlement = this.beginSettlement(parsed.eventId, attemptId);
-    const initialRemainingMs = deadlineMonoMs - this.monotonicNowMs();
-    if (initialRemainingMs <= 0) {
+    if (deadlineMonoMs - this.monotonicNowMs() <= 0) {
       settlement.abort();
       return reply(req.callback_id, 503, 'retry_later');
     }
     const deadlineController = new AbortController();
     let deadlineExpired = false;
-    let resolveDeadline: ((value: 'expired') => void) | undefined;
+    let resolveDeadline!: (value: 'expired') => void;
     const deadlinePromise = new Promise<'expired'>((resolve) => {
       resolveDeadline = resolve;
     });
+    const timerDelayMs = deadlineMonoMs - this.monotonicNowMs();
+    if (timerDelayMs <= 0) {
+      settlement.abort();
+      return reply(req.callback_id, 503, 'retry_later');
+    }
     const deadlineTimer = setTimeout(() => {
       deadlineExpired = true;
       deadlineController.abort();
-      resolveDeadline?.('expired');
-    }, initialRemainingMs);
+      resolveDeadline('expired');
+    }, timerDelayMs);
     const gate: DeadlineGate = {
       signal: deadlineController.signal,
       promise: deadlinePromise,
@@ -248,8 +252,14 @@ export class WeComCallbackHandler {
           this.config.hostPublicKey,
         );
       void authPromise.catch(() => undefined);
-      const auth = await Promise.race([authPromise, deadlinePromise]);
-      if (gate.expired() || gate.signal.aborted || auth === 'expired' || !auth.ok) {
+      const authResult = await Promise.race([authPromise, gate.promise]);
+      if (gate.expired() || gate.signal.aborted || deadlineMonoMs - this.monotonicNowMs() <= 0
+        || authResult === 'expired') {
+        settlement.abort();
+        return reply(req.callback_id, 503, 'retry_later');
+      }
+      const auth = authResult;
+      if (!auth.ok) {
         settlement.abort();
         return reply(req.callback_id, 503, 'retry_later');
       }
