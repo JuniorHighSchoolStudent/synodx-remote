@@ -9,7 +9,7 @@ doc_type: reference
 
 - **范围**：定义 `synodx-remote` 各组件之间及与 `synodx` 宿主机控制面的线级协议、加密规范、配对载体、RPC 信封与通知契约。
 - **维护责任 / 权威**：`protocol_contract_owner`；公开 Schema 变更须同步更新本文件及 `.synodx/doc-code-bindings.json`。
-- **状态**：有效（v1 基线含 S1–S3 增量，已由 `@synodx/protocol`、`@synodx/relay`、`@synodx/bridge`、`@synodx/notifier` 与 `@synodx/pwa` 实现并测试覆盖）。
+- **状态**：有效（v1 基线含 S1–S5 增量，已由 `@synodx/protocol`、`@synodx/relay`、`@synodx/bridge`、`@synodx/notifier` 与 `@synodx/pwa` 实现并测试覆盖；S5 引入 Relay 生产加固：健康/指标端点、三层速率限制与可信代理、有界环形缓冲与逐出水位线、`1001` 单一截止时间优雅排空）。
 
 ---
 
@@ -76,6 +76,28 @@ sequenceDiagram
 ### 2.3 补帧与配额
 - 单帧负载上限默认 `512 KiB`。
 - 环形缓冲按 `(host_id, channel_id, recipient)` 仅保存密文，默认上限 `256` 帧、TTL `10 分钟`；重连传入 `after_seq` 自动补发缺漏帧，超出窗口返回 `resync_required`。
+
+### 2.4 健康与指标 HTTP 端点（S5 生产加固）
+- `GET /health`：活跃时返回 HTTP `200`（`{ ok: true, draining: false, mode: 'zero_knowledge_blind_relay', online_hosts, online_clients, routed_frames }`）；进入优雅排空后立即返回 HTTP `503`（`{ ok: false, draining: true, ... }`），供容器健康检查与负载均衡摘流。
+- `GET /metrics`：须携带 `X-Synodx-Relay-Auth: Bearer <RELAY_HOST_SECRET>`，否则返回 HTTP `401`（`unauthorized`）；授权后返回 `200` 的 `synodx-relay-metrics/1` 快照：
+  - `counters` 仅含严格聚合数值计数器：`routed_frames`、`replayed_frames`、`resync_required_count`、`revoked_channels`、`auth_rejected_count`、`rate_limited_upgrades`、`rate_limited_frames`、`rate_limited_egress`、`connection_cap_rejected`、`schema_violations`、`identity_mismatches`、`wecom_egress_ok`、`wecom_egress_err`。
+  - 实时 gauge 字段：`draining`、`uptime_sec`、`online_hosts`、`online_clients`、`buffered_bytes`、`buffered_buckets`（及 `mode: 'zero_knowledge_blind_relay'`）。
+  - **零 PII 不变量**：快照严禁包含 `host_id`、`device_id`、IP 地址、token、`relay_ticket` 或任何密文/业务 payload。
+
+### 2.5 速率限制、可信代理与连接上限
+- **Upgrade 限速**（`RELAY_UPGRADE_RATE_PER_SEC` / `RELAY_UPGRADE_BURST`，默认 `10/s`、突发 `30`）：在 `relay_ticket` 验签之前按客户端 IP 执行令牌桶检查，超限返回 HTTP `429` + `Retry-After` 并直接拒绝 socket。`X-Forwarded-For` / `X-Real-IP` 仅在 peer IP 命中 `RELAY_TRUSTED_PROXIES`（规范化 IPv4/IPv6/CIDR，按最右非可信跳解析）时采信，否则忽略；peer IP 缺失或不可解析时 fail-closed 返回 HTTP `403`。令牌桶映射硬上限 `maxTrackedKeys = 4096`：仅回收已回满的空闲桶，全部为活跃桶时 fail-closed 拒绝。
+- **密文帧限速**（`RELAY_FRAME_RATE_PER_SEC` / `RELAY_FRAME_BURST`，默认 `60/s`、突发 `120`）：按 `(hostId, role, deviceId)` 会话主体分桶；超限仅下发非致命控制帧 `{ type: 'error', code: 'rate_limit_exceeded', message: 'Frame rate limit exceeded' }`，不关闭 WebSocket、不入环形缓冲，且不破坏单调 E2EE `seq`。
+- **Relay 全局企业微信出口限速**（`POST /egress/wecom`，`RELAY_EGRESS_RATE_PER_SEC` / `RELAY_EGRESS_BURST`，默认 `5/s`、突发 `20`）：在鉴权后、上游 `https://qyapi.weixin.qq.com` 请求前执行全局令牌桶，超限返回 HTTP `429` + `Retry-After`；排空期间返回 HTTP `503`（`{ ok: false, error: 'relay_draining' }`）。
+- **连接上限**：`RELAY_MAX_HOSTS`（跨在线 Host 与离线 Host 的 Client 统计唯一 `hostId` 命名空间，默认 `64`）与 `RELAY_MAX_CLIENTS_PER_HOST`（单 Host 客户端上限，默认 `32`）；超限以 HTTP `503` 拒绝新 Upgrade，同 ID `4001 replaced_by_newer_host` / `replaced_by_newer_client` 替换重连豁免。
+
+### 2.6 有界密文环形缓冲与逐出水位线
+- 除每桶 `256` 帧 / `10 分钟` TTL 外，新增全局字节上限 `maxBufferedBytes = 32 MiB` 与桶数上限 `maxBufferedBuckets = 512`，按最旧写入顺序逐出，防止内存放大。
+- 每桶维护 `evictedSeqWatermark`（已被逐出帧的最高 `seq`，初始 `0`）；重连拉取 `afterSeq` 时若 `afterSeq < evictedSeqWatermark`（严格 `<`，保证 `afterSeq === evictedSeqWatermark` 时合法补帧仍可用）、`afterSeq > latestSeq` 或桶已不存在且 `afterSeq > 0`，返回 `resync_required` 提示客户端重拉完整快照；否则按 `replay`（`afterSeq === latestSeq` 为 `up_to_date`）补发。
+
+### 2.7 优雅停机排空（WS `1001`）
+- `SIGINT` / `SIGTERM` 或 `relay.close({ drainTimeoutMs })` 触发后立即置 `draining = true`（`GET /health` 返回 `503`，新 Upgrade 与 `POST /egress/wecom` 均以 `503` 拒绝）。
+- 向每个已连接的 Host / Client WebSocket 仅发送一次关闭帧 `1001 relay_shutting_down`，并等待活跃连接与在途 WeCom egress 结束。
+- 所有阶段共享单一绝对截止时间 `RELAY_DRAIN_TIMEOUT_MS`（默认 `3000ms`）：到期即中止在途 WeCom egress 并销毁未完成的 pending Upgrade socket，确保停机有界。
 
 ---
 

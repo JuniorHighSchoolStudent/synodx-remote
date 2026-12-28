@@ -7,10 +7,16 @@
 ### Added
 
 - **SynodX 规范状态管理与治理门禁基线（S4）**：补齐 `CHANGELOG.md`、`docs/roadmap.md` 与 `docs/roadmap-archive.md` 双表切片 DAG、`.synodx/doc-code-bindings.json` 与 `.synodx/state-governance-policy.json` 声明式治理配置、零依赖 Node 治理门禁脚本（`scripts/check-governance.mjs` + `npm run check:governance`）、`.githooks/pre-push` 及可移植 `post-merge`/`post-commit` 状态投影钩子。
+- **S5（Relay 生产加固、真实全栈与移动端 E2E、部署模板与 CI 闭环）**：
+  - `@synodx/relay`：`TokenBucketRateLimiter`（有界硬上限 `maxTrackedKeys = 4096` 与 fail-closed）、规范化 `RELAY_TRUSTED_PROXIES`（IPv4/IPv6/CIDR 与最右非可信跳）、`GET /health` 与 `GET /metrics`（`synodx-relay-metrics/1`，鉴权保护且零 PII）、三层速率限制与连接上限、全局密文字节/桶上限与 `evictedSeqWatermark`、`1001` 单一截止时间优雅排空；模块拆分（`legacy_function_caps` 清零）。
+  - 全栈与移动端 E2E：`testDomFixture.ts`、`fullStack.e2e.test.ts`、`liveStack.e2e.test.ts`、`scripts/live-e2e.mjs`（`--mock-core` / `--real-core`）及 `scripts/playwright-mobile-e2e.py`（390×844 真实 Chromium WebCrypto E2EE）。
+  - 部署模板与守护脚本：三端 CLI 环境变量对齐（`deploy/.env.example`）、`deploy/docker-compose.relay.yml` 健康检查与优雅停机、systemd / launchd / Windows Task Scheduler 守护模板及 `scripts/deploy-templates.test.ts` 回归门禁。
+  - 增量测试与 CI：`scripts/test-affected.mjs` 传递上游闭包与 `deploy/**` 映射，`.github/workflows/ci.yml` 新增 `--mock-core` 冒烟、`playwright-mobile-e2e` 与 `docker-smoke` 作业。
 
 ### Changed
 
 - 同步刷新 [docs/architecture.md](docs/architecture.md)、[docs/protocol-v1.md](docs/protocol-v1.md) 与 [README.md](README.md)，对齐 S1–S3 已合入能力（SSE 游标订阅、扫码配对 CLI 与重启安全 E2EE 续传、飞书 `pbbp2` 出站长连接双向审批、多宿主机切换与深度链接）及四层状态管理边界。
+- 更新 [README.md](README.md)、[docs/protocol-v1.md](docs/protocol-v1.md)、`package.json`、`packages/relay/src/index.ts` 与 `.synodx/doc-code-bindings.json`，对齐 S5 Relay 生产加固契约及全栈/移动端 E2E 验证入口。
 
 ## [0.1.0] - 2026-12-27
 

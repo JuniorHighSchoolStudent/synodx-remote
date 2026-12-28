@@ -11,12 +11,12 @@
         "独立开发与验证",
         "自托管部署"
       ],
-      "doc_sha256": "d99cc6236582538a847745296c6ca40e95fc8db5b5f0e81e780db882cc55e39a",
+      "doc_sha256": "0c85bf93acd33cbb422f035c2aecd9478ad018b43500e9e3f92213db26e6d48b",
       "bound_code_paths": [
         "package.json",
         "packages/bridge/src/cliCommands.ts"
       ],
-      "bound_code_digest": "d9972b9cf57ef05e675a812252c4c93a16f2445f592a4b95e3316c9b326a5c61"
+      "bound_code_digest": "d37e4bc5d0cf1e3cf18a22ec3b77d01ba877be59e637a0803f354d7ca54ec3f0"
     },
     {
       "doc_slot": "architecture_contract",
@@ -37,7 +37,7 @@
         "packages/bridge/src/index.ts",
         "packages/pwa/src/lib/transport.ts"
       ],
-      "bound_code_digest": "1600914dab5def4899ed514749da2dc76032eae5d707638fb71e578a0aa4ac15"
+      "bound_code_digest": "dc9cfde0915b21d1d6bfeca5749382bd426f58ed4322d70c828563d20739f997"
     },
     {
       "doc_slot": "protocol_v1_contract",
@@ -50,7 +50,7 @@
         "4. 密文内 RPC 与事件协议（`synodx-rpc/1`）",
         "5. 脱敏通知与卡片回调契约"
       ],
-      "doc_sha256": "866dedbc849b98207de4dbe868ae85c2c6d3ab9e66a72c36171ab8bba333d72d",
+      "doc_sha256": "81b911d9f63827dbf9a30705c39e47349615280ac1bde010fb0763e4d058b218",
       "bound_code_paths": [
         "packages/protocol/src/types.ts",
         "packages/protocol/src/e2ee.ts",
@@ -58,7 +58,7 @@
         "packages/protocol/src/sanitize.ts",
         "packages/protocol/src/ticket.ts"
       ],
-      "bound_code_digest": "56779d1eae17f7f656aea5407c0079e98d83b58f7411075daa7a885da613ba12"
+      "bound_code_digest": "3194e43462627e19b7c7ae662f56e49fc51ed298efe1c7353f7fc128f3966b21"
     },
     {
       "doc_slot": "roadmap_plan",
@@ -75,7 +75,7 @@
         "scripts/check-governance.mjs",
         "scripts/test-affected.mjs"
       ],
-      "bound_code_digest": "1f61519f4561377d703786f1c25b25a1979ec217591a810c299aa4f82004c695"
+      "bound_code_digest": "7e3e052a8e9653bd131454980d5499fcb9ee42d304d8bd44d7e7d8c045316ebe"
     },
     {
       "doc_slot": "roadmap_archive",
