@@ -17,6 +17,19 @@ function isValidExpectedRevision(value: unknown): value is number {
 }
 
 /**
+ * Resolve a strictly validated scope identifier for `lockscreen_minimal` from the
+ * raw input before `sanitizeNotifySummary`'s `'unknown-project'` default can mask it.
+ */
+function resolveLockscreenProjectId(raw: unknown): string {
+  const rawObj = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>;
+  const scopeId = isSafeProjectScopeId(rawObj.scope_project_id) ? rawObj.scope_project_id.trim() : '';
+  if (scopeId && scopeId !== 'unknown-project') return scopeId;
+  const projectId = isSafeProjectScopeId(rawObj.project_id) ? rawObj.project_id.trim() : '';
+  if (projectId && projectId !== 'unknown-project') return projectId;
+  return 'project';
+}
+
+/**
  * Project a raw notification for an external channel.
  * `lockscreen_minimal` never leaks user-authored title/summary/prompt/question:
  * only a strictly validated scope identifier, canonical route, and fixed localized text.
@@ -25,11 +38,7 @@ export function projectExternalNotifySummary(raw: unknown, mode: ExternalNotifyP
   const sanitized = sanitizeNotifySummary(raw);
   if (mode === 'sanitized_card') return sanitized;
 
-  const safeProjectId = isSafeProjectScopeId(sanitized.scope_project_id)
-    ? sanitized.scope_project_id.trim()
-    : isSafeProjectScopeId(sanitized.project_id)
-      ? sanitized.project_id.trim()
-      : 'project';
+  const safeProjectId = resolveLockscreenProjectId(raw);
   const safeTargetId = isSafeTargetId(sanitized.target_id) ? sanitized.target_id.trim() : '';
   const deepLinkFragment = CANONICAL_LOCKSCREEN_FRAGMENT_RE.test(sanitized.deep_link_fragment)
     ? sanitized.deep_link_fragment
@@ -91,7 +100,7 @@ export function decodeWeComActionKey(raw: unknown): WeComActionKeyPayload | null
   const [prefix, code, hostId, projectId, revStr, targetId] = parts;
   if (prefix !== 'sx1' || (code !== 'a' && code !== 'r')) return null;
   if (!isSafeHostId(hostId) || !isSafeProjectScopeId(projectId) || !isSafeTargetId(targetId)) return null;
-  if (!revStr || !/^[1-9]\d{0,14}$/.test(revStr)) return null;
+  if (!revStr || !/^[1-9]\d{0,15}$/.test(revStr)) return null;
   const expectedRevision = Number(revStr);
   if (!Number.isSafeInteger(expectedRevision)) return null;
   return {
@@ -118,6 +127,22 @@ function fnv1aHex(input: string): string {
   return hash.toString(16).padStart(8, '0');
 }
 
+let taskIdSeq = 0;
+
+function defaultTaskNonce(): string {
+  taskIdSeq += 1;
+  const time = Date.now().toString(36);
+  const counter = taskIdSeq.toString(36);
+  const webCrypto = globalThis.crypto;
+  if (webCrypto && typeof webCrypto.getRandomValues === 'function') {
+    const bytes = new Uint8Array(4);
+    webCrypto.getRandomValues(bytes);
+    const rand = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+    return `${time}-${counter}-${rand}`;
+  }
+  return `${time}-${counter}-${fnv1aHex(`${time}:${counter}`)}`;
+}
+
 export function buildWeComTaskId(args: {
   hostId?: string;
   projectId?: string;
@@ -125,7 +150,7 @@ export function buildWeComTaskId(args: {
   expectedRevision?: number;
   attemptNonce?: string;
 }): string {
-  const nonce = args.attemptNonce ?? Date.now().toString(36);
+  const nonce = args.attemptNonce ?? defaultTaskNonce();
   const seed = `${args.hostId ?? ''}|${args.projectId ?? ''}|${args.targetId ?? ''}|${args.expectedRevision ?? 0}|${nonce}`;
   return `sx_${fnv1aHex(seed)}${fnv1aHex(`salt:${seed}`)}`;
 }

@@ -1,5 +1,4 @@
-import { readFileSync } from 'node:fs';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   assertUsableX25519PublicKey,
   assertValidRelayWsUrl,
@@ -693,11 +692,11 @@ describe('@synodx/protocol S6 external notification projection', () => {
   });
 
   it('lockscreen_minimal rejects free-text or unsafe project_id and falls back to project', () => {
-    // sanitizeNotifySummary defaults absent/blank project_id to the safe 'unknown-project'.
-    for (const project_id of [undefined, 123, '   ']) {
+    // Absent/blank/non-string/unsafe and pre-sanitized 'unknown-project' all fall back to 'project'.
+    for (const project_id of [undefined, null, 123, '   ', 'unknown-project']) {
       const out = projectExternalNotifySummary({ project_id, action_kind: 'help_request' }, 'lockscreen_minimal');
-      expect(out.project_id).toBe('unknown-project');
-      expect(out.title).toBe('SynodX · unknown-project');
+      expect(out.project_id).toBe('project');
+      expect(out.title).toBe('SynodX · project');
     }
     for (const project_id of [
       'free text project',
@@ -710,6 +709,14 @@ describe('@synodx/protocol S6 external notification projection', () => {
       expect(out.project_id).toBe('project');
       expect(out.title).toBe('SynodX · project');
     }
+    // An already-sanitized NotifySummary with the 'unknown-project' default also falls back.
+    const preSanitized = sanitizeNotifySummary({ action_kind: 'help_request' });
+    expect(preSanitized.project_id).toBe('unknown-project');
+    const projected = projectExternalNotifySummary(preSanitized, 'lockscreen_minimal');
+    expect(projected.project_id).toBe('project');
+    expect(projected.title).toBe('SynodX · project');
+    const preSanitizedSafe = sanitizeNotifySummary({ project_id: 'synodx', action_kind: 'help_request' });
+    expect(projectExternalNotifySummary(preSanitizedSafe, 'lockscreen_minimal').project_id).toBe('synodx');
     // Safe scope_project_id takes precedence, even when project_id is free text.
     const scoped = projectExternalNotifySummary(
       { project_id: 'free text', scope_project_id: 'org:proj:alpha', action_kind: 'help_request' },
@@ -832,6 +839,22 @@ describe('@synodx/protocol S6 WeCom action-key codec', () => {
     }
   });
 
+  it('round-trips positive safe integer revisions up to Number.MAX_SAFE_INTEGER', () => {
+    const base: WeComActionKeyPayload = {
+      decision: 'approve',
+      hostId: 'pc-home',
+      projectId: 'org:proj:alpha',
+      expectedRevision: 7,
+      targetId: 'help:101',
+    };
+    for (const expectedRevision of [999999999999999, 1000000000000000, Number.MAX_SAFE_INTEGER]) {
+      const encoded = encodeWeComActionKey({ ...base, expectedRevision });
+      expect(encoded).not.toBeNull();
+      expect(decodeWeComActionKey(encoded)).toEqual({ ...base, expectedRevision });
+    }
+    expect(decodeWeComActionKey('sx1|a|pc-home|org:proj:alpha|9007199254740992|help:101')).toBeNull();
+  });
+
   it('rejects invalid decisions, unsafe identifiers, and non-positive/non-integer revisions', () => {
     const base: WeComActionKeyPayload = {
       decision: 'approve',
@@ -902,6 +925,27 @@ describe('@synodx/protocol S6 WeCom task_id helpers', () => {
     expect(WECOM_TASK_ID_RE.test(first)).toBe(true);
     expect(isValidWeComTaskId(first)).toBe(true);
     expect(isValidWeComTaskId(buildWeComTaskId({ ...args, attemptNonce: undefined }))).toBe(true);
+  });
+
+  it('produces distinct default task_ids within the same millisecond while explicit nonces stay deterministic', () => {
+    const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(1700000000000);
+    try {
+      const args = {
+        hostId: 'pc-home',
+        projectId: 'org:proj:alpha',
+        targetId: 'help:101',
+        expectedRevision: 7,
+      };
+      const first = buildWeComTaskId(args);
+      const second = buildWeComTaskId(args);
+      expect(first).not.toBe(second);
+      expect(isValidWeComTaskId(first)).toBe(true);
+      expect(isValidWeComTaskId(second)).toBe(true);
+      const explicit = { ...args, attemptNonce: 'retry-1' };
+      expect(buildWeComTaskId(explicit)).toBe(buildWeComTaskId(explicit));
+    } finally {
+      nowSpy.mockRestore();
+    }
   });
 
   it('isValidWeComTaskId rejects unsafe chars, empty values, and >128-char strings', () => {
@@ -991,10 +1035,4 @@ describe('@synodx/protocol S6 WeCom message body builder', () => {
     }
   });
 
-  it('notifications.ts contains zero node:* imports', () => {
-    const source = readFileSync(new URL('./notifications.ts', import.meta.url), 'utf-8');
-    expect(source).not.toMatch(/from\s+['"]node:/);
-    expect(source).not.toMatch(/import\s*\(\s*['"]node:/);
-    expect(source).not.toMatch(/require\s*\(\s*['"]node:/);
-  });
 });

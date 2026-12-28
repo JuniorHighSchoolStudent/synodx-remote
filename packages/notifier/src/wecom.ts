@@ -43,6 +43,25 @@ function safeError(cfg: WeComNotifierConfig, err: unknown): string {
   return /^[a-z0-9_]+$/.test(message) ? message : 'wecom_network_error';
 }
 
+/**
+ * Wait for a shared promise without letting this caller's abort signal cancel
+ * the underlying work for other callers. The abort listener is always removed.
+ */
+export function waitWithSignal<T>(
+  promise: Promise<T>,
+  signal: AbortSignal,
+  timeoutCode = 'wecom_timeout',
+): Promise<T> {
+  if (signal.aborted) return Promise.reject(new Error(timeoutCode));
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(new Error(timeoutCode));
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(resolve, reject).finally(() => {
+      signal.removeEventListener('abort', onAbort);
+    });
+  });
+}
+
 async function parseSendResponse(res: Response): Promise<WeComSendResponse> {
   try {
     return (await res.json()) as WeComSendResponse;
@@ -51,49 +70,69 @@ async function parseSendResponse(res: Response): Promise<WeComSendResponse> {
   }
 }
 
+interface WeComTokenEntry {
+  token: string;
+  generation: number;
+}
+
 export class WeComNotifier implements NotifierChannel {
   readonly name = 'wecom-app';
   private readonly cfg: WeComNotifierConfig;
   private readonly fetchImpl: typeof fetch;
-  private cachedToken: { token: string; expiresAt: number } | null = null;
-  private inFlightTokenPromise: Promise<string> | null = null;
+  private cachedToken: { token: string; generation: number; expiresAt: number } | null = null;
+  private tokenGeneration = 0;
+  private inFlightRefresh: { generation: number; promise: Promise<WeComTokenEntry> } | null = null;
 
   constructor(cfg: WeComNotifierConfig) {
     this.cfg = cfg;
     this.fetchImpl = cfg.fetchFn ?? globalThis.fetch;
   }
 
-  private invalidateToken(): void {
-    this.cachedToken = null;
-  }
-
-  private async fetchDirectAccessToken(signal: AbortSignal): Promise<string> {
-    const qs = new URLSearchParams({ corpid: this.cfg.corpId, corpsecret: this.cfg.corpSecret });
-    const res = await this.fetchImpl(`${apiBase(this.cfg)}/cgi-bin/gettoken?${qs.toString()}`, {
-      method: 'GET',
-      redirect: 'error',
-      signal,
-    });
-    if (!res.ok) throw new Error(`wecom_token_http_${res.status}`);
-    const data = (await res.json()) as WeComTokenResponse;
-    if (data.errcode !== undefined && data.errcode !== 0) throw new Error(`wecom_token_error_${data.errcode}`);
-    if (typeof data.access_token !== 'string' || !data.access_token) throw new Error('wecom_token_missing');
-    const ttlMs = typeof data.expires_in === 'number' && Number.isFinite(data.expires_in) && data.expires_in > 60
-      ? Math.min((data.expires_in - 60) * 1000, 7_200_000)
-      : 0;
-    this.cachedToken = { token: data.access_token, expiresAt: Date.now() + ttlMs };
-    return data.access_token;
-  }
-
-  private async getDirectAccessToken(signal: AbortSignal): Promise<string> {
-    if (this.cachedToken && this.cachedToken.expiresAt > Date.now() + 30_000) {
-      return this.cachedToken.token;
+  private invalidateToken(failedGeneration: number): void {
+    if (this.cachedToken !== null && this.cachedToken.generation === failedGeneration) {
+      this.cachedToken = null;
     }
-    if (this.inFlightTokenPromise) return this.inFlightTokenPromise;
-    this.inFlightTokenPromise = this.fetchDirectAccessToken(signal).finally(() => {
-      this.inFlightTokenPromise = null;
+  }
+
+  private async fetchDirectAccessToken(generation: number): Promise<WeComTokenEntry> {
+    // The shared gettoken request has its own deadline, independent of the initiating caller.
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), requestTimeoutMs(this.cfg));
+    try {
+      const qs = new URLSearchParams({ corpid: this.cfg.corpId, corpsecret: this.cfg.corpSecret });
+      const res = await this.fetchImpl(`${apiBase(this.cfg)}/cgi-bin/gettoken?${qs.toString()}`, {
+        method: 'GET',
+        redirect: 'error',
+        signal: controller.signal,
+      });
+      if (!res.ok) throw new Error(`wecom_token_http_${res.status}`);
+      const data = (await res.json()) as WeComTokenResponse;
+      if (data.errcode !== undefined && data.errcode !== 0) throw new Error(`wecom_token_error_${data.errcode}`);
+      if (typeof data.access_token !== 'string' || !data.access_token) throw new Error('wecom_token_missing');
+      const ttlMs = typeof data.expires_in === 'number' && Number.isFinite(data.expires_in) && data.expires_in > 60
+        ? Math.min((data.expires_in - 60) * 1000, 7_200_000)
+        : 0;
+      this.cachedToken = { token: data.access_token, generation, expiresAt: Date.now() + ttlMs };
+      return { token: data.access_token, generation };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  private getDirectAccessToken(signal: AbortSignal): Promise<WeComTokenEntry> {
+    if (this.inFlightRefresh && (!this.cachedToken || this.inFlightRefresh.generation > this.cachedToken.generation)) {
+      return waitWithSignal(this.inFlightRefresh.promise, signal);
+    }
+    if (this.cachedToken && this.cachedToken.expiresAt > Date.now() + 30_000) {
+      return Promise.resolve({ token: this.cachedToken.token, generation: this.cachedToken.generation });
+    }
+    if (this.inFlightRefresh) return waitWithSignal(this.inFlightRefresh.promise, signal);
+    const generation = ++this.tokenGeneration;
+    const promise = this.fetchDirectAccessToken(generation).finally(() => {
+      if (this.inFlightRefresh?.generation === generation) this.inFlightRefresh = null;
     });
-    return this.inFlightTokenPromise;
+    this.inFlightRefresh = { generation, promise };
+    return waitWithSignal(promise, signal);
   }
 
   private async postDirectMessage(
@@ -114,12 +153,12 @@ export class WeComNotifier implements NotifierChannel {
   }
 
   private async sendDirect(body: Record<string, unknown>, signal: AbortSignal): Promise<NotificationResult> {
-    const token = await this.getDirectAccessToken(signal);
-    let data = await this.postDirectMessage(token, body, signal);
+    const tokenEntry = await this.getDirectAccessToken(signal);
+    let data = await this.postDirectMessage(tokenEntry.token, body, signal);
     if (data.errcode === 40014 || data.errcode === 42001) {
-      this.invalidateToken();
+      this.invalidateToken(tokenEntry.generation);
       const freshToken = await this.getDirectAccessToken(signal);
-      data = await this.postDirectMessage(freshToken, body, signal);
+      data = await this.postDirectMessage(freshToken.token, body, signal);
     }
     return data.errcode === 0
       ? { channel: this.name, ok: true }

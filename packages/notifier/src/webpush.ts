@@ -11,6 +11,7 @@ import {
   type KeyObject,
 } from 'node:crypto';
 import { lookup as dnsLookup } from 'node:dns';
+import { isIP } from 'node:net';
 import http from 'node:http';
 import https from 'node:https';
 import {
@@ -29,6 +30,7 @@ import type {
   WebPushNotifierConfig,
   WebPushVapidKeyPair,
 } from './types.js';
+import { waitWithSignal } from './wecom.js';
 
 const P256_SPKI_PREFIX = Buffer.from('3059301306072a8648ce3d020106082a8648ce3d030107034200', 'hex');
 const WEBPUSH_INFO = Buffer.from('WebPush: info\0', 'utf8');
@@ -326,10 +328,11 @@ function classifyIpv4(ip: string): 'loopback' | 'blocked' | 'public' {
 function classifyIpv6(ip: string): 'loopback' | 'blocked' | 'public' {
   const g = ipv6Groups(ip);
   if (!g) return 'blocked';
-  const [a, b, c, d, e, f, , h] = g as [number, number, number, number, number, number, number, number];
+  const [a, b, , , , , , h] = g as [number, number, number, number, number, number, number, number];
   if (g.slice(0, 7).every((v) => v === 0) && h === 1) return 'loopback';
   if (
-    g.every((v) => v === 0) || (a & 0xfe00) === 0xfc00 || (a & 0xffc0) === 0xfe80 ||
+    g.every((v) => v === 0) || g.slice(0, 6).every((v) => v === 0) ||
+    (a & 0xfe00) === 0xfc00 || (a & 0xffc0) === 0xfe80 || (a & 0xffc0) === 0xfec0 ||
     (a & 0xff00) === 0xff00 || a === 0x2002 || (a === 0x2001 && (b === 0x0000 || b === 0x0db8)) ||
     (a === 0x0064 && b === 0xff9b)
   ) return 'blocked';
@@ -406,49 +409,59 @@ function sendPinnedRequest(
   headers: Record<string, string>,
   body: Uint8Array,
   timeoutMs: number,
+  signal: AbortSignal,
 ): Promise<{ status: number }> {
   return new Promise((resolve, reject) => {
     const transport = target.url.protocol === 'https:' ? https : http;
+    let activeRes: http.IncomingMessage | null = null;
+    const onAbort = () => {
+      const err = new Error('webpush_timeout');
+      activeRes?.destroy(err);
+      req.destroy(err);
+    };
+    const cleanup = () => signal.removeEventListener('abort', onAbort);
     const req = transport.request(
       target.url,
       { method: 'POST', headers, lookup: makePinnedLookup(target), timeout: timeoutMs },
       (res) => {
+        activeRes = res;
         res.resume();
-        res.on('end', () => resolve({ status: res.statusCode ?? 0 }));
-        res.on('error', reject);
+        res.on('end', () => { cleanup(); resolve({ status: res.statusCode ?? 0 }); });
+        res.on('error', (err) => { cleanup(); reject(err); });
       },
     );
+    signal.addEventListener('abort', onAbort, { once: true });
+    if (signal.aborted) onAbort();
     req.on('timeout', () => req.destroy(new Error('webpush_request_timeout')));
-    req.on('error', reject);
+    req.on('error', (err) => { cleanup(); reject(err); });
     req.end(Buffer.from(body));
   });
 }
 
-function boundedTtl(ttl: number | undefined, fallback: number, max: number): number {
-  if (typeof ttl !== 'number' || !Number.isFinite(ttl)) return fallback;
-  return Math.min(Math.max(1, Math.floor(ttl)), max);
-}
-
-async function deliverWithFetch(
+function deliverWithFetch(
   cfg: WebPushNotifierConfig,
   target: WebPushSafeTarget,
   headers: Record<string, string>,
   body: Uint8Array,
+  signal: AbortSignal,
 ): Promise<number> {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), cfg.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS);
-  try {
-    const res = await cfg.fetchFn!(target.url.toString(), {
+  // Fail closed when the fetch target is a DNS name: fetchFn could perform an
+  // unpinned second DNS resolution (DNS rebinding SSRF) even after resolveSafePushTarget.
+  const bareHost = target.url.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  if (isIP(bareHost) === 0 || normalizeIp(bareHost) !== normalizeIp(target.pinnedIp)) {
+    throw new Error('webpush_unpinned_fetch_forbidden');
+  }
+  return waitWithSignal(
+    cfg.fetchFn!(target.url.toString(), {
       method: 'POST',
       headers,
       body: Buffer.from(body),
       redirect: 'error',
-      signal: controller.signal,
-    });
-    return res.status;
-  } finally {
-    clearTimeout(timer);
-  }
+      signal,
+    }).then((res) => res.status),
+    signal,
+    'webpush_timeout',
+  );
 }
 
 function buildWebPushHeaders(args: {
@@ -470,7 +483,7 @@ function buildWebPushHeaders(args: {
     'Content-Encoding': 'aes128gcm',
     'Content-Type': 'application/octet-stream',
     'Content-Length': String(encrypted.byteLength),
-    TTL: String(boundedTtl(cfg.deliveryTtlSec, DEFAULT_DELIVERY_TTL_SEC, 86400)),
+    TTL: String(cfg.deliveryTtlSec ?? DEFAULT_DELIVERY_TTL_SEC),
     Urgency: severity === 'action_required' ? 'high' : 'normal',
   };
 }
@@ -482,9 +495,13 @@ export class WebPushNotifier implements NotifierChannel {
   constructor(cfg: WebPushNotifierConfig) {
     this.cfg = cfg;
     validateVapidConfig(cfg.vapidKeys, cfg.subject);
+    const ttl = cfg.deliveryTtlSec ?? DEFAULT_DELIVERY_TTL_SEC;
+    if (typeof ttl !== 'number' || !Number.isSafeInteger(ttl) || ttl < 0) {
+      throw new Error('invalid_webpush_delivery_ttl');
+    }
   }
 
-  private async notifyExpired(sub: WebPushActiveSubscription): Promise<void> {
+  private notifyExpired(sub: WebPushActiveSubscription, signal: AbortSignal): Promise<void> {
     const info: WebPushExpiredSubscriptionInfo = {
       endpoint: sub.endpoint,
       subscriptionId: sub.subscriptionId,
@@ -492,11 +509,15 @@ export class WebPushNotifier implements NotifierChannel {
       clientPublicKey: sub.clientPublicKey,
       keyEpoch: sub.keyEpoch,
     };
-    try {
-      await this.cfg.onSubscriptionExpired?.(info);
-    } catch {
-      // Expiry callback failures never affect other recipients.
-    }
+    const callback = this.cfg.onSubscriptionExpired;
+    if (!callback) return Promise.resolve();
+    const result = Promise.resolve().then(() => callback(info));
+    // Keep the background cleanup running without unhandled rejections if we stop awaiting.
+    result.catch(() => undefined);
+    return waitWithSignal(result, signal, 'webpush_timeout').then(
+      () => undefined,
+      () => undefined,
+    );
   }
 
   private async deliverToSubscription(
@@ -504,22 +525,35 @@ export class WebPushNotifier implements NotifierChannel {
     plaintext: Uint8Array,
     severity: NotifySummary['severity'],
   ): Promise<'delivered' | 'expired'> {
-    const target = await resolveSafePushTarget(sub.endpoint, {
-      allowLoopbackEndpoint: this.cfg.allowLoopbackEndpoint,
-      lookupFn: this.cfg.lookupFn,
-    });
-    const encrypted = encryptWebPushPayload(plaintext, sub.keys);
-    const headers = buildWebPushHeaders({ cfg: this.cfg, target, encrypted, severity });
-    const status = this.cfg.fetchFn
-      ? await deliverWithFetch(this.cfg, target, headers, encrypted)
-      : (await sendPinnedRequest(target, headers, encrypted, this.cfg.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS)).status;
-    if (status >= 300 && status < 400) throw new Error('webpush_redirect_forbidden');
-    if (status === 404 || status === 410) {
-      await this.notifyExpired(sub);
-      return 'expired';
+    const deadlineMs = this.cfg.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
+    const deadlineAt = Date.now() + deadlineMs;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), Math.max(0, deadlineAt - Date.now()));
+    try {
+      const signal = controller.signal;
+      const target = await waitWithSignal(
+        resolveSafePushTarget(sub.endpoint, {
+          allowLoopbackEndpoint: this.cfg.allowLoopbackEndpoint,
+          lookupFn: this.cfg.lookupFn,
+        }),
+        signal,
+        'webpush_timeout',
+      );
+      const encrypted = encryptWebPushPayload(plaintext, sub.keys);
+      const headers = buildWebPushHeaders({ cfg: this.cfg, target, encrypted, severity });
+      const status = this.cfg.fetchFn
+        ? await deliverWithFetch(this.cfg, target, headers, encrypted, signal)
+        : (await sendPinnedRequest(target, headers, encrypted, deadlineMs, signal)).status;
+      if (status >= 300 && status < 400) throw new Error('webpush_redirect_forbidden');
+      if (status === 404 || status === 410) {
+        await this.notifyExpired(sub, signal);
+        return 'expired';
+      }
+      if (status >= 200 && status < 300) return 'delivered';
+      throw new Error(`webpush_http_${status}`);
+    } finally {
+      clearTimeout(timer);
     }
-    if (status >= 200 && status < 300) return 'delivered';
-    throw new Error(`webpush_http_${status}`);
   }
 
   async send(rawSummary: NotifySummary): Promise<NotificationResult> {

@@ -11,7 +11,8 @@ const XML_FIELDS = [
   'ToUserName', 'FromUserName', 'CreateTime', 'MsgType', 'Event',
   'EventKey', 'TaskId', 'AgentID', 'MsgId', 'Encrypt',
 ] as const;
-const MAX_XML_FIELD_CHARS = 4096;
+const MAX_ENCRYPT_XML_FIELD_CHARS = 32768;
+const MAX_METADATA_XML_FIELD_CHARS = 1024;
 
 function verifySha1Hex(actual: string, expected: string): boolean {
   if (!SHA1_HEX_RE.test(expected)) return false;
@@ -49,12 +50,16 @@ function parseAesKey(encodingAesKey: string): Buffer {
 function verifyPkcs7Padding32(decrypted: Buffer): number {
   if (decrypted.length < 32 || decrypted.length % 32 !== 0) throw new Error('invalid_wecom_padding');
   const pad = decrypted[decrypted.length - 1]!;
-  if (pad < 1 || pad > 32) throw new Error('invalid_wecom_padding');
-  let diff = 0;
-  for (let i = decrypted.length - pad; i < decrypted.length; i += 1) {
-    diff |= decrypted[i]! ^ pad;
+  const inRange = pad >= 1 && pad <= 32 ? 1 : 0;
+  const effectivePad = inRange ? pad : 1;
+  const blockStart = decrypted.length - 32;
+  let bad = inRange ^ 1;
+  for (let i = 0; i < 32; i += 1) {
+    const shouldCheck = i >= 32 - effectivePad ? 1 : 0;
+    const mask = -shouldCheck & 0xff;
+    bad |= (decrypted[blockStart + i]! ^ effectivePad) & mask;
   }
-  if (diff !== 0) throw new Error('invalid_wecom_padding');
+  if (bad !== 0) throw new Error('invalid_wecom_padding');
   return pad;
 }
 
@@ -121,6 +126,29 @@ export function decryptWeComMessage(
   return decodeStrictUtf8(msgUtf8);
 }
 
+export interface VerifyAndDecryptWeComMessageArgs {
+  token: string;
+  encodingAesKey: string;
+  corpId: string;
+  msgSignature: string;
+  timestamp: string;
+  nonce: string;
+  encrypted: string;
+}
+
+export function verifyAndDecryptWeComMessage(
+  args: VerifyAndDecryptWeComMessageArgs,
+): { ok: true; plaintext: string } | { ok: false; error: 'wecom_callback_decrypt_failed' } {
+  if (!verifyWeComSignature(args.token, args.timestamp, args.nonce, args.encrypted, args.msgSignature)) {
+    return { ok: false, error: 'wecom_callback_decrypt_failed' };
+  }
+  try {
+    return { ok: true, plaintext: decryptWeComMessage(args.encodingAesKey, args.corpId, args.encrypted) };
+  } catch {
+    return { ok: false, error: 'wecom_callback_decrypt_failed' };
+  }
+}
+
 export function verifyWeComUrlChallenge(args: {
   token: string;
   encodingAesKey: string;
@@ -161,7 +189,10 @@ export function extractWeComXmlFields(xml: string): Record<string, string> {
     const re = new RegExp(`<${tag}>(?:<!\\[CDATA\\[([\\s\\S]*?)\\]\\]>|([\\s\\S]*?))</${tag}>`);
     const match = re.exec(xml);
     if (match) {
-      fields[tag] = decodeXmlText(match[1] ?? match[2] ?? '').slice(0, MAX_XML_FIELD_CHARS);
+      const value = decodeXmlText(match[1] ?? match[2] ?? '');
+      const cap = tag === 'Encrypt' ? MAX_ENCRYPT_XML_FIELD_CHARS : MAX_METADATA_XML_FIELD_CHARS;
+      if (value.length > cap) throw new Error('wecom_xml_field_too_large');
+      fields[tag] = value;
     }
   }
   return fields;

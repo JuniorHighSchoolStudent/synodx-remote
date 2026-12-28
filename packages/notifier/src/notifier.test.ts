@@ -1,6 +1,6 @@
-import { createDecipheriv, createECDH, createHash, createPrivateKey, createPublicKey, generateKeyPairSync, hkdfSync, randomBytes, verify, type KeyObject } from 'node:crypto';
+import { createCipheriv, createDecipheriv, createECDH, createHash, createPrivateKey, createPublicKey, generateKeyPairSync, hkdfSync, randomBytes, verify, type KeyObject } from 'node:crypto';
 import http from 'node:http';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   encodeWeComActionKey,
   fromBase64Url,
@@ -37,9 +37,11 @@ import {
   parseWeComCardCallback,
   resolveSafePushTarget,
   validateVapidConfig,
+  verifyAndDecryptWeComMessage,
   verifyWeComSignature,
   verifyWeComUrlChallenge,
   WeComNotifier,
+  waitWithSignal,
   WebPushNotifier,
   type FeishuActionOutcome,
   type FeishuOpenIdBinding,
@@ -1026,8 +1028,9 @@ describe('WebPush VAPID (RFC 8291 / 8292 / 8030)', () => {
       'https://[::1]/p', 'https://10.1.2.3/p', 'https://169.254.169.254/p',
       'https://100.64.0.1/p', 'https://[fc00::1]/p', 'https://[::ffff:127.0.0.1]/p',
       'https://[::ffff:7f00:1]/p', 'https://[2002::1]/p', 'https://[2001:0000::1]/p',
-      'https://[64:ff9b::10.0.0.1]/p', 'https://192.168.1.1/p', 'https://172.16.0.1/p',
-      'https://0.0.0.0/p', 'https://224.0.0.1/p',
+      'https://[64:ff9b::10.0.0.1]/p', 'https://[64:ff9b:1::10.0.0.1]/p',
+      'https://[fec0::1]/p', 'https://[::127.0.0.1]/p', 'https://[::10.0.0.1]/p',
+      'https://192.168.1.1/p', 'https://172.16.0.1/p', 'https://0.0.0.0/p', 'https://224.0.0.1/p',
     ];
     for (const endpoint of blocked) {
       await expect(resolveSafePushTarget(endpoint), endpoint).rejects.toThrow('webpush_endpoint_blocked_ip');
@@ -1051,7 +1054,7 @@ describe('WebPush VAPID (RFC 8291 / 8292 / 8030)', () => {
     const notifier = new WebPushNotifier({
       vapidKeys,
       subject: 'mailto:ops@example.com',
-      getSubscriptions: () => [makeSubscription('http://push.example.net:8080/p', makeUaKeys())],
+      getSubscriptions: () => [makeSubscription('http://127.0.0.1:8080/p', makeUaKeys())],
       allowLoopbackEndpoint: true,
       lookupFn,
       fetchFn: fetchImpl,
@@ -1134,6 +1137,179 @@ describe('WebPush VAPID (RFC 8291 / 8292 / 8030)', () => {
     expect(plaintext).toContain('synodx-webpush-msg/1');
     expect(plaintext).not.toContain('RAW SECRET');
   });
+
+  it('fails closed on fetchFn with a DNS hostname while literal IP + fetchFn and DNS + pinned transport succeed', async () => {
+    const vapidKeys = generateVapidKeyPair();
+    const uaKeys = makeUaKeys();
+    let fetchCalls = 0;
+    const fetchImpl = (async () => { fetchCalls += 1; return new Response(null, { status: 201 }); }) as typeof fetch;
+    const lookupFn = async () => [{ address: '127.0.0.1', family: 4 }];
+    const fetchNotifier = new WebPushNotifier({
+      vapidKeys,
+      subject: 'mailto:ops@example.com',
+      getSubscriptions: () => [makeSubscription('http://push.example.net:8080/p', uaKeys)],
+      allowLoopbackEndpoint: true,
+      lookupFn,
+      fetchFn: fetchImpl,
+    });
+    await expect(fetchNotifier.send(helpSummary())).resolves.toEqual({
+      channel: 'webpush',
+      ok: false,
+      error: 'webpush_unpinned_fetch_forbidden',
+    });
+    expect(fetchCalls).toBe(0);
+
+    const literalNotifier = new WebPushNotifier({
+      vapidKeys,
+      subject: 'mailto:ops@example.com',
+      getSubscriptions: () => [makeSubscription('https://93.184.216.34/push/1', uaKeys)],
+      fetchFn: fetchImpl,
+    });
+    await expect(literalNotifier.send(helpSummary())).resolves.toEqual({ channel: 'webpush', ok: true });
+    expect(fetchCalls).toBe(1);
+
+    const server = http.createServer((_req, res) => { res.writeHead(201); res.end(); });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    try {
+      const port = (server.address() as { port: number }).port;
+      const pinnedNotifier = new WebPushNotifier({
+        vapidKeys,
+        subject: 'mailto:ops@example.com',
+        getSubscriptions: () => [makeSubscription(`http://push.example.net:${port}/p`, uaKeys)],
+        allowLoopbackEndpoint: true,
+        lookupFn,
+      });
+      await expect(pinnedNotifier.send(helpSummary())).resolves.toEqual({ channel: 'webpush', ok: true });
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it('validates deliveryTtlSec independently of jwtTtlSec, preserving 0 and values above 86400', async () => {
+    const vapidKeys = generateVapidKeyPair();
+    for (const bad of [-1, 1.5, Number.NaN, Number.POSITIVE_INFINITY]) {
+      expect(() => new WebPushNotifier({
+        vapidKeys,
+        subject: 'mailto:ops@example.com',
+        getSubscriptions: () => [],
+        deliveryTtlSec: bad,
+      }), String(bad)).toThrow('invalid_webpush_delivery_ttl');
+    }
+    const captured: string[] = [];
+    const fetchImpl = (async (_input: string | URL | Request, init?: RequestInit) => {
+      captured.push((init?.headers as Record<string, string>)['TTL']!);
+      return new Response(null, { status: 201 });
+    }) as typeof fetch;
+    for (const [ttl, expected] of [[0, '0'], [undefined, '300'], [172800, '172800']] as const) {
+      const notifier = new WebPushNotifier({
+        vapidKeys,
+        subject: 'mailto:ops@example.com',
+        getSubscriptions: () => [makeSubscription('https://93.184.216.34/push/1', makeUaKeys())],
+        fetchFn: fetchImpl,
+        deliveryTtlSec: ttl,
+        jwtTtlSec: 43200,
+      });
+      await expect(notifier.send(helpSummary())).resolves.toEqual({ channel: 'webpush', ok: true });
+      expect(captured[captured.length - 1]).toBe(expected);
+    }
+  });
+
+  it('settles at the per-recipient deadline when another recipient has a hung lookupFn', async () => {
+    const server = http.createServer((_req, res) => { res.writeHead(201); res.end(); });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    try {
+      const port = (server.address() as { port: number }).port;
+      const notifier = new WebPushNotifier({
+        vapidKeys: generateVapidKeyPair(),
+        subject: 'mailto:ops@example.com',
+        getSubscriptions: () => [
+          makeSubscription(`http://healthy.example.net:${port}/ok`, makeUaKeys()),
+          makeSubscription(`http://hung.example.net:${port}/hang`, makeUaKeys()),
+        ],
+        allowLoopbackEndpoint: true,
+        requestTimeoutMs: 40,
+        lookupFn: (hostname) => hostname === 'hung.example.net'
+          ? new Promise(() => undefined)
+          : Promise.resolve([{ address: '127.0.0.1', family: 4 }]),
+      });
+      const started = Date.now();
+      const res = await notifier.send(helpSummary());
+      const elapsed = Date.now() - started;
+      expect(res).toEqual({ channel: 'webpush', ok: true });
+      expect(elapsed).toBeGreaterThanOrEqual(30);
+      expect(elapsed).toBeLessThan(250);
+    } finally {
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it('settles at the per-recipient deadline when another recipient has a held expiry callback', async () => {
+    let expiredCalled = 0;
+    const fetchImpl = (async (input: string | URL | Request) =>
+      new Response(null, { status: String(input).includes('/gone') ? 410 : 201 })) as typeof fetch;
+    const notifier = new WebPushNotifier({
+      vapidKeys: generateVapidKeyPair(),
+      subject: 'mailto:ops@example.com',
+      getSubscriptions: () => [
+        makeSubscription('https://93.184.216.34/ok', makeUaKeys()),
+        makeSubscription('https://93.184.216.34/gone', makeUaKeys()),
+      ],
+      requestTimeoutMs: 40,
+      fetchFn: fetchImpl,
+      onSubscriptionExpired: () => { expiredCalled += 1; return new Promise(() => undefined); },
+    });
+    const started = Date.now();
+    const res = await notifier.send(helpSummary());
+    const elapsed = Date.now() - started;
+    expect(res).toEqual({ channel: 'webpush', ok: true });
+    expect(expiredCalled).toBe(1);
+    expect(elapsed).toBeGreaterThanOrEqual(30);
+    expect(elapsed).toBeLessThan(250);
+  });
+
+  it('settles at the per-recipient deadline when another recipient stalls the real loopback response', async () => {
+    let resolveStalledClosed!: () => void;
+    const stalledClosed = new Promise<void>((resolve) => { resolveStalledClosed = resolve; });
+    const server = http.createServer((req, res) => {
+      if (req.url === '/stall') {
+        res.writeHead(201);
+        res.flushHeaders();
+        res.on('close', () => resolveStalledClosed());
+        return;
+      }
+      res.writeHead(201);
+      res.end();
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    try {
+      const port = (server.address() as { port: number }).port;
+      const notifier = new WebPushNotifier({
+        vapidKeys: generateVapidKeyPair(),
+        subject: 'mailto:ops@example.com',
+        getSubscriptions: () => [
+          makeSubscription(`http://healthy.example.net:${port}/ok`, makeUaKeys()),
+          makeSubscription(`http://stalled.example.net:${port}/stall`, makeUaKeys()),
+        ],
+        allowLoopbackEndpoint: true,
+        requestTimeoutMs: 40,
+        lookupFn: async () => [{ address: '127.0.0.1', family: 4 }],
+      });
+      const started = Date.now();
+      const res = await notifier.send(helpSummary());
+      const elapsed = Date.now() - started;
+      expect(res).toEqual({ channel: 'webpush', ok: true });
+      expect(elapsed).toBeGreaterThanOrEqual(30);
+      expect(elapsed).toBeLessThan(250);
+      await Promise.race([
+        stalledClosed,
+        new Promise((_resolve, reject) => setTimeout(() => reject(new Error('stalled_response_not_destroyed')), 300)),
+      ]);
+    } finally {
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
 });
 
 describe('WeCom callback crypto, RBAC, and notifier egress hardening', () => {
@@ -1197,6 +1373,92 @@ describe('WeCom callback crypto, RBAC, and notifier egress hardening', () => {
     ]) {
       expect(() => extractWeComXmlFields(bad)).toThrow();
     }
+  });
+
+  it('accepts every valid PKCS#7 padding length 1..32 and rejects malformed padding', () => {
+    const aesKey = makeAesKey();
+    const corpId = 'ww_corp';
+    const random16 = Buffer.from('0123456789abcdef', 'utf8');
+    const key = Buffer.from(fromBase64Url(aesKey));
+    const iv = key.subarray(0, 16);
+    const encryptRaw = (decrypted: Buffer): string => {
+      const cipher = createCipheriv('aes-256-cbc', key, iv);
+      cipher.setAutoPadding(false);
+      return Buffer.concat([cipher.update(decrypted), cipher.final()]).toString('base64');
+    };
+    for (let pad = 1; pad <= 32; pad += 1) {
+      const msgLen = ((32 - pad - (20 + corpId.length)) % 32 + 32) % 32;
+      const msg = 'm'.repeat(msgLen);
+      const encrypted = encryptWeComMessage(aesKey, corpId, msg, random16);
+      const decipher = createDecipheriv('aes-256-cbc', key, iv);
+      decipher.setAutoPadding(false);
+      const decrypted = Buffer.concat([decipher.update(Buffer.from(encrypted, 'base64')), decipher.final()]);
+      expect(decrypted[decrypted.length - 1]).toBe(pad);
+      expect(decryptWeComMessage(aesKey, corpId, encrypted)).toBe(msg);
+    }
+    const valid = encryptWeComMessage(aesKey, corpId, 'm'.repeat(12), random16);
+    const decipher = createDecipheriv('aes-256-cbc', key, iv);
+    decipher.setAutoPadding(false);
+    const base = Buffer.concat([decipher.update(Buffer.from(valid, 'base64')), decipher.final()]);
+    const pad = base[base.length - 1]!;
+    expect(pad).toBeGreaterThan(1);
+    for (const mutate of [
+      (buf: Buffer) => { buf[buf.length - 1] = 0; },
+      (buf: Buffer) => { buf[buf.length - 1] = 33; },
+      (buf: Buffer) => { buf[buf.length - pad] = buf[buf.length - pad]! ^ 0xff; },
+    ]) {
+      const corrupted = Buffer.from(base);
+      mutate(corrupted);
+      expect(() => decryptWeComMessage(aesKey, corpId, encryptRaw(corrupted))).toThrow('invalid_wecom_padding');
+    }
+  });
+
+  it('verifyAndDecryptWeComMessage collapses signature, padding, and receiveId errors uniformly', () => {
+    const aesKey = makeAesKey();
+    const token = 'wecom-token';
+    const corpId = 'ww_corp';
+    const timestamp = '1700000000';
+    const nonce = 'nonce-1';
+    const encrypted = encryptWeComMessage(aesKey, corpId, 'callback-ok', Buffer.alloc(16, 3));
+    const msgSignature = createHashSha1([token, timestamp, nonce, encrypted]);
+    const args = { token, encodingAesKey: aesKey, corpId, msgSignature, timestamp, nonce, encrypted };
+    expect(verifyAndDecryptWeComMessage(args)).toEqual({ ok: true, plaintext: 'callback-ok' });
+    expect(verifyAndDecryptWeComMessage({ ...args, msgSignature: 'f'.repeat(40) })).toEqual({
+      ok: false, error: 'wecom_callback_decrypt_failed',
+    });
+    expect(verifyAndDecryptWeComMessage({ ...args, corpId: 'ww_wrong' })).toEqual({
+      ok: false, error: 'wecom_callback_decrypt_failed',
+    });
+    const raw = Buffer.from(encrypted, 'base64');
+    raw[raw.length - 1] = raw[raw.length - 1]! ^ 0xff;
+    const badPaddingSig = createHashSha1([token, timestamp, nonce, raw.toString('base64')]);
+    expect(verifyAndDecryptWeComMessage({ ...args, msgSignature: badPaddingSig, encrypted: raw.toString('base64') })).toEqual({
+      ok: false, error: 'wecom_callback_decrypt_failed',
+    });
+  });
+
+  it('preserves Encrypt values over 4096 chars inside a 32 KiB XML envelope and rejects oversized fields', () => {
+    const aesKey = makeAesKey();
+    const corpId = 'ww_corp';
+    const token = 'wecom-token';
+    const plaintext = 'P'.repeat(3700);
+    const encrypted = encryptWeComMessage(aesKey, corpId, plaintext, Buffer.alloc(16, 9));
+    expect(encrypted.length).toBeGreaterThan(4096);
+    const xml = weComXml({ Encrypt: encrypted });
+    expect(Buffer.byteLength(xml, 'utf8')).toBeLessThan(32768);
+    const fields = extractWeComXmlFields(xml);
+    expect(fields.Encrypt).toBe(encrypted);
+    expect(decryptWeComMessage(aesKey, corpId, fields.Encrypt!)).toBe(plaintext);
+    const timestamp = '1700000000';
+    const nonce = 'nonce-1';
+    const msgSignature = createHashSha1([token, timestamp, nonce, fields.Encrypt!]);
+    expect(verifyAndDecryptWeComMessage({
+      token, encodingAesKey: aesKey, corpId, msgSignature, timestamp, nonce, encrypted: fields.Encrypt!,
+    })).toEqual({ ok: true, plaintext });
+
+    expect(extractWeComXmlFields(weComXml({ ToUserName: 'u'.repeat(1024) })).ToUserName).toHaveLength(1024);
+    expect(() => extractWeComXmlFields(weComXml({ ToUserName: 'u'.repeat(1025) }))).toThrow('wecom_xml_field_too_large');
+    expect(() => extractWeComXmlFields(weComXml({ MsgId: 'm'.repeat(1025) }))).toThrow('wecom_xml_field_too_large');
   });
 
   it('rejects non-event MsgType, non-template_card_event Event, expired CreateTime, and XML bombs', () => {
@@ -1347,6 +1609,113 @@ describe('WeCom callback crypto, RBAC, and notifier egress hardening', () => {
       expect(tasks).toHaveLength(2);
       expect(tasks[0]).toBe(tasks[1]);
       expect(tasks[0]).toMatch(/^sx_[0-9a-f]{16}$/);
+    }
+  });
+
+  it('gives shared gettoken an independent deadline so an earlier timeout does not abort a later caller', async () => {
+    vi.useFakeTimers();
+    try {
+      let tokenFetches = 0;
+      let gettokenSignal: AbortSignal | undefined;
+      let postSignal: AbortSignal | undefined;
+      const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
+        const url = String(input);
+        if (url.includes('/gettoken')) {
+          tokenFetches += 1;
+          gettokenSignal = init?.signal ?? undefined;
+          await new Promise((resolve) => setTimeout(resolve, 150));
+          return new Response(JSON.stringify({ errcode: 0, access_token: 'tok_1', expires_in: 7200 }), { status: 200 });
+        }
+        postSignal = init?.signal ?? undefined;
+        return new Response(JSON.stringify({ errcode: 0 }), { status: 200 });
+      }) as typeof fetch;
+      const notifier = new WeComNotifier({
+        corpId: 'ww1',
+        corpSecret: 'CORP_SECRET',
+        agentId: 1000002,
+        toUser: 'u',
+        pwaBaseUrl: 'https://example.com',
+        requestTimeoutMs: 120,
+        fetchFn: fetchImpl,
+      });
+      const earlier = notifier.send(helpSummary());
+      await vi.advanceTimersByTimeAsync(50);
+      const later = notifier.send(helpSummary());
+      await vi.advanceTimersByTimeAsync(70);
+      await expect(earlier).resolves.toEqual({ channel: 'wecom-app', ok: false, error: 'wecom_timeout' });
+      await vi.advanceTimersByTimeAsync(30);
+      await expect(later).resolves.toEqual({ channel: 'wecom-app', ok: true });
+      expect(tokenFetches).toBe(1);
+      expect(gettokenSignal?.aborted).toBe(true);
+      expect(postSignal?.aborted).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('waitWithSignal respects each caller deadline without cancelling the shared work', async () => {
+    let release!: (value: string) => void;
+    const shared = new Promise<string>((resolve) => { release = resolve; });
+    const short = new AbortController();
+    const long = new AbortController();
+    const shortWait = waitWithSignal(shared, short.signal);
+    const longWait = waitWithSignal(shared, long.signal);
+    short.abort();
+    await expect(shortWait).rejects.toThrow('wecom_timeout');
+    release('shared-token');
+    await expect(longWait).resolves.toBe('shared-token');
+  });
+
+  it('staggered 40014/42001 for the same token share one refresh with only 2 gettoken calls', async () => {
+    const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(1700000000000);
+    try {
+      let tokenFetches = 0;
+      let badPostCount = 0;
+      const posts: Array<{ token: string; taskId: string }> = [];
+      const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
+        const url = String(input);
+        if (url.includes('/gettoken')) {
+          tokenFetches += 1;
+          return new Response(JSON.stringify({ errcode: 0, access_token: `tok_${tokenFetches}`, expires_in: 7200 }), { status: 200 });
+        }
+        const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+        const token = new URL(url).searchParams.get('access_token') ?? '';
+        const taskId = String((body.template_card as Record<string, unknown>).task_id);
+        posts.push({ token, taskId });
+        if (token === 'tok_1') {
+          badPostCount += 1;
+          await new Promise((resolve) => setTimeout(resolve, badPostCount === 1 ? 5 : 25));
+          return new Response(JSON.stringify({ errcode: badPostCount === 1 ? 40014 : 42001, errmsg: 'invalid token' }), { status: 200 });
+        }
+        return new Response(JSON.stringify({ errcode: 0 }), { status: 200 });
+      }) as typeof fetch;
+      const notifier = new WeComNotifier({
+        corpId: 'ww1',
+        corpSecret: 'CORP_SECRET',
+        agentId: 1000002,
+        toUser: 'u',
+        pwaBaseUrl: 'https://example.com',
+        enableInteractiveButtons: true,
+        fetchFn: fetchImpl,
+      });
+      const [a, b] = await Promise.all([notifier.send(helpSummary()), notifier.send(helpSummary())]);
+      expect(a).toEqual({ channel: 'wecom-app', ok: true });
+      expect(b).toEqual({ channel: 'wecom-app', ok: true });
+      expect(tokenFetches).toBe(2);
+      expect(posts).toHaveLength(4);
+      const tokensByTask = new Map<string, string[]>();
+      for (const post of posts) {
+        const seen = tokensByTask.get(post.taskId) ?? [];
+        seen.push(post.token);
+        tokensByTask.set(post.taskId, seen);
+      }
+      expect(tokensByTask.size).toBe(2);
+      for (const [taskId, tokens] of tokensByTask) {
+        expect(taskId).toMatch(/^sx_[0-9a-f]{16}$/);
+        expect(tokens).toEqual(['tok_1', 'tok_2']);
+      }
+    } finally {
+      nowSpy.mockRestore();
     }
   });
 });
