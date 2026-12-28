@@ -458,30 +458,39 @@ class WindowsJobObject:
             self.job_handle = None
 
 
-def query_job_pids(job_handle: int) -> list[int]:
-    """Enumerate every PID assigned to the job, growing the buffer on ERROR_MORE_DATA."""
+def query_job_pids(job_handle: int, initial_capacity: int = 64) -> list[int]:
+    """Enumerate every PID assigned to the job from a variable-length byte buffer.
+
+    Never index JOBOBJECT_BASIC_PROCESS_ID_LIST.ProcessIdList (a c_size_t * 1
+    fixed field); read the full PID array from the raw buffer at its offset.
+    """
     kernel32 = _k32()
-    capacity = 8
+    capacity = max(1, int(initial_capacity))
     pid_size = ctypes.sizeof(ctypes.c_size_t)
-    for _ in range(16):
-        buf_size = (ctypes.sizeof(JOBOBJECT_BASIC_PROCESS_ID_LIST)
-                    + (capacity - 1) * pid_size)
-        buf = ctypes.create_string_buffer(buf_size)
-        returned = ctypes.c_uint32(0)
+    offset = JOBOBJECT_BASIC_PROCESS_ID_LIST.ProcessIdList.offset
+    header_size = offset
+    for _ in range(24):
+        buf = ctypes.create_string_buffer(header_size + capacity * pid_size)
         ok = kernel32.QueryInformationJobObject(
-            job_handle, JOB_OBJECT_BASIC_PROCESS_ID_LIST,
-            buf, ctypes.c_uint32(buf_size), ctypes.byref(returned),
+            job_handle, JOB_OBJECT_BASIC_PROCESS_ID_LIST, buf, len(buf), None,
         )
-        if ok:
-            info = ctypes.cast(buf, ctypes.POINTER(JOBOBJECT_BASIC_PROCESS_ID_LIST)).contents
-            count = int(info.NumberOfProcessIdsInList)
-            return [int(info.ProcessIdList[i]) for i in range(count)]
-        err = kernel32.GetLastError()
-        if err == ERROR_MORE_DATA:
-            info = ctypes.cast(buf, ctypes.POINTER(JOBOBJECT_BASIC_PROCESS_ID_LIST)).contents
-            capacity = max(capacity * 2, int(info.NumberOfAssignedProcesses) + 4)
+        if not ok:
+            err = kernel32.GetLastError()
+            if err == ERROR_MORE_DATA:
+                capacity = max(1, capacity * 2)
+                continue
+            raise ctypes.WinError(err)
+        header = JOBOBJECT_BASIC_PROCESS_ID_LIST.from_buffer(buf)
+        count = int(header.NumberOfProcessIdsInList)
+        assigned = int(header.NumberOfAssignedProcesses)
+        if assigned > count:
+            capacity = max(capacity * 2, assigned + 4)
             continue
-        raise ctypes.WinError(err)
+        if count > capacity or offset + count * pid_size > len(buf):
+            raise RuntimeError(
+                f"query_job_pids_invalid_count:count={count}:capacity={capacity}:buf_len={len(buf)}")
+        pid_array = (ctypes.c_size_t * count).from_buffer(buf, offset)
+        return [int(pid) for pid in pid_array]
     raise RuntimeError("query_job_pids_retry_exhausted")
 
 
@@ -749,8 +758,9 @@ def _terminate_windows_tree(managed: ManagedProcess, cleanup_errors: list[str],
             cleanup_errors.append(f"cleanup_job_object_missing:{managed.pid}")
         else:
             if not kernel32.TerminateJobObject(job.job_handle, 1):
+                err = kernel32.GetLastError()
                 cleanup_errors.append(
-                    f"cleanup_terminate_job_object_failed:{managed.pid}:{kernel32.GetLastError()}")
+                    f"cleanup_terminate_job_object_failed:{managed.pid}:{err}")
             else:
                 # Verify the owned job is truly empty, not just that taskkill returned 128.
                 deadline = time.monotonic() + 5.0
@@ -780,12 +790,34 @@ def terminate_process_tree(managed: ManagedProcess, cleanup_errors: list[str],
         _terminate_posix_tree(managed, cleanup_errors, close_handles=close_handles)
 
 
-def _verify_orphan_descendant_cleanup() -> None:
+def _wait_for_log_handle_release(paths: list[Path], timeout_sec: float = 3.0) -> None:
+    """Wait for Windows to release inherited log handles after process termination."""
+    deadline = time.monotonic() + timeout_sec
+    for path in paths:
+        while True:
+            try:
+                path.unlink()
+                break
+            except FileNotFoundError:
+                break
+            except PermissionError:
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.05)
+
+
+def _verify_orphan_descendant_cleanup(
+    *, inject_pre_teardown_error: bool = False,
+    pre_teardown_hook: Callable[[ManagedProcess, list[int]], None] | None = None,
+) -> None:
     """Deterministic self-check: leader spawns a grandchild then exits immediately."""
     if sys.platform == "win32":
         _k32()
     with tempfile.TemporaryDirectory(prefix="synodx-orphan-check-") as td:
         temp = Path(td)
+        terminated_cleanly = False
+        primary_exc: BaseException | None = None
+        teardown_errors: list[str] = []
         managed = spawn_detached(
             [sys.executable, "-c",
              "import subprocess, sys, time; "
@@ -793,38 +825,35 @@ def _verify_orphan_descendant_cleanup() -> None:
              "sys.exit(0)"],
             build_clean_base_env(), temp / "stdout.log", temp / "stderr.log",
         )
-        leader_pid = managed.pid
-        descendants: list[int] = []
-        deadline = time.monotonic() + 15.0
-        while time.monotonic() < deadline:
-            if managed.poll() is not None:
-                if sys.platform == "win32":
-                    assert_true(managed.job is not None, "orphan_selfcheck_job_missing")
-                    descendants = [pid for pid in managed.job.query_pids() if pid != leader_pid]
-                else:
-                    assert_true(managed.pgid is not None, "orphan_selfcheck_pgid_missing")
-                    descendants = [pid for pid in _process_group_pids(managed.pgid) if pid != leader_pid]
-                    # Group membership itself proves a descendant survives the leader.
-                    if _pgid_has_members(managed.pgid):
-                        break
-                    descendants = []
-                if descendants:
-                    break
-            time.sleep(0.05)
-        assert_true(managed.poll() is not None, "orphan_selfcheck_leader_did_not_exit")
-        if sys.platform == "win32":
-            assert_true(len(descendants) >= 1, "orphan_selfcheck_no_descendant_before_teardown")
-        else:
-            assert_true(managed.pgid is not None, "orphan_selfcheck_pgid_missing")
-            assert_true(_pgid_has_members(managed.pgid),
-                        "orphan_selfcheck_no_descendant_before_teardown")
-        assert_true(all(_pid_is_alive(pid) for pid in descendants),
-                    "orphan_selfcheck_descendant_not_alive_before_teardown")
-
-        cleanup_errors: list[str] = []
-        terminate_process_tree(managed, cleanup_errors, close_handles=False)
         try:
-            assert_true(cleanup_errors == [], f"orphan_selfcheck_cleanup_errors:{cleanup_errors}")
+            leader_pid = managed.pid
+            descendants: list[int] = []
+            deadline = time.monotonic() + 15.0
+            while time.monotonic() < deadline:
+                if managed.poll() is not None:
+                    if sys.platform == "win32":
+                        assert_true(managed.job is not None, "orphan_selfcheck_job_missing")
+                        descendants = [pid for pid in managed.job.query_pids() if pid != leader_pid]
+                    else:
+                        assert_true(managed.pgid is not None, "orphan_selfcheck_pgid_missing")
+                        descendants = [pid for pid in _process_group_pids(managed.pgid)
+                                       if pid != leader_pid]
+                    if descendants:
+                        break
+                time.sleep(0.05)
+            assert_true(managed.poll() is not None, "orphan_selfcheck_leader_did_not_exit")
+            assert_true(len(descendants) >= 1, "orphan_selfcheck_no_descendant_before_teardown")
+            assert_true(all(_pid_is_alive(pid) for pid in descendants),
+                        "orphan_selfcheck_descendant_not_alive_before_teardown")
+
+            if pre_teardown_hook is not None:
+                pre_teardown_hook(managed, descendants)
+            if inject_pre_teardown_error:
+                raise RuntimeError("injected_pre_teardown")
+
+            terminate_process_tree(managed, teardown_errors, close_handles=False)
+            terminated_cleanly = True
+            assert_true(teardown_errors == [], f"orphan_selfcheck_cleanup_errors:{teardown_errors}")
             if sys.platform == "win32":
                 assert_true(managed.job is not None, "orphan_selfcheck_job_missing")
                 assert_true(managed.job.query_pids() == [], "orphan_selfcheck_job_pids_not_empty")
@@ -839,9 +868,137 @@ def _verify_orphan_descendant_cleanup() -> None:
             for pid in descendants:
                 assert_true(not _pid_is_alive(pid),
                             f"orphan_selfcheck_descendant_still_alive:{pid}")
+        except BaseException as exc:
+            primary_exc = exc
+            raise
         finally:
-            managed.close_handles(cleanup_errors)
-        assert_true(cleanup_errors == [], f"orphan_selfcheck_handle_close_errors:{cleanup_errors}")
+            if not terminated_cleanly:
+                try:
+                    terminate_process_tree(managed, teardown_errors, close_handles=True)
+                except BaseException as teardown_exc:  # noqa: BLE001
+                    teardown_errors.append(f"teardown_exception:{teardown_exc}")
+            managed.close_handles(teardown_errors)
+            try:
+                _wait_for_log_handle_release([temp / "stdout.log", temp / "stderr.log"])
+            except OSError as exc:  # noqa: BLE001
+                teardown_errors.append(f"log_handle_release_failed:{exc}")
+            if primary_exc is not None:
+                if teardown_errors:
+                    detail = "orphan_selfcheck_teardown_errors: " + "; ".join(teardown_errors)
+                    if hasattr(primary_exc, "add_note"):
+                        primary_exc.add_note(detail)
+            else:
+                assert_true(teardown_errors == [],
+                            f"orphan_selfcheck_handle_close_errors:{teardown_errors}")
+
+
+def _verify_orphan_teardown_guarantee() -> None:
+    """Regression check (S5-WP2-R3-REV-007): pre-teardown failure still tears down."""
+    captured: dict[str, Any] = {}
+
+    def hook(managed: ManagedProcess, descendants: list[int]) -> None:
+        captured["managed"] = managed
+        captured["descendants"] = list(descendants)
+
+    injected = False
+    try:
+        _verify_orphan_descendant_cleanup(
+            inject_pre_teardown_error=True, pre_teardown_hook=hook)
+    except RuntimeError as exc:
+        injected = str(exc) == "injected_pre_teardown"
+    assert_true(injected, "teardown_guarantee_injected_error_not_propagated")
+
+    managed = captured.get("managed")
+    descendants = captured.get("descendants") or []
+    assert_true(isinstance(managed, ManagedProcess), "teardown_guarantee_missing_capture")
+    assert_true(len(descendants) >= 1, "teardown_guarantee_no_descendants")
+    assert_true(managed._handles_closed, "teardown_guarantee_handles_not_closed")
+    if sys.platform == "win32":
+        assert_true(managed.job is not None and managed.job._closed
+                    and managed.job.job_handle is None,
+                    "teardown_guarantee_job_handle_not_closed")
+    elif managed.pgid is not None:
+        assert_true(not _pgid_has_members(managed.pgid),
+                    "teardown_guarantee_pgid_still_has_members")
+    for pid in descendants:
+        assert_true(not _pid_is_alive(pid),
+                    f"teardown_guarantee_descendant_still_alive:{pid}")
+
+
+def _verify_windows_job_pid_array() -> None:
+    """Regression check (S5-WP2-R3-REV-006): multi-descendant buffer growth."""
+    if sys.platform != "win32":
+        return
+    _k32()
+    with tempfile.TemporaryDirectory(prefix="synodx-job-pids-check-") as td:
+        temp = Path(td)
+        managed = spawn_detached(
+            [sys.executable, "-c",
+             "import subprocess, sys; "
+             "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)']); "
+             "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)']); "
+             "sys.exit(0)"],
+            build_clean_base_env(), temp / "stdout.log", temp / "stderr.log",
+        )
+        teardown_errors: list[str] = []
+        try:
+            assert_true(managed.job is not None, "job_pid_check_job_missing")
+            job_handle = managed.job.job_handle
+            assert_true(job_handle is not None, "job_pid_check_handle_missing")
+            wait_until(lambda: managed.poll() is not None, 15000, "job_pid_check_leader_timeout")
+            # initial_capacity=1 forces ERROR_MORE_DATA / buffer growth AND >= 2 PIDs.
+            descendants = wait_until(
+                lambda: (lambda found: found if len(found) >= 2 else None)(
+                    [pid for pid in query_job_pids(job_handle, initial_capacity=1)
+                     if pid != managed.pid]
+                ),
+                10000, "job_pid_check_descendants_timeout",
+            )
+            assert_true(len(descendants) >= 2, f"job_pid_check_too_few_descendants:{descendants}")
+            assert_true(all(_pid_is_alive(pid) for pid in descendants),
+                        "job_pid_check_descendant_not_alive_before_terminate")
+            terminate_process_tree(managed, teardown_errors, close_handles=False)
+            assert_true(teardown_errors == [], f"job_pid_check_cleanup_errors:{teardown_errors}")
+            assert_true(query_job_pids(job_handle) == [], "job_pid_check_job_pids_not_empty")
+            for pid in descendants:
+                assert_true(not _pid_is_alive(pid),
+                            f"job_pid_check_descendant_still_alive:{pid}")
+        finally:
+            managed.close_handles(teardown_errors)
+            try:
+                _wait_for_log_handle_release([temp / "stdout.log", temp / "stderr.log"])
+            except OSError as exc:  # noqa: BLE001
+                teardown_errors.append(f"log_handle_release_failed:{exc}")
+
+
+def _parse_proc_stat_pgid(raw_stat: str) -> int | None:
+    """Parse pgrp (field 5) from /proc/<pid>/stat using the final closing ')'.
+
+    The comm field (field 2) is parenthesized and may contain spaces and nested
+    parentheses, so the last ')' must be used to locate the numeric tail.
+    """
+    rparen = raw_stat.rfind(")")
+    if rparen == -1:
+        return None
+    rest = raw_stat[rparen + 1:].split()
+    if len(rest) < 3:
+        return None
+    try:
+        return int(rest[2])  # rest[0]=state, [1]=ppid, [2]=pgrp
+    except ValueError:
+        return None
+
+
+def _verify_proc_stat_parser() -> None:
+    """Pure-Python cross-platform self-check for /proc/<pid>/stat PGID parsing."""
+    assert_true(_parse_proc_stat_pgid("1234 (python3) S 1 4200 4200 0 -1 4194304") == 4200,
+                "proc_stat_parser_ordinary_name")
+    assert_true(_parse_proc_stat_pgid("1235 (my python worker) S 1 4201 4201 0 -1 4194304") == 4201,
+                "proc_stat_parser_name_with_spaces")
+    assert_true(_parse_proc_stat_pgid("1236 (worker (child) #1) S 1 4202 4202 0 -1 4194304") == 4202,
+                "proc_stat_parser_nested_parens")
+    assert_true(_parse_proc_stat_pgid("invalid_stat_no_paren") is None,
+                "proc_stat_parser_missing_paren")
 
 
 def _process_group_pids(pgid: int | None) -> list[int]:
@@ -855,12 +1012,10 @@ def _process_group_pids(pgid: int | None) -> list[int]:
             if not entry.name.isdigit():
                 continue
             try:
-                stat_fields = (entry / "stat").read_text().split()
-                # stat field 5 is pgrp; field 2 may contain spaces inside parens.
-                rest = stat_fields[stat_fields.index(")") + 1:] if ")" in stat_fields else []
-                if rest and int(rest[2]) == pgid:  # rest[0]=state, [1]=ppid, [2]=pgrp
+                raw_stat = (entry / "stat").read_text()
+                if _parse_proc_stat_pgid(raw_stat) == pgid:
                     found.append(int(entry.name))
-            except (OSError, ValueError, IndexError):
+            except (OSError, ValueError):
                 continue
         return found
     try:
@@ -929,8 +1084,11 @@ def run_pair_cli(device_id: str, client_pubkey: str, device_token: str,
 
 
 def main() -> None:
+    _verify_proc_stat_parser()
     sync_playwright = check_availability()
     _verify_orphan_descendant_cleanup()
+    _verify_orphan_teardown_guarantee()
+    _verify_windows_job_pid_array()
     tmp_dir = Path(tempfile.mkdtemp(prefix="synodx-playwright-mobile-"))
     servers: list[ThreadingHTTPServer] = []
     processes: list[ManagedProcess] = []

@@ -6,7 +6,7 @@ import path from 'node:path';
 import { act, createElement, type FunctionComponent } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { WebSocket as NodeWebSocket } from 'ws';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, test } from 'vitest';
 import { generateX25519KeyPair, MOBILE_FEED_SCHEMA, type MobileFeedSnapshot } from '@synodx/protocol';
 import { createBlindRelayServer, type BlindRelayInstance } from '@synodx/relay';
 import { HostBridgeStore, HostOutboundBridge, runBridgeCliCommand } from '@synodx/bridge';
@@ -151,6 +151,118 @@ function setReactTextInput(node: MiniNode, value: string): void {
   node.dispatchEvent({ type: 'focusin' });
   setInputValue(node, value);
   node.dispatchEvent({ type: 'keyup' });
+}
+
+function isApprovalIntentCall(call: CoreCall): boolean {
+  return call.method === 'POST'
+    && (call.path === '/api/v1/intents' || call.path.startsWith('/api/v1/mobile/intents'));
+}
+
+function isVoiceCall(call: CoreCall): boolean {
+  return call.path.endsWith('/voice/transcribe') || call.path.endsWith('/voice/intake');
+}
+
+/**
+ * REV-009: continuous zero-gap dual-host audit over the ENTIRE slices beginning at the
+ * exact UNFILTERED calls.length offsets captured at the dual-host pairing boundary.
+ * Never pass a filtered count as a slice index.
+ */
+function auditDualHostCalls(
+  coreACalls: CoreCall[],
+  coreBCalls: CoreCall[],
+  dualHostCoreACallOffset: number,
+  dualHostCoreBCallOffset: number,
+): void {
+  if (!Number.isInteger(dualHostCoreACallOffset) || dualHostCoreACallOffset < 0
+    || dualHostCoreACallOffset > coreACalls.length
+    || !Number.isInteger(dualHostCoreBCallOffset) || dualHostCoreBCallOffset < 0
+    || dualHostCoreBCallOffset > coreBCalls.length) {
+    throw new Error('dual_host_audit_invalid_unfiltered_offset');
+  }
+  const aSlice = coreACalls.slice(dualHostCoreACallOffset);
+  const bSlice = coreBCalls.slice(dualHostCoreBCallOffset);
+
+  const aIntents = aSlice.filter(isApprovalIntentCall);
+  if (aIntents.length !== 0) {
+    throw new Error(`dual_host_audit_host_a_unexpected_intents: ${JSON.stringify(aIntents)}`);
+  }
+  const aTranscribe = aSlice.filter((c) => c.path.endsWith('/voice/transcribe'));
+  const aIntake = aSlice.filter((c) => c.path.endsWith('/voice/intake'));
+  if (aSlice.filter(isVoiceCall).length !== 2
+    || aTranscribe.length !== 1 || aTranscribe[0]!.authorization !== 'Bearer tok-a'
+    || aIntake.length !== 1 || aIntake[0]!.authorization !== 'Bearer tok-a') {
+    throw new Error('dual_host_audit_host_a_unexpected_voice_calls');
+  }
+
+  const bIntents = bSlice.filter(isApprovalIntentCall);
+  if (bIntents.length !== 1
+    || bIntents[0]!.authorization !== 'Bearer tok-b'
+    || bIntents[0]!.body.expected_revision !== 1
+    || (bIntents[0]!.body.payload as { help_id?: string } | undefined)?.help_id !== 'help:201') {
+    throw new Error('dual_host_audit_host_b_unexpected_intents');
+  }
+  if (bSlice.filter(isVoiceCall).length !== 0) {
+    throw new Error('dual_host_audit_host_b_unexpected_voice_calls');
+  }
+}
+
+/**
+ * REV-010: settlement is scoped strictly to `delayedHostASocket.socketId`.
+ * `httpFinished` is awaited before any delivery branch can settle, and the delivery
+ * message baseline is re-armed at httpFinished so an earlier unrelated message cannot
+ * masquerade as the delayed response.
+ */
+async function waitForDelayedSocketSettlement(config: {
+  delayedHostASocket: ObservedSocket;
+  observedCloseEvents: ObservedCloseEvent[];
+  /** Post-switch messageCount captured right before delayedFeed.release(). */
+  delayedMessageBaseline: number;
+  httpFinished: Promise<void>;
+  tick?: () => Promise<void>;
+  timeoutMs?: number;
+}): Promise<'closed' | 'delivered'> {
+  const {
+    delayedHostASocket, observedCloseEvents, delayedMessageBaseline,
+    httpFinished, tick = () => actTick(20), timeoutMs = 3000,
+  } = config;
+  let httpFinishedResolved = false;
+  let postHttpFinishedMessageBaseline: number | null = null;
+  // Arm the delivery baseline at the exact moment httpFinished resolves so neither
+  // an earlier unrelated message nor a message arriving in the microtask gap can
+  // masquerade as the delayed response.
+  void Promise.resolve(httpFinished).then(() => {
+    httpFinishedResolved = true;
+    postHttpFinishedMessageBaseline = Math.max(
+      delayedMessageBaseline,
+      delayedHostASocket.messageCount,
+    );
+  }, () => undefined);
+  const start = Date.now();
+  const isThisSocketClosed = () =>
+    delayedHostASocket.closed
+    || observedCloseEvents.some((ev) => ev.socketId === delayedHostASocket.socketId);
+  for (;;) {
+    // Close branch: ONLY the exact delayed Host A socket closes.
+    if (isThisSocketClosed()) return 'closed';
+    // Delivery branch: message on THAT socket strictly after httpFinished (hence after release).
+    if (httpFinishedResolved && delayedHostASocket.messageCount > postHttpFinishedMessageBaseline!) {
+      return 'delivered';
+    }
+    if (Date.now() - start > timeoutMs) throw new Error('delayed_socket_settlement_timeout');
+    await tick();
+  }
+}
+
+/** REV-011: require exactly ONE currently open socket for the host; never pick the oldest. */
+function findActiveOpenSocketForHost(observedSockets: ObservedSocket[], hostId: string): ObservedSocket {
+  const openSockets = observedSockets.filter((s) => s.hostId === hostId && s.isOpen && !s.closed);
+  if (openSockets.length !== 1) {
+    throw new Error(
+      `expected exactly 1 active open socket for ${hostId}, found ${openSockets.length}`
+      + ` (socketIds: ${openSockets.map((s) => s.socketId).join(',')})`,
+    );
+  }
+  return openSockets[0]!;
 }
 
 async function switchHostByLabel(root: MiniNode, hostId: string): Promise<void> {
@@ -311,9 +423,6 @@ describe('S5 Wave 2A mounted full-stack E2E', () => {
       const observedSockets: ObservedSocket[] = [];
       let nextSocketId = 0;
       const observedCloseEvents: ObservedCloseEvent[] = [];
-      const aIntentCallsWhileBActive: CoreCall[] = [];
-      const findOpenSocketForHost = (hostId: string): ObservedSocket | undefined =>
-        observedSockets.find((s) => s.hostId === hostId && s.isOpen && !s.closed);
       const waitForObservedClose = async (
         pred: (ev: ObservedCloseEvent) => boolean,
         baselineIndex: number,
@@ -490,6 +599,9 @@ describe('S5 Wave 2A mounted full-stack E2E', () => {
         expect(typeof acceptedCall.body.idempotency_key).toBe('string');
         expect(acceptedCall.body.idempotency_key).not.toBe('');
         expect(coreA.calls.filter((c) => c.path === '/api/v1/intents').map((c) => c.status)).toEqual([409, 200]);
+        // REV-009: exact UNFILTERED calls.length offset for Host A at the dual-host boundary,
+        // recorded right after Host A's initial approval CAS 409 -> 200 completed.
+        const dualHostCoreACallOffset = coreA.calls.length;
 
         // ---- Scenario 3: multi-host switch over two live Bridges on one Relay ----
         const coreB = await startLoopbackCore({
@@ -499,6 +611,9 @@ describe('S5 Wave 2A mounted full-stack E2E', () => {
           approvalTitle: 'Beta release check',
         });
         cores.push(coreB);
+        // REV-009: exact UNFILTERED calls.length offset for Host B at the dual-host boundary,
+        // recorded right after Host B's Core exists and BEFORE pairing Host B or starting bridgeB.
+        const dualHostCoreBCallOffset = coreB.calls.length;
         const stateDirB = path.join(tempRoot, 'host-b');
         const pairResB = await runBridgeCliCommand([
           'pair',
@@ -525,12 +640,6 @@ describe('S5 Wave 2A mounted full-stack E2E', () => {
         });
         bridges.push(bridgeB);
         await bridgeB.start();
-        // REV-005: dual-host phase begins here (both hosts paired and both Bridges live).
-        const dualHostPhaseStart = {
-          bVoiceCalls: coreB.calls.filter((c) => c.path.startsWith('/api/v1/voice/')).length,
-          bIntents: coreB.calls.filter((c) => c.path === '/api/v1/intents').length,
-        };
-
         // REV-007: capture both hosts' call baselines around every action and switch.
         const captureBaselines = () => ({ aBaseline: coreA.calls.length, bBaseline: coreB.calls.length });
         const assertNoCrossHostLeak = (
@@ -542,9 +651,6 @@ describe('S5 Wave 2A mounted full-stack E2E', () => {
             expect(coreB.calls.length, `${label}: Host B received requests while Host A active`)
               .toBe(baselines.bBaseline);
           } else {
-            aIntentCallsWhileBActive.push(
-              ...coreA.calls.slice(baselines.aBaseline).filter((c) => c.path === '/api/v1/intents'),
-            );
             expect(coreA.calls.length, `${label}: Host A received requests while Host B active`)
               .toBe(baselines.aBaseline);
           }
@@ -621,10 +727,10 @@ describe('S5 Wave 2A mounted full-stack E2E', () => {
         await delayedFeed.arrived;
         expect(coreA.calls.length).toBe(baselines.aBaseline + 1);
         assertNoCrossHostLeak('delayed refresh host-a', baselines, 'host-a');
-        const delayedHostSocket = findOpenSocketForHost('host-a');
-        expect(delayedHostSocket, 'expected an open Host A socket for the delayed feed').toBeDefined();
-        const delayedSocketMessageBaseline = delayedHostSocket!.messageCount;
-        const delayedCloseEventBaseline = observedCloseEvents.length;
+        // REV-010: capture the EXACT delayed Host A socket BEFORE releasing delayedFeed.release().
+        const delayedHostASocket = findActiveOpenSocketForHost(observedSockets, 'host-a');
+        expect(delayedHostASocket, 'expected the unique active open Host A socket for the delayed feed')
+          .toBeDefined();
 
         baselines = captureBaselines();
         await switchHostByLabel(fixture.container, 'host-b');
@@ -632,20 +738,19 @@ describe('S5 Wave 2A mounted full-stack E2E', () => {
         assertNoCrossHostLeak('switch -> host-b during delayed A response', baselines, 'host-b');
         expect(coreB.calls.length).toBeGreaterThan(baselines.bBaseline);
         const bCallsBeforeRelease = coreB.calls.length;
-        // Deterministic completion signal: the delayed response either reached Host A's
-        // socket after release or the socket was definitively closed by the host switch.
-        const delayedDeliveryOrCloseSettled = (async () => {
-          const start = Date.now();
-          for (;;) {
-            if (delayedHostSocket!.messageCount > delayedSocketMessageBaseline
-              || delayedHostSocket!.closed
-              || observedCloseEvents.length > delayedCloseEventBaseline) return;
-            if (Date.now() - start > 3000) throw new Error('delayed_delivery_or_close_settled_timeout');
-            await actTick(20);
-          }
-        })();
+        // REV-010: post-switch baseline captured AFTER the switch is initiated and
+        // immediately BEFORE delayedFeed.release(); settlement is scoped strictly to
+        // delayedHostASocket (its own close, or a post-httpFinished message on it).
+        const delayedMessageBaseline = delayedHostASocket.messageCount;
+        const settlementPromise = waitForDelayedSocketSettlement({
+          delayedHostASocket,
+          observedCloseEvents,
+          delayedMessageBaseline,
+          httpFinished: delayedFeed.httpFinished,
+        });
         await act(async () => { delayedFeed.release(); });
-        await Promise.all([delayedFeed.httpFinished, delayedDeliveryOrCloseSettled]);
+        await delayedFeed.httpFinished;
+        expect(['closed', 'delivered']).toContain(await settlementPromise);
         await act(async () => { await Promise.resolve(); });
         await waitForDom(() => fixture!.container.textContent.includes('proj-beta'));
         expect(fixture.container.textContent).toContain('proj-beta');
@@ -709,9 +814,11 @@ describe('S5 Wave 2A mounted full-stack E2E', () => {
           || fixture!.container.textContent.includes('E2EE WSS 已连接'));
         const writesBeforeDrain = storage.writeLog.length;
         const snapshotBeforeDrain = Object.fromEntries(storage.map.entries());
-        // REV-007: scope the 1001 drain assertion to the currently open active Host A socket.
-        const activeDrainSocket = findOpenSocketForHost('host-a');
-        expect(activeDrainSocket, 'expected an open active Host A socket before relay.close()').toBeDefined();
+        // REV-011: prove the active transport socket identity before Relay 1001 drain;
+        // a leaked older still-open Host A socket fails loudly instead of being picked.
+        const activeDrainSocket = findActiveOpenSocketForHost(observedSockets, 'host-a');
+        expect(activeDrainSocket, 'expected the unique active open Host A socket before relay.close()')
+          .toBeDefined();
         expect(activeDrainSocket!.isOpen).toBe(true);
         expect(activeDrainSocket!.closed).toBe(false);
         const activeSocketId = activeDrainSocket!.socketId;
@@ -734,18 +841,9 @@ describe('S5 Wave 2A mounted full-stack E2E', () => {
         expect(Object.fromEntries(storage.map.entries())).toEqual(snapshotBeforeDrain);
         expect(unhandledRejections).toEqual([]);
 
-        // REV-005: final end-of-scenario dual-host audit across the entire dual-host phase.
-        expect(coreB.calls.slice(dualHostPhaseStart.bVoiceCalls)
-          .filter((c) => c.path.startsWith('/api/v1/voice/')),
-        'Host B received unexpected voice calls during dual-host phase').toEqual([]);
-        const bAllIntents = coreB.calls.slice(dualHostPhaseStart.bIntents)
-          .filter((c) => c.path === '/api/v1/intents');
-        expect(bAllIntents.length).toBe(1);
-        expect(bAllIntents.every((c) => c.authorization === 'Bearer tok-b'
-          && (c.body.payload as { help_id?: string } | undefined)?.help_id === 'help:201')).toBe(true);
-        expect(bAllIntents.some((c) => c.authorization.includes('tok-a')
-          || JSON.stringify(c.body).includes('help:101'))).toBe(false);
-        expect(aIntentCallsWhileBActive, 'Host A leaked intents while Host B was active').toEqual([]);
+        // REV-009: final continuous zero-gap dual-host audit over the ENTIRE slices from the
+        // exact unfiltered calls.length offsets (including the delayed-response interval).
+        auditDualHostCalls(coreA.calls, coreB.calls, dualHostCoreACallOffset, dualHostCoreBCallOffset);
       } catch (err) {
         originalFailure = err;
         throw err;
@@ -806,4 +904,150 @@ describe('S5 Wave 2A mounted full-stack E2E', () => {
     },
     60_000,
   );
+
+  describe('S5 Wave 2A remediation audit helpers', () => {
+    const syntheticCall = (path: string, overrides: Partial<CoreCall> = {}): CoreCall => ({
+      method: 'GET',
+      path,
+      query: {},
+      authorization: 'Bearer tok-a',
+      body: {},
+      status: 200,
+      ...overrides,
+    });
+
+    test('auditDualHostCalls detects delayed cross-host intent during unobserved interval', () => {
+      const coreACalls: CoreCall[] = [
+        // Pre-boundary Host A calls (initial approval CAS 409 -> 200 resolved before pairing B).
+        syntheticCall('/api/v1/mobile/feed'),
+        syntheticCall('/api/v1/intents', {
+          method: 'POST', status: 409, authorization: 'Bearer tok-a',
+          body: { expected_revision: 1, payload: { help_id: 'help:101' } },
+        }),
+        syntheticCall('/api/v1/intents', {
+          method: 'POST', status: 200, authorization: 'Bearer tok-a',
+          body: { expected_revision: 2, payload: { help_id: 'help:101' } },
+        }),
+        // ---- dualHostCoreACallOffset = 3 (unfiltered calls.length) ----
+        syntheticCall('/api/v1/mobile/feed'),
+        syntheticCall('/api/v1/voice/transcribe', { method: 'POST', authorization: 'Bearer tok-a' }),
+        // Delayed leaked Host A approval intent arriving during the host-switch interval.
+        syntheticCall('/api/v1/intents', {
+          method: 'POST', status: 200, authorization: 'Bearer tok-a',
+          body: { expected_revision: 2, payload: { help_id: 'help:101' } },
+        }),
+        syntheticCall('/api/v1/voice/intake', { method: 'POST', authorization: 'Bearer tok-a' }),
+        syntheticCall('/api/v1/mobile/feed'),
+      ];
+      const coreBCalls: CoreCall[] = [
+        syntheticCall('/api/v1/mobile/feed', { authorization: 'Bearer tok-b' }),
+        // ---- dualHostCoreBCallOffset = 1 (unfiltered calls.length) ----
+        syntheticCall('/api/v1/mobile/feed', { authorization: 'Bearer tok-b' }),
+        syntheticCall('/api/v1/intents', {
+          method: 'POST', status: 200, authorization: 'Bearer tok-b',
+          body: { expected_revision: 1, payload: { help_id: 'help:201' } },
+        }),
+        syntheticCall('/api/v1/mobile/feed', { authorization: 'Bearer tok-b' }),
+      ];
+      expect(() => auditDualHostCalls(coreACalls, coreBCalls, 3, 1))
+        .toThrow(/dual_host_audit_host_a_unexpected_intents/);
+      // The same log without the delayed leak passes: proves the failure is the leak itself.
+      coreACalls.splice(5, 1);
+      expect(() => auditDualHostCalls(coreACalls, coreBCalls, 3, 1)).not.toThrow();
+    });
+
+    test('waitForDelayedSocketSettlement ignores unrelated socket close and pre-httpFinished message', async () => {
+      const delayedHostASocket: ObservedSocket = {
+        socketId: 5,
+        url: 'wss://relay.example/ws?host_id=host-a',
+        hostId: 'host-a',
+        channelId: 'mob-1',
+        isOpen: true,
+        closed: false,
+        messageCount: 0,
+      };
+      const observedCloseEvents: ObservedCloseEvent[] = [];
+      let resolveHttpFinished!: () => void;
+      const httpFinished = new Promise<void>((resolve) => { resolveHttpFinished = resolve; });
+      let settled = false;
+      const settlement = waitForDelayedSocketSettlement({
+        delayedHostASocket,
+        observedCloseEvents,
+        delayedMessageBaseline: 0,
+        httpFinished,
+        tick: () => tick(5),
+        timeoutMs: 1000,
+      }).then((result) => { settled = true; return result; });
+
+      // Close of ANY other socketId must not settle.
+      observedCloseEvents.push({
+        socketId: delayedHostASocket.socketId + 1,
+        url: 'wss://relay.example/ws?host_id=host-b',
+        code: 1001,
+        reason: 'relay_shutting_down',
+      });
+      // An earlier unrelated message before httpFinished must not settle.
+      delayedHostASocket.messageCount += 1;
+      await tick(25);
+      expect(settled).toBe(false);
+      // Even after httpFinished, that earlier message must not be mistaken for the delayed response.
+      resolveHttpFinished();
+      await tick(25);
+      expect(settled).toBe(false);
+      // A genuine message on the exact delayed socket after httpFinished settles delivery.
+      delayedHostASocket.messageCount += 1;
+      expect(await settlement).toBe('delivered');
+
+      // Close branch resolves only on the exact delayed socketId.
+      const exactSocket: ObservedSocket = { ...delayedHostASocket, closed: false, messageCount: 0 };
+      const closeEvents: ObservedCloseEvent[] = [];
+      const closeSettlement = waitForDelayedSocketSettlement({
+        delayedHostASocket: exactSocket,
+        observedCloseEvents: closeEvents,
+        delayedMessageBaseline: 0,
+        httpFinished,
+        tick: () => tick(5),
+        timeoutMs: 1000,
+      });
+      closeEvents.push({
+        socketId: exactSocket.socketId + 1,
+        url: 'wss://relay.example/ws?host_id=host-b',
+        code: 1001,
+        reason: 'relay_shutting_down',
+      });
+      await tick(25);
+      closeEvents.push({
+        socketId: exactSocket.socketId,
+        url: exactSocket.url,
+        code: 1001,
+        reason: 'relay_shutting_down',
+      });
+      expect(await closeSettlement).toBe('closed');
+    });
+
+    test('findActiveOpenSocketForHost rejects a leaked older open Host A socket', () => {
+      const mkSocket = (socketId: number, hostId: string, isOpen: boolean, closed: boolean): ObservedSocket => ({
+        socketId,
+        url: `wss://relay.example/ws?host_id=${hostId}`,
+        hostId,
+        channelId: 'mob-1',
+        isOpen,
+        closed,
+        messageCount: 0,
+      });
+      const olderStillOpenA = mkSocket(1, 'host-a', true, false);
+      const closedA = mkSocket(2, 'host-a', false, true);
+      const currentOpenA = mkSocket(3, 'host-a', true, false);
+      const openB = mkSocket(4, 'host-b', true, false);
+      const sockets = [olderStillOpenA, closedA, currentOpenA, openB];
+      expect(() => findActiveOpenSocketForHost(sockets, 'host-a'))
+        .toThrow(/expected exactly 1 active open socket for host-a, found 2/);
+      expect(() => findActiveOpenSocketForHost([closedA, openB], 'host-a'))
+        .toThrow(/expected exactly 1 active open socket for host-a, found 0/);
+      olderStillOpenA.isOpen = false;
+      olderStillOpenA.closed = true;
+      expect(findActiveOpenSocketForHost(sockets, 'host-a')).toBe(currentOpenA);
+      expect(findActiveOpenSocketForHost(sockets, 'host-b')).toBe(openB);
+    });
+  });
 });

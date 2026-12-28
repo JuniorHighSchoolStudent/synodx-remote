@@ -67,7 +67,7 @@ class JOBOBJECT_BASIC_PROCESS_ID_LIST(ctypes.Structure):
     _fields_ = [
         ('NumberOfAssignedProcesses', ctypes.c_uint32),
         ('NumberOfProcessIdsInList', ctypes.c_uint32),
-        ('ProcessIdList', ctypes.c_size_t * 2048),
+        ('ProcessIdList', ctypes.c_size_t * 1),
     ]
 
 class STARTUPINFOW(ctypes.Structure):
@@ -119,11 +119,69 @@ def emit(obj):
     sys.stdout.write(json.dumps(obj) + '\n')
     sys.stdout.flush()
 
+def close_once(handles, key):
+    handle = handles.get(key)
+    if not handle:
+        return
+    handles[key] = None
+    if not k32.CloseHandle(handle):
+        raise OSError('CloseHandle failed: %d' % ctypes.get_last_error())
+
 def job_pids(h_job):
-    ids = JOBOBJECT_BASIC_PROCESS_ID_LIST()
-    if not k32.QueryInformationJobObject(h_job, 3, ctypes.byref(ids), ctypes.sizeof(ids), None):
-        return None
-    return [int(ids.ProcessIdList[i] & 0xFFFFFFFF) for i in range(ids.NumberOfProcessIdsInList)]
+    capacity = 64
+    max_capacity = 65536
+    slot_size = ctypes.sizeof(ctypes.c_size_t)
+    offset = JOBOBJECT_BASIC_PROCESS_ID_LIST.ProcessIdList.offset
+    while True:
+        buf_size = offset + capacity * slot_size
+        buf = ctypes.create_string_buffer(buf_size)
+        info = ctypes.cast(buf, ctypes.POINTER(JOBOBJECT_BASIC_PROCESS_ID_LIST)).contents
+        if not k32.QueryInformationJobObject(h_job, 3, buf, buf_size, None):
+            err = ctypes.get_last_error()
+            if err == 234 and capacity < max_capacity:
+                capacity *= 2
+                continue
+            raise RuntimeError('QueryInformationJobObject failed: %d' % err)
+        count = int(info.NumberOfProcessIdsInList)
+        if info.NumberOfAssignedProcesses > count:
+            if capacity >= max_capacity:
+                raise RuntimeError('QueryInformationJobObject pid capacity exceeded')
+            capacity *= 2
+            continue
+        if count == 0:
+            return []
+        pids = (ctypes.c_size_t * count).from_buffer(buf, offset)
+        return [int(pids[i] & 0xFFFFFFFF) for i in range(count)]
+
+def terminate_job(handles):
+    h_job = handles['h_job']
+    if not k32.TerminateJobObject(h_job, 1):
+        err = ctypes.get_last_error()
+        close_once(handles, 'h_process')
+        close_once(handles, 'h_job')
+        return {'terminated': False, 'error': 'TerminateJobObject failed: %d' % err}
+    deadline = time.monotonic() + 5.0
+    remaining = None
+    error = None
+    while True:
+        try:
+            remaining = job_pids(h_job)
+        except RuntimeError as exc:
+            error = str(exc)
+            remaining = []
+            break
+        if not remaining:
+            break
+        if time.monotonic() >= deadline:
+            error = 'job_pids still reported processes after deadline'
+            break
+        time.sleep(0.02)
+    close_once(handles, 'h_process')
+    close_once(handles, 'h_job')
+    if error is not None or remaining:
+        return {'terminated': False, 'error': error or 'job processes remained',
+                'remaining_pids': remaining or []}
+    return {'terminated': True, 'remaining_pids': []}
 
 def main():
     log_path = sys.argv[1]
@@ -134,12 +192,12 @@ def main():
     nul_handle = msvcrt.get_osfhandle(nul_fd)
     k32.SetHandleInformation(log_handle, 1, 1)
     k32.SetHandleInformation(nul_handle, 1, 1)
-    h_job = k32.CreateJobObjectW(None, None)
-    if not h_job:
+    handles = {'h_job': k32.CreateJobObjectW(None, None)}
+    if not handles['h_job']:
         raise OSError('CreateJobObjectW failed: %d' % ctypes.get_last_error())
     limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
     limits.BasicLimitInformation.LimitFlags = 0x2000
-    if not k32.SetInformationJobObject(h_job, 9, ctypes.byref(limits), ctypes.sizeof(limits)):
+    if not k32.SetInformationJobObject(handles['h_job'], 9, ctypes.byref(limits), ctypes.sizeof(limits)):
         raise OSError('SetInformationJobObject failed: %d' % ctypes.get_last_error())
     env_block = '\0'.join('%s=%s' % (k, v) for k, v in os.environ.items()) + '\0\0'
     env_buf = ctypes.create_unicode_buffer(env_block)
@@ -151,7 +209,7 @@ def main():
     si.hStdOutput = log_handle
     si.hStdError = log_handle
     base_flags = 0x00000004 | 0x00000400 | 0x08000000
-    pi = None
+    leader_pid = None
     for flags in (base_flags, base_flags | 0x01000000):
         candidate = PROCESS_INFORMATION()
         ok = k32.CreateProcessW(None, cmd_buf, None, None, True, flags,
@@ -159,44 +217,39 @@ def main():
                                 None, ctypes.byref(si), ctypes.byref(candidate))
         if not ok:
             raise OSError('CreateProcessW failed: %d' % ctypes.get_last_error())
-        if k32.AssignProcessToJobObject(h_job, candidate.hProcess):
-            pi = candidate
+        if k32.AssignProcessToJobObject(handles['h_job'], candidate.hProcess):
+            handles['h_process'] = candidate.hProcess
+            handles['h_thread'] = candidate.hThread
+            leader_pid = candidate.dwProcessId
             break
         k32.TerminateProcess(candidate.hProcess, 1)
         k32.CloseHandle(candidate.hProcess)
         k32.CloseHandle(candidate.hThread)
-    if pi is None:
+    if leader_pid is None:
         raise OSError('AssignProcessToJobObject failed')
-    k32.ResumeThread(pi.hThread)
-    k32.CloseHandle(pi.hThread)
+    k32.ResumeThread(handles['h_thread'])
+    close_once(handles, 'h_thread')
     os.close(log_fd)
     os.close(nul_fd)
-    emit({'event': 'ready', 'leader_pid': pi.dwProcessId})
+    emit({'event': 'ready', 'leader_pid': leader_pid})
     while True:
         raw = sys.stdin.readline()
         if not raw:
             break
         cmd = raw.strip()
         if cmd == 'PIDS':
-            pids = job_pids(h_job) or []
+            pids = job_pids(handles['h_job'])
             code = wintypes.DWORD()
-            k32.GetExitCodeProcess(pi.hProcess, ctypes.byref(code))
+            if not k32.GetExitCodeProcess(handles['h_process'], ctypes.byref(code)):
+                raise RuntimeError('GetExitCodeProcess failed: %d' % ctypes.get_last_error())
             alive = code.value == 259
             emit({'pids': pids, 'leader_alive': alive,
                   'leader_exit_code': None if alive else int(code.value)})
         elif cmd == 'TERMINATE':
-            k32.TerminateJobObject(h_job, 1)
-            deadline = time.monotonic() + 5.0
-            remaining = job_pids(h_job) or []
-            while remaining and time.monotonic() < deadline:
-                time.sleep(0.02)
-                remaining = job_pids(h_job) or []
-            k32.CloseHandle(pi.hProcess)
-            k32.CloseHandle(h_job)
-            emit({'terminated': True, 'remaining_pids': remaining})
+            emit(terminate_job(handles))
             break
-    k32.CloseHandle(pi.hProcess)
-    k32.CloseHandle(h_job)
+    close_once(handles, 'h_process')
+    close_once(handles, 'h_job')
 
 main()
 `;
@@ -248,16 +301,19 @@ async function disposeCleanups(cleanups) {
 }
 
 async function runWithManagedCleanup(runFn, cleanupTasks) {
-  let primaryError = null;
+  let hasPrimaryError = false;
+  let primaryError;
   let payload = null;
   try {
     payload = await runFn();
   } catch (err) {
+    hasPrimaryError = true;
     primaryError = err;
   }
   const cleanupErrors = await disposeCleanups(cleanupTasks);
-  if (primaryError) {
-    if (cleanupErrors.length > 0 && primaryError !== null && typeof primaryError === 'object') {
+  if (hasPrimaryError) {
+    if (cleanupErrors.length > 0 && primaryError !== null
+      && (typeof primaryError === 'object' || typeof primaryError === 'function')) {
       primaryError.cleanupErrors = cleanupErrors;
     }
     throw primaryError;
@@ -266,6 +322,18 @@ async function runWithManagedCleanup(runFn, cleanupTasks) {
     throw new AggregateError(cleanupErrors, `Teardown failed with ${cleanupErrors.length} error(s)`);
   }
   return payload;
+}
+
+function canAttachProperties(value) {
+  return value !== null && (typeof value === 'object' || typeof value === 'function');
+}
+
+function attachCleanupError(err, cleanupErr) {
+  if (canAttachProperties(err)) {
+    if (!Array.isArray(err.cleanupErrors)) err.cleanupErrors = [];
+    err.cleanupErrors.push(cleanupErr);
+  }
+  return err;
 }
 
 function createSanitizedChildEnv(overrides = {}, options = {}) {
@@ -839,7 +907,7 @@ async function runMockCoreRevoke(opts) {
 async function runMockCoreMode() {
   const cleanups = [];
   const passedResult = await runWithManagedCleanup(async () => {
-    runNegativeSelfChecks({ cleanups });
+    await runNegativeSelfChecks({ cleanups });
     const stateDir = createTempDir(cleanups, 'synodx-live-mock-');
     const core = await startMockCore({
       hostId: MOCK_HOST_ID, projectId: MOCK_PROJECT_ID, approvalId: APPROVAL_ID, casConflict: true,
@@ -915,12 +983,15 @@ function runIsolatedGit(args, cwd, env) {
   return String(result.stdout ?? '').trim();
 }
 
-function assertPathInsideRealRoot(candidate, realRoot) {
-  const normalizedRoot = realRoot.toLowerCase();
-  const normalizedCandidate = fs.realpathSync(candidate).toLowerCase();
+function assertPathInsideRealRoot(candidatePath, rootPath, platform = process.platform, realpath = fs.realpathSync) {
+  const pathModule = platform === 'win32' ? path.win32 : path.posix;
+  const normalize = (value) => (platform === 'win32' ? String(value).toLowerCase() : String(value));
+  const normRoot = normalize(rootPath);
+  const normCandidate = normalize(realpath(candidatePath));
+  const rel = pathModule.relative(normRoot, normCandidate);
   assert(
-    normalizedCandidate === normalizedRoot || normalizedCandidate.startsWith(`${normalizedRoot}${path.sep.toLowerCase()}`),
-    `isolated_git_path_outside_root:${candidate}`,
+    rel === '' || !(rel.startsWith('..') || pathModule.isAbsolute(rel)),
+    `isolated_git_path_outside_root:${candidatePath}`,
   );
 }
 
@@ -988,66 +1059,138 @@ async function probeCoreFeed(url, expectedProjectId) {
   }
 }
 
-function parseNetstatListeningPids(output, port) {
-  const pids = new Set();
-  const loopbackHosts = new Set(['127.0.0.1', '0.0.0.0', '::1', '::']);
+function normalizeBoundAddress(host, family) {
+  const lower = String(host ?? '').toLowerCase();
+  if (lower === '*') return family === 'ipv6' ? '::' : '0.0.0.0';
+  if (family === 'ipv4') return lower;
+  if (lower === '0:0:0:0:0:0:0:0') return '::';
+  if (lower === '0:0:0:0:0:0:0:1') return '::1';
+  if (lower.startsWith('::ffff:')) return lower.slice(7);
+  return lower;
+}
+
+function parseEndpointAddressPort(raw) {
+  const text = String(raw ?? '').trim();
+  let host;
+  let portText;
+  let family;
+  if (text.startsWith('[')) {
+    const close = text.indexOf(']');
+    if (close < 0) return null;
+    host = text.slice(1, close);
+    portText = text.slice(close + 1).replace(/^:/, '');
+    family = 'ipv6';
+  } else {
+    const colon = text.lastIndexOf(':');
+    if (colon < 0) return null;
+    host = text.slice(0, colon);
+    portText = text.slice(colon + 1);
+    family = host.includes(':') ? 'ipv6' : 'ipv4';
+  }
+  host = host.split('%')[0].toLowerCase();
+  const port = Number(portText);
+  if (!Number.isInteger(port) || port <= 0 || port > 65535) return null;
+  const resolvedFamily = family === 'ipv6' && host.startsWith('::ffff:') ? 'ipv4' : family;
+  return { address: normalizeBoundAddress(host, family), family: resolvedFamily, port };
+}
+
+function parseNetstatListeningEndpoints(output, port) {
+  const endpoints = [];
   for (const line of String(output).split(/\r?\n/)) {
     const m = /^\s*TCP\s+(\S+)\s+(\S+)\s+LISTENING\s+(\d+)\s*$/i.exec(line);
     if (!m) continue;
-    const local = m[1];
-    const colon = local.lastIndexOf(':');
-    if (colon < 0) continue;
-    const host = local.slice(0, colon).replace(/^\[|\]$/g, '').toLowerCase();
-    if (Number(local.slice(colon + 1)) !== port || !loopbackHosts.has(host)) continue;
-    pids.add(Number(m[3]));
+    const parsed = parseEndpointAddressPort(m[1]);
+    if (!parsed || parsed.port !== Number(port)) continue;
+    endpoints.push({ ...parsed, pid: Number(m[3]) });
   }
-  return pids;
+  return endpoints;
 }
 
-function parsePosixListeningPids(port) {
-  const lsof = spawnSync('lsof', ['-nP', `-iTCP:${port}`, '-sTCP:LISTEN', '-t'], { encoding: 'utf-8' });
-  if (lsof.status === 0) {
-    const pids = new Set();
-    for (const token of String(lsof.stdout ?? '').split(/\s+/)) {
-      if (/^\d+$/.test(token)) pids.add(Number(token));
+function parseLsofListeningEndpoints(output, port) {
+  const endpoints = [];
+  for (const line of String(output).split(/\r?\n/)) {
+    const m = /^\s*\S+\s+(\d+)\s+.*?\b(IPv4|IPv6)\b\s+\S+\s+TCP\s+(\S+)\s+\(LISTEN\)/i.exec(line);
+    if (!m) continue;
+    const parsed = parseEndpointAddressPort(m[3]);
+    if (!parsed || parsed.port !== Number(port)) continue;
+    const family = m[2].toLowerCase() === 'ipv6' ? 'ipv6' : 'ipv4';
+    endpoints.push({ ...parsed, family, pid: Number(m[1]) });
+  }
+  return endpoints;
+}
+
+function parseSsListeningEndpoints(output, port) {
+  const endpoints = [];
+  for (const line of String(output).split(/\r?\n/)) {
+    if (!/^\s*LISTEN\b/.test(line)) continue;
+    const tokens = line.trim().split(/\s+/);
+    const parsed = parseEndpointAddressPort(tokens[3]);
+    if (!parsed || parsed.port !== Number(port)) continue;
+    for (const pm of line.matchAll(/pid=(\d+)/g)) {
+      endpoints.push({ ...parsed, pid: Number(pm[1]) });
     }
-    return pids;
   }
-  const ss = spawnSync('ss', ['-ltnp'], { encoding: 'utf-8' });
-  const pids = new Set();
-  for (const line of String(ss.stdout ?? '').split(/\r?\n/)) {
-    if (!new RegExp(`[:.]${port}\\s`).test(line)) continue;
-    for (const m of line.matchAll(/pid=(\d+)/g)) pids.add(Number(m[1]));
-  }
-  return pids;
+  return endpoints;
 }
 
-function getListeningPidsForPort(port) {
+function getListeningEndpointsForPort(port) {
   if (process.platform === 'win32') {
     const result = spawnSync('netstat', ['-ano', '-p', 'TCP'], { encoding: 'utf-8' });
     assert(result.status === 0, `netstat_failed:${result.stderr ?? result.error ?? ''}`);
-    return parseNetstatListeningPids(result.stdout, port);
+    return parseNetstatListeningEndpoints(result.stdout, port);
   }
-  return parsePosixListeningPids(port);
+  const lsof = spawnSync('lsof', ['-nP', `-iTCP:${port}`, '-sTCP:LISTEN'], { encoding: 'utf-8' });
+  if (lsof.status === 0) return parseLsofListeningEndpoints(lsof.stdout, port);
+  const ss = spawnSync('ss', ['-ltnp'], { encoding: 'utf-8' });
+  return parseSsListeningEndpoints(ss.stdout, port);
 }
 
-async function verifyListenerOwnership(port, ownedPids) {
-  const listeningPids = getListeningPidsForPort(port);
+function listenerMatchesTarget(listener, target) {
+  if (Number(listener.port) !== Number(target.port)) return false;
+  const host = String(target.host ?? '127.0.0.1').toLowerCase();
+  if (host === '127.0.0.1') {
+    return listener.family === 'ipv4' && (listener.address === '127.0.0.1' || listener.address === '0.0.0.0');
+  }
+  if (host === '::1') {
+    return listener.family === 'ipv6' && (listener.address === '::1' || listener.address === '::');
+  }
+  if (listener.address === host) return true;
+  return listener.address === (listener.family === 'ipv4' ? '0.0.0.0' : '::');
+}
+
+function verifyListenerOwnership(listeners, ownedPids, target = null) {
   const owned = new Set([...ownedPids].map(Number));
-  const ownedListeners = [...listeningPids].filter((pid) => owned.has(pid));
-  assert(listeningPids.size > 0, `core_listener_missing:${port}`);
+  const entries = Array.isArray(listeners) ? listeners : [];
+  const resolvedTarget = target ?? { host: '127.0.0.1', port: entries[0]?.port ?? 0 };
+  const matchingListeners = entries.filter((listener) => listenerMatchesTarget(listener, resolvedTarget));
+  const host = resolvedTarget.host ?? '127.0.0.1';
+  const port = resolvedTarget.port;
+  assert(matchingListeners.length > 0, `core_listener_missing:${port}:host=${host}`);
+  const unowned = matchingListeners.filter((listener) => !owned.has(Number(listener.pid)));
   assert(
-    ownedListeners.length > 0,
-    `core_listener_not_owned:${port}:listeners=${[...listeningPids].join(',')}`,
+    unowned.length === 0,
+    `core_listener_not_owned:${port}:listeners=${matchingListeners.map((l) => `${l.address}:${l.pid}`).join(',')}`,
   );
-  return { port, listeningPids: [...listeningPids], ownedListeners };
+  return { port, host, matchingListeners, ownedListeners: matchingListeners };
 }
 
-async function assertCoreLivenessAndOwnership(tree, port, label) {
+async function assertCoreLivenessAndOwnership(tree, port, label, listeners = null) {
   const state = await tree.getTreeState();
   assert(state.leader_alive === true, `${label}_leader_not_alive`);
-  await verifyListenerOwnership(port, state.pids);
+  const endpoints = listeners ?? getListeningEndpointsForPort(port);
+  verifyListenerOwnership(endpoints, state.pids, { host: '127.0.0.1', port });
   return state;
+}
+
+async function assertPreProbeListenerOwnership(tree, port, before = null) {
+  const state = before ?? await tree.getTreeState();
+  assert(state.leader_alive === true, `synodx_core_early_exit:${state.leader_exit_code}`);
+  const listeners = getListeningEndpointsForPort(port);
+  const target = { host: '127.0.0.1', port };
+  const matching = listeners.filter((listener) => listenerMatchesTarget(listener, target));
+  if (matching.length === 0) return { ready: false, listeners, state };
+  verifyListenerOwnership(listeners, state.pids, target);
+  return { ready: true, listeners, state };
 }
 
 async function waitForCoreReady(tree, registryPath, expectedProjectId, tmpProject, timeoutMs = 25000) {
@@ -1059,14 +1202,18 @@ async function waitForCoreReady(tree, registryPath, expectedProjectId, tmpProjec
     if (boundUrl) {
       const port = Number(new URL(boundUrl).port);
       verifyRegistryBinding(registryPath, expectedProjectId, tmpProject, port);
-      const probe = await probeCoreFeed(boundUrl, expectedProjectId);
-      await assertCoreLivenessAndOwnership(tree, port, 'real_core_post_probe');
-      if (probe && probe.status === 200) {
-        assert(
-          isRecord(probe.body) && probe.body.project_id === expectedProjectId,
-          'real_core_direct_feed_project_mismatch',
-        );
-        return { url: boundUrl, body: probe.body, port, tree };
+      const pre = await assertPreProbeListenerOwnership(tree, port, before);
+      if (pre.ready) {
+        const probe = await probeCoreFeed(boundUrl, expectedProjectId);
+        await assertCoreLivenessAndOwnership(tree, port, 'real_core_post_probe', pre.listeners);
+        if (probe && probe.status === 200) {
+          assert(
+            isRecord(probe.body) && probe.body.project_id === expectedProjectId,
+            'real_core_direct_feed_project_mismatch',
+          );
+          await assertCoreLivenessAndOwnership(tree, port, 'real_core_pre_accept');
+          return { url: boundUrl, body: probe.body, port, tree };
+        }
       }
     }
     await sleep(100);
@@ -1203,6 +1350,54 @@ function createSupervisorChannel(proc) {
   };
 }
 
+async function waitForProcExit(proc, timeoutMs = 2000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (proc.exitCode !== null || proc.signalCode !== null) return true;
+    await sleep(25);
+  }
+  return proc.exitCode !== null || proc.signalCode !== null;
+}
+
+async function terminateStalledSupervisor(proc) {
+  const cleanupErrors = [];
+  try {
+    proc.stdin?.end();
+  } catch (err) {
+    cleanupErrors.push(err);
+  }
+  try {
+    proc.kill();
+    await waitForProcExit(proc, 2000);
+    if (isPidAlive(proc.pid)) {
+      const result = spawnSync('taskkill', ['/PID', String(proc.pid), '/T', '/F'], { encoding: 'utf-8' });
+      if (result.status !== 0) {
+        cleanupErrors.push(new Error(`taskkill_failed:${result.status}:${result.stderr ?? result.error ?? ''}`));
+      }
+    }
+  } catch (err) {
+    cleanupErrors.push(err);
+  }
+  return cleanupErrors;
+}
+
+async function awaitSupervisorReady(proc, channel, timeoutMs = 15000) {
+  try {
+    const ready = await channel.nextLine(timeoutMs);
+    assert(
+      ready?.event === 'ready' && Number.isInteger(ready.leader_pid),
+      `supervisor_not_ready:${channel.getStderr()}`,
+    );
+    return ready;
+  } catch (handshakeErr) {
+    const cleanupErrors = await terminateStalledSupervisor(proc);
+    if (cleanupErrors.length > 0 && canAttachProperties(handshakeErr)) {
+      handshakeErr.cleanupErrors = cleanupErrors;
+    }
+    throw handshakeErr;
+  }
+}
+
 async function spawnWindowsSupervisedTree(pythonExe, commandArgs, options) {
   const logFile = options.logFile;
   assert(typeof logFile === 'string' && logFile.length > 0, 'supervised_tree_log_file_required');
@@ -1214,8 +1409,7 @@ async function spawnWindowsSupervisedTree(pythonExe, commandArgs, options) {
     stdio: ['pipe', 'pipe', 'pipe'],
   });
   const channel = createSupervisorChannel(proc);
-  const ready = await channel.nextLine(15000);
-  assert(ready?.event === 'ready' && Number.isInteger(ready.leader_pid), `supervisor_not_ready:${channel.getStderr()}`);
+  const ready = await awaitSupervisorReady(proc, channel, 15000);
   let terminated = false;
   return {
     leaderPid: ready.leader_pid,
@@ -1248,26 +1442,33 @@ async function terminateProcessTree(tree) {
   return result;
 }
 
-async function spawnRealCoreChild(pythonBin, childEnv, expectedProjectId, tmpProject, logFile) {
+async function spawnRealCoreChild(pythonBin, childEnv, expectedProjectId, tmpProject, logFile, deps = {}) {
+  const findPort = deps.findFreeLoopbackPort ?? findFreeLoopbackPort;
+  const spawnTree = deps.spawnSupervisedTree ?? spawnSupervisedTree;
+  const waitReady = deps.waitForCoreReady ?? waitForCoreReady;
+  const terminateTree = deps.terminateProcessTree ?? terminateProcessTree;
   let lastError;
   for (let attempt = 0; attempt < 3; attempt += 1) {
-    const port = await findFreeLoopbackPort();
-    const tree = await spawnSupervisedTree(pythonBin, [
+    const port = await findPort();
+    const tree = await spawnTree(pythonBin, [
       '-B', '-m', 'synodx', 'dashboard', '--foreground', '--no-open',
       '--port', String(port), '--project', tmpProject,
     ], { env: childEnv, cwd: tmpProject, logFile });
     try {
-      const ready = await waitForCoreReady(
-        tree, childEnv.SYNODX_REGISTRY_PATH, expectedProjectId, tmpProject,
-      );
+      const ready = await waitReady(tree, childEnv.SYNODX_REGISTRY_PATH, expectedProjectId, tmpProject);
       return { tree, url: ready.url, body: ready.body, port: ready.port };
     } catch (err) {
       lastError = err;
-      await terminateProcessTree(tree);
+      try {
+        await terminateTree(tree);
+      } catch (teardownErr) {
+        attachCleanupError(err, teardownErr);
+      }
       const output = tree.getOutput();
       const bindConflict = /EADDRINUSE|address already in use|WinError 10048|bind|port/i.test(output);
-      if (!String(err.message).startsWith('synodx_core_early_exit') || !bindConflict) {
-        throw new Error(`${String(err.message)}: ${output.slice(-800)}`);
+      if (!String(err?.message).startsWith('synodx_core_early_exit') || !bindConflict) {
+        if (canAttachProperties(err)) err.startupDiagnostics = output.slice(-800);
+        throw err;
       }
     }
   }
@@ -1345,10 +1546,14 @@ async function checkListenerOwnershipNegative(cleanups) {
     server.close(resolve);
     server.closeAllConnections?.();
   }));
-  assert(getListeningPidsForPort(port).size > 0, 'negative_control_listener_not_detected');
+  const listeners = getListeningEndpointsForPort(port);
+  assert(
+    listeners.some((l) => listenerMatchesTarget(l, { host: '127.0.0.1', port })),
+    'negative_control_listener_not_detected',
+  );
   let rejected = false;
   try {
-    await verifyListenerOwnership(port, new Set());
+    verifyListenerOwnership(listeners, new Set(), { host: '127.0.0.1', port });
   } catch (err) {
     rejected = String(err?.message ?? '').includes('core_listener_not_owned');
   }
@@ -1397,6 +1602,168 @@ async function checkManagedCleanupNegative() {
   }
   assert(returnedPayload === null, 'managed_cleanup_returned_on_teardown_failure');
   assert(aggregate instanceof AggregateError && aggregate.errors.length === 1, 'managed_cleanup_aggregate_missing');
+  return true;
+}
+
+function checkListenerOwnershipMatrix() {
+  const port = 45999;
+  const ownedPid = 4242;
+  const otherPid = 9999;
+  const target = { host: '127.0.0.1', port };
+  const mk = (address, family, pid) => ({ address, family, port, pid });
+  const expectReject = (listeners, code, label) => {
+    let message = '';
+    try {
+      verifyListenerOwnership(listeners, [ownedPid], target);
+    } catch (err) {
+      message = String(err?.message ?? '');
+    }
+    assert(message.includes(code), label);
+  };
+  expectReject([mk('::1', 'ipv6', ownedPid), mk('127.0.0.1', 'ipv4', otherPid)],
+    'core_listener_not_owned', 'listener_ownership_mixed_family_failed_open');
+  expectReject([mk('127.0.0.1', 'ipv4', ownedPid), mk('0.0.0.0', 'ipv4', otherPid)],
+    'core_listener_not_owned', 'listener_ownership_mixed_same_family_failed_open');
+  expectReject([mk('::1', 'ipv6', ownedPid)], 'core_listener_missing',
+    'listener_ownership_ipv6_only_failed_open');
+  expectReject([], 'core_listener_missing', 'listener_ownership_empty_failed_open');
+  verifyListenerOwnership([
+    mk('::1', 'ipv6', otherPid), mk('127.0.0.1', 'ipv4', ownedPid), mk('0.0.0.0', 'ipv4', ownedPid),
+  ], [ownedPid], target);
+  return true;
+}
+
+async function checkPreProbeOwnershipNegative(cleanups) {
+  let probeCount = 0;
+  const server = http.createServer((req, res) => {
+    probeCount += 1;
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end('{}');
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const port = server.address().port;
+  cleanups.push(() => new Promise((resolve) => {
+    server.close(resolve);
+    server.closeAllConnections?.();
+  }));
+  const unownedTree = { async getTreeState() { return { pids: [], leader_alive: true, leader_exit_code: null }; } };
+  let rejected = false;
+  try {
+    const pre = await assertPreProbeListenerOwnership(unownedTree, port);
+    if (pre.ready) await probeCoreFeed(`http://127.0.0.1:${port}`, 'neg-control-project');
+  } catch (err) {
+    rejected = String(err?.message ?? '').includes('core_listener_not_owned');
+  }
+  assert(rejected, 'pre_probe_unowned_listener_failed_open');
+  assert(probeCount === 0, 'pre_probe_sent_http_request_to_unowned_endpoint');
+  return true;
+}
+
+async function checkAsyncRejectionManagedCleanup() {
+  const cleanups = [];
+  const order = [];
+  const asyncError = new Error('async_handshake_rejection');
+  cleanups.push(async () => { order.push('cleanup1'); });
+  cleanups.push(async () => { order.push('cleanup2'); });
+  let passedPayload = null;
+  let caught = null;
+  try {
+    passedPayload = await runWithManagedCleanup(async () => {
+      await Promise.reject(asyncError);
+      return { status: 'passed' };
+    }, cleanups);
+  } catch (err) {
+    caught = err;
+  }
+  assert(caught === asyncError, 'async_rejection_identity_lost');
+  assert(passedPayload === null, 'async_rejection_produced_passed_payload');
+  assert(JSON.stringify(order) === JSON.stringify(['cleanup2', 'cleanup1']), 'async_rejection_cleanups_not_run');
+  return true;
+}
+
+async function checkManagedCleanupFalsyRejections() {
+  for (const falsy of [0, '', false, null, undefined]) {
+    for (const withFailingCleanup of [false, true]) {
+      const order = [];
+      let caught;
+      let returned = false;
+      try {
+        await runWithManagedCleanup(async () => {
+          order.push('run');
+          throw falsy;
+        }, [
+          async () => {
+            order.push('first');
+            if (withFailingCleanup) throw new Error('cleanup_first_failure');
+          },
+          async () => {
+            order.push('second');
+            if (withFailingCleanup) throw new Error('cleanup_second_failure');
+          },
+        ]);
+        returned = true;
+      } catch (err) {
+        caught = err;
+      }
+      assert(!returned && caught === falsy, `managed_cleanup_falsy_value_lost:${String(falsy)}`);
+      assert(order.join(',') === 'run,second,first', 'managed_cleanup_falsy_order_mismatch');
+    }
+  }
+  return true;
+}
+
+function checkPathInsideRealRootNegative() {
+  const identity = (value) => String(value);
+  let threw = false;
+  try {
+    assertPathInsideRealRoot('/tmp/Project/repo', '/tmp/project', 'linux', identity);
+  } catch (err) {
+    threw = String(err?.message ?? '').includes('isolated_git_path_outside_root');
+  }
+  assert(threw, 'path_root_case_sensitivity_failed_open');
+  assertPathInsideRealRoot('/tmp/project/repo', '/tmp/project', 'linux', identity);
+  assertPathInsideRealRoot('/tmp/Project/repo', '/tmp/project', 'win32', identity);
+  return true;
+}
+
+async function checkReadinessErrorPreservedNegative() {
+  const originalError = new Error('readiness_broken_pipe');
+  const teardownError = new Error('teardown_failed');
+  const fakeTree = { getOutput: () => 'startup log without bind conflict' };
+  let caught = null;
+  try {
+    await spawnRealCoreChild('python', {}, 'proj', '/tmp', '/tmp/log', {
+      findFreeLoopbackPort: async () => 45123,
+      spawnSupervisedTree: async () => fakeTree,
+      waitForCoreReady: async () => { throw originalError; },
+      terminateProcessTree: async () => { throw teardownError; },
+    });
+  } catch (err) {
+    caught = err;
+  }
+  assert(caught === originalError, 'readiness_error_identity_lost');
+  assert(String(caught.stack).includes('readiness_broken_pipe'), 'readiness_error_stack_lost');
+  assert(Array.isArray(caught.cleanupErrors) && caught.cleanupErrors.includes(teardownError),
+    'readiness_teardown_error_missing');
+  assert(typeof caught.startupDiagnostics === 'string', 'readiness_startup_diagnostics_missing');
+  return true;
+}
+
+async function checkStalledHandshakeNegative(pythonBin) {
+  if (spawnSync(pythonBin, ['-B', '-c', 'pass'], { stdio: 'ignore' }).status !== 0) return false;
+  const proc = spawn(pythonBin, ['-B', '-u', '-c', 'import time; time.sleep(60)'], {
+    windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'],
+  });
+  proc.on('error', () => {});
+  const channel = createSupervisorChannel(proc);
+  let rejected = false;
+  try {
+    await awaitSupervisorReady(proc, channel, 250);
+  } catch (err) {
+    rejected = String(err?.message ?? '').includes('supervisor_reply_timeout');
+  }
+  assert(rejected, 'stalled_handshake_failed_open');
+  assert(await waitForPidDeath(proc.pid, 2000), `stalled_supervisor_survived:${proc.pid}`);
   return true;
 }
 
@@ -1458,8 +1825,16 @@ async function runNegativeSelfChecks(options = {}) {
   const gitTemplateDir = path.join(tempDir, 'empty-git-template');
   fs.mkdirSync(gitTemplateDir, { recursive: true });
   checkSanitizedGitEnv(gitTemplateDir);
+  checkListenerOwnershipMatrix();
+  checkPathInsideRealRootNegative();
   await checkListenerOwnershipNegative(cleanups);
+  await checkPreProbeOwnershipNegative(cleanups);
   await checkManagedCleanupNegative();
+  await checkAsyncRejectionManagedCleanup();
+  await checkManagedCleanupFalsyRejections();
+  await checkReadinessErrorPreservedNegative();
+  const pythonBin = options.pythonBin ?? process.env.SYNODX_PYTHON ?? 'python';
+  await checkStalledHandshakeNegative(pythonBin);
   if (options.pythonBin) {
     await runSupervisedTreeSelfCheck({
       pythonBin: options.pythonBin,
