@@ -1090,16 +1090,17 @@ describe('@synodx/protocol S7 ticket rollover, metadata & compatibility matrix',
       channel_id: 'dev-1',
       reset_id: 'reset-1',
     };
-    const renewReq: RemoteTicketRenewRequest = { reason: 'expiring_soon' };
+    const renewReq: RemoteTicketRenewRequest = { requested_ttl_sec: 3600 };
     const renewRes: RemoteTicketRenewResponse = {
       ok: true,
       relay_ticket: 'a.b',
-      exp: 2000,
+      host_id: 'pc-1',
+      device_id: 'dev-1',
       role: 'operator',
       allowed_projects: ['proj-a'],
       key_epoch: 2,
-      host_key_epoch: 1,
       access_revision: 4,
+      expires_at: 2000,
       issued_ttl_sec: 3600,
     };
     const sessionRes: RemoteSessionInfoResponse = {
@@ -1119,10 +1120,23 @@ describe('@synodx/protocol S7 ticket rollover, metadata & compatibility matrix',
       access_revision: 5,
       host_key_epoch: 2,
     };
-    expect([revokeFrame.type, ackFrame.type, renewReq.reason, renewRes.issued_ttl_sec, sessionRes.ticket_renewal_enabled, accessEvt.access_revision]).toEqual([
+    expect([
+      revokeFrame.type,
+      ackFrame.type,
+      renewReq.requested_ttl_sec,
+      renewRes.host_id,
+      renewRes.device_id,
+      renewRes.expires_at,
+      renewRes.issued_ttl_sec,
+      sessionRes.ticket_renewal_enabled,
+      accessEvt.access_revision,
+    ]).toEqual([
       'revoke_channel',
       'revoke_channel_ack',
-      'expiring_soon',
+      3600,
+      'pc-1',
+      'dev-1',
+      2000,
       3600,
       true,
       5,
@@ -1175,13 +1189,17 @@ describe('@synodx/protocol S7 ticket rollover, metadata & compatibility matrix',
     await expect(verifyRelayTicketWithMeta([secretCurrent, 'short'], tCurrent, { nowSec: 1100 })).rejects.toThrow('relay_ticket_secret_too_short');
     await expect(mintRelayTicket(secretCurrent, { hostId: 'h', deviceId: 'd', role: 'owner', keyEpoch: 0 })).rejects.toThrow('invalid_ticket_params');
     await expect(mintRelayTicket(secretCurrent, { hostId: 'h', deviceId: 'd', role: 'owner', ttlSec: 0 })).rejects.toThrow('invalid_ticket_params');
+    await expect(mintRelayTicket(secretCurrent, { hostId: 'h', deviceId: 'd', role: 'owner', nowSec: Number.MAX_SAFE_INTEGER, ttlSec: 1 })).rejects.toThrow('invalid_ticket_params');
+    await expect(mintRelayTicket(secretCurrent, { hostId: 'h', deviceId: 'd', role: 'owner', nowSec: Number.MAX_SAFE_INTEGER - 10, ttlSec: 11 })).rejects.toThrow('invalid_ticket_params');
   });
 
   it('keeps legacy v1 tickets without iat/key_epoch valid and rejects malformed iat/key_epoch claims', async () => {
     const signRaw = async (secret: string, obj: Record<string, unknown>): Promise<string> => {
       const body = toBase64Url(utf8Encode(JSON.stringify(obj)));
-      const key = await globalThis.crypto.subtle.importKey('raw', utf8Encode(secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
-      const sig = new Uint8Array(await globalThis.crypto.subtle.sign('HMAC', key, utf8Encode(body)));
+      const secretBuf = new Uint8Array(utf8Encode(secret)).buffer;
+      const bodyBuf = new Uint8Array(utf8Encode(body)).buffer;
+      const key = await globalThis.crypto.subtle.importKey('raw', secretBuf, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+      const sig = new Uint8Array(await globalThis.crypto.subtle.sign('HMAC', key, bodyBuf));
       return `${body}.${toBase64Url(sig)}`;
     };
 
@@ -1338,7 +1356,7 @@ describe('@synodx/protocol S7 RBAC & strict deny-by-default RPC authorization', 
       ['POST', '/api/v1/unknown'],
     ] as const) {
       expect(classifyRpcRoute(method, path)).toBe('unknown');
-      expect(authorizeRpcRequest('owner', undefined, { method, path })).toEqual({
+      expect(authorizeRpcRequest('owner', undefined, { method: method as 'GET' | 'POST', path })).toEqual({
         allowed: false,
         status: 403,
         error: 'rpc_route_not_allowed',

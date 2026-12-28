@@ -99,6 +99,10 @@ export async function mintRelayTicket(secret: string, params: MintRelayTicketPar
   if (!Number.isSafeInteger(now) || now < 0 || !Number.isSafeInteger(ttl) || ttl < 1) {
     throw new Error('invalid_ticket_params');
   }
+  const exp = now + ttl;
+  if (!Number.isSafeInteger(exp) || exp <= now) {
+    throw new Error('invalid_ticket_params');
+  }
   if (params.keyEpoch !== undefined && (!Number.isSafeInteger(params.keyEpoch) || params.keyEpoch < 1)) {
     throw new Error('invalid_ticket_params');
   }
@@ -108,7 +112,7 @@ export async function mintRelayTicket(secret: string, params: MintRelayTicketPar
     device_id: params.deviceId,
     role: params.role,
     iat: now,
-    exp: now + ttl,
+    exp,
   };
   if (params.keyEpoch !== undefined) payload.key_epoch = params.keyEpoch;
   const body = toBase64Url(utf8Encode(JSON.stringify(payload)));
@@ -131,7 +135,12 @@ export async function verifyRelayTicketWithMeta(
     throw new Error('invalid_ticket_format');
   }
   const [body, sigB64] = parts;
-  const sigBytes = fromBase64Url(sigB64);
+  let sigBytes: Uint8Array;
+  try {
+    sigBytes = fromBase64Url(sigB64);
+  } catch {
+    throw new Error('invalid_ticket_format');
+  }
   const bodyBytes = utf8Encode(body);
   const keys = await Promise.all(secrets.map((s) => importHmacKey(s)));
   const checks = await Promise.all(
