@@ -541,5 +541,5 @@ export async function revokeDeviceAndCleanupWebPush(
       return { revoked, revokedKeyEpoch, webpushCleanupOk: false, webpushCleanupPending: true };
     }
   }
-  return { revoked, revokedKeyEpoch, webpushCleanupOk: true, webpushCleanupPending: false };
+  return { revoked, revokedKeyEpoch, webpushCleanupOk: false, webpushCleanupPending: true };
 }

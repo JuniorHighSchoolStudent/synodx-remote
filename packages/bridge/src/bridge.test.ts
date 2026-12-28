@@ -8097,7 +8097,12 @@ describe('WP-S7-3 R2 regressions (R2-01..R2-08)', () => {
     expect(daemonEnv.feishuLongConn?.authoritativeStateMonitor).toBe(daemonEnv.stateMonitor);
     expect(daemonEnv.wecomCallbackHandler?.authoritativeStateMonitor).toBe(daemonEnv.stateMonitor);
 
-    // 2. Explicit feishuLongConnOptions path (without its own stateMonitor)
+    // 2. Explicit feishuLongConnOptions path MUST override even a foreign stateMonitor with the daemon's single shared monitor!
+    const foreignMonitor = new AuthoritativeHostStateMonitor({
+      stateFilePath: store.stateFilePath,
+      expectedHostId: store.hostId,
+      initialState: store.snapshot(),
+    });
     const daemonExplicit = await createBridgeDaemonFromEnv({
       env: {},
       stateDir: dir,
@@ -8113,10 +8118,12 @@ describe('WP-S7-3 R2 regressions (R2-01..R2-08)', () => {
         stateFilePath: store.stateFilePath,
         localClient,
         bindings: [{ openId: 'ou_2', deviceId: 'dev-1', role: 'owner' }],
+        stateMonitor: foreignMonitor,
       },
     });
     expect(daemonExplicit.bridge.authoritativeStateMonitor).toBe(daemonExplicit.stateMonitor);
-    expect(daemonExplicit.feishuLongConn?.authoritativeStateMonitor).toBe(daemonExplicit.stateMonitor);
+    expect(daemonExplicit.feishuLongConn?.authoritativeStateMonitor).toBe(daemonExplicit.bridge.authoritativeStateMonitor);
+    expect(daemonExplicit.feishuLongConn?.authoritativeStateMonitor).not.toBe(foreignMonitor);
   });
 
   it('R2-04: unackedResetAttempts is capped at 3 across a single WS session (even with duplicate welcome frames) and resets only on reconnect', async () => {
@@ -8183,33 +8190,56 @@ describe('WP-S7-3 R2 regressions (R2-01..R2-08)', () => {
       () => monitor.read(),
     );
 
-    // Case 1: cleared cleanly
-    const resCleared = await revokeDeviceAndCleanupWebPush({ store, deviceId: 'dev-1', coordinator, stateDir: dir });
-    expect(resCleared).toMatchObject({ revoked: true, webpushCleanupOk: true, webpushCleanupPending: false });
+    // Case 1: CLI revoke cleared cleanly -> webpush_cleanup_ok: true, no webpush_cleanup_pending
+    const cliCleared = await runBridgeCliCommand(['revoke', '--device-id', 'dev-1', '--state-dir', dir], {});
+    expect(cliCleared.exitCode).toBe(0);
+    expect(JSON.parse(cliCleared.stdout)).toMatchObject({
+      ok: true, revoked: true, webpush_cleanup_ok: true,
+    });
+    expect(JSON.parse(cliCleared.stdout).webpush_cleanup_pending).toBeUndefined();
 
-    // Case 2: superseded by newer pendingWebPushPurges epoch during purge -> ok: true, pending: true!
+    // Case 2: CLI revoke superseded by newer pendingWebPushPurges -> webpush_cleanup_ok: true, webpush_cleanup_pending: true
     const keys2 = await generateX25519KeyPair();
     await store.registerDeviceAsync({ deviceId: 'dev-2', deviceToken: 'tok-2', clientPublicKey: keys2.publicKey, role: 'owner' });
-    const supersededStore = {
-      revokeDeviceWithEpochAsync: (id: string) => store.revokeDeviceWithEpochAsync(id),
-      clearPendingWebPushPurgeStatusAsync: async () => 'superseded' as const,
-    };
-    const resSuperseded = await revokeDeviceAndCleanupWebPush({
-      store: supersededStore, deviceId: 'dev-2', coordinator, stateDir: dir,
-    });
-    expect(resSuperseded).toMatchObject({ revoked: true, webpushCleanupOk: true, webpushCleanupPending: true });
+    const spySuperseded = vi
+      .spyOn(HostBridgeStore.prototype, 'clearPendingWebPushPurgeStatusAsync')
+      .mockResolvedValueOnce('superseded');
+    try {
+      const cliSuperseded = await runBridgeCliCommand(['revoke', '--device-id', 'dev-2', '--state-dir', dir], {});
+      expect(cliSuperseded.exitCode).toBe(0);
+      expect(JSON.parse(cliSuperseded.stdout)).toMatchObject({
+        ok: true, revoked: true, webpush_cleanup_ok: true, webpush_cleanup_pending: true,
+      });
+    } finally {
+      spySuperseded.mockRestore();
+    }
 
-    // Case 3: clearPendingWebPushPurgeStatusAsync throws -> ok: false, pending: true!
+    // Case 3: CLI revoke clear persistence throws -> webpush_cleanup_ok: false, webpush_cleanup_pending: true
     const keys3 = await generateX25519KeyPair();
     await store.registerDeviceAsync({ deviceId: 'dev-3', deviceToken: 'tok-3', clientPublicKey: keys3.publicKey, role: 'owner' });
-    const failingClearStore = {
-      revokeDeviceWithEpochAsync: (id: string) => store.revokeDeviceWithEpochAsync(id),
-      clearPendingWebPushPurgeStatusAsync: async () => { throw new Error('disk_lock_failed'); },
-    };
-    const resFailed = await revokeDeviceAndCleanupWebPush({
-      store: failingClearStore, deviceId: 'dev-3', coordinator, stateDir: dir,
+    const spyFailed = vi
+      .spyOn(HostBridgeStore.prototype, 'clearPendingWebPushPurgeStatusAsync')
+      .mockRejectedValueOnce(new Error('disk_lock_failed'));
+    try {
+      const cliFailed = await runBridgeCliCommand(['revoke', '--device-id', 'dev-3', '--state-dir', dir], {});
+      expect(cliFailed.exitCode).toBe(0);
+      expect(JSON.parse(cliFailed.stdout)).toMatchObject({
+        ok: true, revoked: true, webpush_cleanup_ok: false, webpush_cleanup_pending: true,
+      });
+    } finally {
+      spyFailed.mockRestore();
+    }
+
+    // Case 4: store missing both clear methods fails closed -> ok: false, pending: true
+    const keys4 = await generateX25519KeyPair();
+    await store.registerDeviceAsync({ deviceId: 'dev-4', deviceToken: 'tok-4', clientPublicKey: keys4.publicKey, role: 'owner' });
+    const resMissingClear = await revokeDeviceAndCleanupWebPush({
+      store: { revokeDeviceWithEpochAsync: (id: string) => store.revokeDeviceWithEpochAsync(id) },
+      deviceId: 'dev-4',
+      coordinator,
+      stateDir: dir,
     });
-    expect(resFailed).toMatchObject({ revoked: true, webpushCleanupOk: false, webpushCleanupPending: true });
+    expect(resMissingClear).toMatchObject({ revoked: true, webpushCleanupOk: false, webpushCleanupPending: true });
   });
 
   it('R2-06: beforeDispatchHook access loss aborts before calling Core (coreCalls === 0)', async () => {

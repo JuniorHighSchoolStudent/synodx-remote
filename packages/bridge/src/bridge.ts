@@ -412,7 +412,12 @@ export class HostOutboundBridge {
       const coordinator = this.webPushCoordinatorForCleanup();
       coordinator.recordRevocation(deviceId, upToEpoch);
       await coordinator.removeSubscriptionsUpToEpoch(deviceId, upToEpoch);
-      await this.options.store.clearPendingWebPushPurgeAsync(deviceId, upToEpoch).catch(() => undefined);
+      try {
+        await this.options.store.clearPendingWebPushPurgeStatusAsync(deviceId, upToEpoch);
+      } catch (err) {
+        const code = err instanceof Error ? err.message : 'clear_failed';
+        console.warn(`[synodx-bridge] failed to clear pending WebPush purge for ${deviceId} (epoch ${upToEpoch}): ${code}`);
+      }
     } finally {
       this.inflightPurges.delete(key);
     }

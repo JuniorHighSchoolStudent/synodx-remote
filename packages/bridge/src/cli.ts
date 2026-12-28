@@ -442,7 +442,7 @@ export async function createBridgeDaemonFromEnv(
   const effectiveFeishuOpts = args.feishuLongConnOptions
     ? {
         ...args.feishuLongConnOptions,
-        stateMonitor: args.feishuLongConnOptions.stateMonitor ?? stateMonitor,
+        stateMonitor,
       }
     : resolveFeishuLongConnEnv(env, {
         stateDir: args.stateDir,
