@@ -37,7 +37,7 @@
         "packages/bridge/src/index.ts",
         "packages/pwa/src/lib/transport.ts"
       ],
-      "bound_code_digest": "dc9cfde0915b21d1d6bfeca5749382bd426f58ed4322d70c828563d20739f997"
+      "bound_code_digest": "2d28c29e141310c62ba8ae0e56259e0eba36748dd8e174eda38ddbd885381efd"
     },
     {
       "doc_slot": "protocol_v1_contract",
@@ -58,7 +58,7 @@
         "packages/protocol/src/sanitize.ts",
         "packages/protocol/src/ticket.ts"
       ],
-      "bound_code_digest": "3194e43462627e19b7c7ae662f56e49fc51ed298efe1c7353f7fc128f3966b21"
+      "bound_code_digest": "e52698c2780ea75d4425619e39332e117b17a5db80fe04cd865f98f646b76e16"
     },
     {
       "doc_slot": "roadmap_plan",

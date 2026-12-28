@@ -32,6 +32,9 @@ export interface WeComNotifierConfig {
   pwaBaseUrl: string;
   relayEgressUrl?: string;
   relayAuthToken?: string;
+  enableInteractiveButtons?: boolean;
+  requestTimeoutMs?: number;
+  apiBaseUrl?: string;
   fetchFn?: typeof fetch;
 }
 
@@ -76,6 +79,70 @@ export type FeishuCardCallbackResult =
       actorDeviceId: string;
       actorRole: DeviceRole;
       openId: string;
+      note: string;
+    }
+  | { ok: false; eventId?: string; error: string };
+
+export interface WebPushVapidKeyPair {
+  publicKey: string;
+  privateKey: string;
+}
+
+export interface WebPushActiveSubscription {
+  subscriptionId: string;
+  deviceId: string;
+  clientPublicKey: string;
+  keyEpoch: number;
+  endpoint: string;
+  keys: { p256dh: string; auth: string };
+}
+
+export interface WebPushExpiredSubscriptionInfo {
+  endpoint: string;
+  subscriptionId: string;
+  deviceId: string;
+  clientPublicKey: string;
+  keyEpoch: number;
+}
+
+export type WebPushLookupFn = (
+  hostname: string,
+  options: { all: true },
+) => Promise<Array<{ address: string; family: number }>>;
+
+export interface WebPushNotifierConfig {
+  vapidKeys: WebPushVapidKeyPair;
+  subject: string;
+  getSubscriptions: () => Promise<readonly WebPushActiveSubscription[]> | readonly WebPushActiveSubscription[];
+  onSubscriptionExpired?: (info: WebPushExpiredSubscriptionInfo) => Promise<void> | void;
+  deliveryTtlSec?: number;
+  jwtTtlSec?: number;
+  requestTimeoutMs?: number;
+  allowLoopbackEndpoint?: boolean;
+  fetchFn?: typeof fetch;
+  lookupFn?: WebPushLookupFn;
+  nowSecFn?: () => number;
+}
+
+export interface WeComUserIdBinding {
+  userId: string;
+  deviceId: string;
+  role: DeviceRole;
+}
+
+export type WeComCardCallbackResult =
+  | {
+      ok: true;
+      eventId: string;
+      targetId: string;
+      hostId: string;
+      projectId: string;
+      decision: 'approve' | 'reject';
+      expectedRevision: number;
+      actorDeviceId: string;
+      actorRole: 'owner';
+      userId: string;
+      taskId: string;
       note: string;
     }
   | { ok: false; eventId?: string; error: string };
