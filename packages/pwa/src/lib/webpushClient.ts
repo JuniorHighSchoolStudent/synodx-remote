@@ -403,16 +403,25 @@ function clearOwnerWhenExistingGone(
   }
 }
 
+type ConfirmUnsubscribeOutcome =
+  | { status: 'absent' }
+  | { status: 'replaced'; replacementEndpoint: string }
+  | { status: 'still_active' };
+
 async function confirmExistingUnsubscribed(
   registration: PushRegistrationLike,
   existing: PushSubscriptionLike,
-): Promise<boolean> {
-  if (await safeUnsubscribe(existing)) return true;
+): Promise<ConfirmUnsubscribeOutcome> {
+  if (await safeUnsubscribe(existing)) return { status: 'absent' };
   try {
     const current = await registration.pushManager.getSubscription();
-    return current === null || current.endpoint !== existing.endpoint;
+    if (current === null) return { status: 'absent' };
+    if (current.endpoint !== existing.endpoint) {
+      return { status: 'replaced', replacementEndpoint: current.endpoint };
+    }
+    return { status: 'still_active' };
   } catch {
-    return false;
+    return { status: 'still_active' };
   }
 }
 
@@ -444,26 +453,38 @@ async function acquireTakeoverSubscription(
   vapidBytes: Uint8Array,
   canMutate: () => boolean,
   storage: EnableWebPushArgs['storage'],
-): Promise<{ active: PushSubscriptionLike; existingUnsubscribed: boolean } | Extract<EnableWebPushResult, { ok: false }>> {
+): Promise<
+  | { active: PushSubscriptionLike; existingUnsubscribed: boolean; preservedEndpoint: string | null }
+  | Extract<EnableWebPushResult, { ok: false }>
+> {
   if (!canMutate()) return { ok: false, error: 'operation_aborted' };
   try {
-    return { active: await subscribeWithVapid(registration, vapidBytes), existingUnsubscribed: false };
+    return {
+      active: await subscribeWithVapid(registration, vapidBytes),
+      existingUnsubscribed: false,
+      preservedEndpoint: null,
+    };
   } catch (err) {
     if (existing === null || !isInvalidStateError(err)) {
       clearOwnerWhenExistingGone(initialOwner, existing, false, storage);
       return { ok: false, error: 'subscribe_failed' };
     }
     if (!canMutate()) return { ok: false, error: 'operation_aborted' };
-    const removed = await confirmExistingUnsubscribed(registration, existing);
-    if (!removed) {
+    const confirmed = await confirmExistingUnsubscribed(registration, existing);
+    if (confirmed.status === 'still_active') {
       return { ok: false, error: !canMutate() ? 'operation_aborted' : 'subscribe_failed' };
     }
+    const preservedEndpoint = confirmed.status === 'replaced' ? confirmed.replacementEndpoint : null;
     if (!canMutate()) {
       clearOwnerWhenExistingGone(initialOwner, existing, true, storage);
       return { ok: false, error: 'operation_aborted' };
     }
     try {
-      return { active: await subscribeWithVapid(registration, vapidBytes), existingUnsubscribed: true };
+      return {
+        active: await subscribeWithVapid(registration, vapidBytes),
+        existingUnsubscribed: true,
+        preservedEndpoint,
+      };
     } catch {
       clearOwnerWhenExistingGone(initialOwner, existing, true, storage);
       return { ok: false, error: 'subscribe_failed' };
@@ -485,8 +506,9 @@ async function runTakeoverEnable(
     registration, existing, initialOwner, vapidBytes, canMutate, args.storage,
   );
   if ('error' in acquired) return acquired;
-  const { active, existingUnsubscribed } = acquired;
-  const reusedExisting = existing !== null && !existingUnsubscribed && active.endpoint === existing.endpoint;
+  const { active, existingUnsubscribed, preservedEndpoint } = acquired;
+  const reusedExisting = (existing !== null && !existingUnsubscribed && active.endpoint === existing.endpoint)
+    || (preservedEndpoint !== null && active.endpoint === preservedEndpoint);
   const sameHostPreexistingEndpoint = initialOwner !== null
     && ownerMatchesProfile(initialOwner, args.entryId, args.profile)
     && initialOwner.endpoint === active.endpoint;
