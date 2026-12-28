@@ -162,13 +162,13 @@ function authorizedHost(ctx: RelayRuntime, req: IncomingMessage): boolean {
   return false;
 }
 
-function normalizeVerifyTicketResult(
+function extractVerifiedPayload(
   result: RelayTicketPayload | VerifyRelayTicketResult,
-): VerifyRelayTicketResult {
+): RelayTicketPayload {
   if ('payload' in result && result.payload && typeof result.matchedSecretIndex === 'number') {
-    return result;
+    return result.payload;
   }
-  return { payload: result as RelayTicketPayload, matchedSecretIndex: 0 };
+  return result as RelayTicketPayload;
 }
 
 async function verifyClientTicket(
@@ -187,14 +187,25 @@ async function verifyClientTicket(
   if (!ctx.options.verifyTicketFn) {
     return verifyRelayTicketWithMeta(secrets, ticket, verifyOptions);
   }
-  const secretArg = ctx.options.previousTicketSecret !== undefined ? secrets : ctx.options.ticketSecret;
   const verifyFn = ctx.options.verifyTicketFn as (
-    secretOrSecrets: string | readonly string[],
+    secret: string,
     rawTicket: string,
     opts?: VerifyRelayTicketOptions,
   ) => Promise<RelayTicketPayload | VerifyRelayTicketResult>;
-  const raw = await verifyFn(secretArg, ticket, verifyOptions);
-  return normalizeVerifyTicketResult(raw);
+  // Evaluate every configured candidate secret as a single string so both legacy
+  // `(secret: string) => RelayTicketPayload` and metadata-returning verifiers work
+  // seamlessly under single-secret and dual-secret rollover with exact attribution.
+  const outcomes = await Promise.allSettled(
+    secrets.map((secret) => verifyFn(secret, ticket, verifyOptions)),
+  );
+  for (let i = 0; i < outcomes.length; i += 1) {
+    const outcome = outcomes[i]!;
+    if (outcome.status === 'fulfilled') {
+      return { payload: extractVerifiedPayload(outcome.value), matchedSecretIndex: i };
+    }
+  }
+  const firstRejected = outcomes[0] as PromiseRejectedResult;
+  throw firstRejected.reason;
 }
 
 function isStaleClientUpgrade(ctx: RelayRuntime, meta: AuthedMeta): boolean {

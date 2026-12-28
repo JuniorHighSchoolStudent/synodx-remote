@@ -13,6 +13,7 @@ import {
   deriveE2eeSession,
   generateX25519KeyPair,
   mintRelayTicket,
+  verifyRelayTicket,
   verifyRelayTicketWithMeta,
   type E2eeWireFrame,
   type RelayTicketPayload,
@@ -3535,14 +3536,15 @@ describe('S7 4-phase dual-secret rollover, verifyTicketFn seam, and zero-secret 
     goodClient.close();
   });
 
-  it('supports backward-compatible verifyTicketFn returning plain RelayTicketPayload or VerifyRelayTicketResult', async () => {
-    // Plain RelayTicketPayload seam
+  it('supports backward-compatible verifyTicketFn returning plain RelayTicketPayload or VerifyRelayTicketResult under single and dual secrets', async () => {
+    // Plain RelayTicketPayload seam (single secret)
     relay = createBlindRelayServer({
       hostSecret: HOST_SECRET,
       ticketSecret: TICKET_SECRET,
       verifyTicketFn: async (secret: string, _ticket: string) => {
+        expect(typeof secret).toBe('string');
         expect(secret).toBe(TICKET_SECRET);
-        return { v: 1, host_id: 'h1', device_id: 'd1', role: 'owner', exp: 9_999_999_999, key_epoch: 2 };
+        return { v: 1 as const, host_id: 'h1', device_id: 'd1', role: 'owner' as const, exp: 9_999_999_999, key_epoch: 2 };
       },
     });
     const bound1 = await relay.listen(0, '127.0.0.1');
@@ -3553,8 +3555,40 @@ describe('S7 4-phase dual-secret rollover, verifyTicketFn seam, and zero-secret 
     await relay.close({ drainTimeoutMs: 100 });
     relay = null;
 
-    // VerifyRelayTicketResult seam delegating to verifyRelayTicketWithMeta
+    // Legacy string-only RelayTicketPayload verifier under DUAL secrets (R1-01 regression):
+    // must receive a string (never string[]) for every candidate and accurately attribute prev_ticket_secret_auths.
+    const seenSecrets: string[] = [];
     const oldTicket = await mintRelayTicket(TICKET_SECRET, { hostId: 'h1', deviceId: 'd1', role: 'owner', keyEpoch: 1 });
+    const newTicket = await mintRelayTicket(TICKET_SECRET_NEXT, { hostId: 'h1', deviceId: 'd2', role: 'owner', keyEpoch: 2 });
+    relay = createBlindRelayServer({
+      hostSecret: HOST_SECRET,
+      ticketSecret: TICKET_SECRET_NEXT,
+      previousTicketSecret: TICKET_SECRET,
+      verifyTicketFn: async (secret: string, ticket: string, opts) => {
+        expect(typeof secret).toBe('string');
+        seenSecrets.push(secret);
+        return verifyRelayTicket(secret, ticket, opts);
+      },
+    });
+    const boundLegacyDual = await relay.listen(0, '127.0.0.1');
+    const cOld = await openWs(
+      `${boundLegacyDual.wsUrl}?role=client&host_id=h1&device_id=d1&ticket=${encodeURIComponent(oldTicket)}`,
+    );
+    await nextJson(cOld);
+    expect(relay.metrics().counters.prev_ticket_secret_auths).toBe(1);
+    expect(seenSecrets).toEqual([TICKET_SECRET_NEXT, TICKET_SECRET]);
+    cOld.close();
+
+    const cNew = await openWs(
+      `${boundLegacyDual.wsUrl}?role=client&host_id=h1&device_id=d2&ticket=${encodeURIComponent(newTicket)}`,
+    );
+    await nextJson(cNew);
+    expect(relay.metrics().counters.prev_ticket_secret_auths).toBe(1);
+    cNew.close();
+    await relay.close({ drainTimeoutMs: 100 });
+    relay = null;
+
+    // VerifyRelayTicketResult seam delegating to verifyRelayTicketWithMeta under dual secrets
     relay = createBlindRelayServer({
       hostSecret: HOST_SECRET,
       ticketSecret: TICKET_SECRET_NEXT,
@@ -3568,5 +3602,68 @@ describe('S7 4-phase dual-secret rollover, verifyTicketFn seam, and zero-secret 
     await nextJson(c2);
     expect(relay.metrics().counters.prev_ticket_secret_auths).toBe(1);
     c2.close();
+  });
+
+  it('derives ring bucket epoch exclusively from frame.key_epoch and prevents cross-epoch insertion (R1-02)', () => {
+    const ring = new CiphertextRingBuffer({ maxPerKey: 10, ttlMs: 60_000 });
+    const frameEpoch1 = testFrame(1, { host_id: 'h1', channel_id: 'd1', recipient: 'client', key_epoch: 1 });
+    ring.push(frameEpoch1, 1000);
+    expect(ring.pullAfter('h1', 'd1', 'client', 0, 1000, 1)).toMatchObject({ mode: 'replay', latestSeq: 1 });
+    expect(ring.pullAfter('h1', 'd1', 'client', 0, 1000, 2)).toEqual({ mode: 'up_to_date', frames: [], latestSeq: 0 });
+    expect(() => ring.push(testFrame(1, { host_id: 'h1', channel_id: 'd1', recipient: 'client', key_epoch: 0 }), 1000)).toThrow(
+      'invalid_key_epoch',
+    );
+  });
+
+  it('guards concurrent stale-epoch upgrade completing after higher-epoch admission without evicting the newer client', async () => {
+    let releaseStale!: () => void;
+    let markStaleEntered!: () => void;
+    const staleEntered = new Promise<void>((resolve) => {
+      markStaleEntered = resolve;
+    });
+    const staleGate = new Promise<void>((resolve) => {
+      releaseStale = resolve;
+    });
+    const t1 = await mintRelayTicket(TICKET_SECRET, { hostId: 'h1', deviceId: 'd1', role: 'owner', keyEpoch: 1 });
+    const t2 = await mintRelayTicket(TICKET_SECRET, { hostId: 'h1', deviceId: 'd1', role: 'owner', keyEpoch: 2 });
+    relay = createBlindRelayServer({
+      hostSecret: HOST_SECRET,
+      ticketSecret: TICKET_SECRET,
+      verifyTicketFn: async (secret: string, ticket: string, opts) => {
+        const res = await verifyRelayTicketWithMeta(secret, ticket, opts);
+        if (res.payload.key_epoch === 1) {
+          markStaleEntered();
+          await staleGate;
+        }
+        return res;
+      },
+    });
+    const bound = await relay.listen(0, '127.0.0.1');
+
+    // Start epoch-1 upgrade first; it pauses inside verifyTicketFn before admission.
+    const stale = await startRawUpgrade(
+      bound.port,
+      `/ws?role=client&host_id=h1&device_id=d1&ticket=${encodeURIComponent(t1)}`,
+    );
+    openSockets.push(stale.socket);
+    await staleEntered;
+
+    // Admit epoch-2 while epoch-1 is still awaiting verification.
+    const newerWs = await openWs(`${bound.wsUrl}?role=client&host_id=h1&device_id=d1&ticket=${encodeURIComponent(t2)}`);
+    await nextJson(newerWs);
+    let newerClosed = false;
+    newerWs.once('close', () => {
+      newerClosed = true;
+    });
+
+    // Release epoch-1; upgrade guard must reject it with 401 stale_ticket_key_epoch without evicting epoch-2.
+    releaseStale();
+    const staleResp = await stale.response;
+    expect(staleResp).toContain('401 stale_ticket_key_epoch');
+    expect(newerClosed).toBe(false);
+    expect(newerWs.readyState).toBe(WebSocket.OPEN);
+    expect(relay.stats().onlineClients).toBe(1);
+
+    newerWs.close();
   });
 });

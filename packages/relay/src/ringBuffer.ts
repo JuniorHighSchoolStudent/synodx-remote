@@ -94,8 +94,8 @@ export class CiphertextRingBuffer {
     }
   }
 
-  push(frame: E2eeWireFrame, nowMs = Date.now(), keyEpoch?: number): void {
-    const epoch = keyEpoch ?? frame.key_epoch;
+  push(frame: E2eeWireFrame, nowMs = Date.now()): void {
+    const epoch = frame.key_epoch;
     if (!Number.isSafeInteger(epoch) || epoch < 1) throw new Error('invalid_key_epoch');
     const k = CiphertextRingBuffer.key(frame.host_id, frame.channel_id, frame.recipient, epoch);
     this.pruneExpired(nowMs);
