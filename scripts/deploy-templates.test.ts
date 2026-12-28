@@ -1,5 +1,6 @@
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseEnv } from 'node:util';
@@ -190,6 +191,9 @@ function parseStrictXml(xml: string): XmlNode {
 
   if (stack.length !== 1) {
     errors.push(`Unclosed XML tags: ${stack.slice(1).map((node) => node.name).join(', ')}`);
+  }
+  if (root.children.length !== 1) {
+    errors.push(`Expected exactly one top-level XML document element, found ${root.children.length}`);
   }
   if (errors.length > 0) throw new Error(errors.join('; '));
   return root.children[0]!;
@@ -657,20 +661,29 @@ describe('AC-S5-03 deploy templates', () => {
         .toThrow(/Mismatched end tag/);
       expect(() => parseStrictXml('<plist version="1.0"><dict><key>A</key><string>a & b</string></dict></plist>'))
         .toThrow(/ampersand/);
+      // Single-root enforcement: reject 0 and >1 top-level document elements.
+      expect(() => parseStrictXml('<!-- only a comment -->')).toThrow(
+        /exactly one top-level XML document element/,
+      );
+      expect(() => parseStrictXml('<plist><dict/></plist><extra/>')).toThrow(
+        /exactly one top-level XML document element/,
+      );
       // Optional cross-check against Python stdlib's strict XML parser when available.
-      const py = spawnSync('python', ['-c', 'import sys, xml.etree.ElementTree as ET; ET.fromstring(sys.stdin.read())'], {
-        input: plist,
-        encoding: 'utf8',
-      });
-      if (py.error === undefined && py.status === 0) {
-        expect(() => parseStrictXml(plist)).not.toThrow();
-      }
-      const badPy = spawnSync('python', ['-c', 'import sys, xml.etree.ElementTree as ET; ET.fromstring(sys.stdin.read())'], {
-        input: plist.replace('env-file flag', '--env-file flag'),
-        encoding: 'utf8',
-      });
-      if (badPy.error === undefined) {
-        expect(badPy.status).not.toBe(0);
+      // Gate ONLY on interpreter availability; never gate assertions on py.status === 0.
+      const pyAvail = spawnSync('python', ['--version'], { encoding: 'utf8' });
+      if (!pyAvail.error && pyAvail.status === 0) {
+        const pyCheck = (input: string) =>
+          spawnSync(
+            'python',
+            ['-c', 'import sys, xml.etree.ElementTree as ET; ET.fromstring(sys.stdin.read())'],
+            { input, encoding: 'utf8' },
+          );
+        const py = pyCheck(plist);
+        expect(py.status).toBe(0);
+        const negPy = pyCheck('<!-- --env-file --><plist/>');
+        expect(negPy.status).not.toBe(0);
+        const multiRootPy = pyCheck('<plist><dict/></plist><extra/>');
+        expect(multiRootPy.status).not.toBe(0);
       }
     });
 
@@ -760,6 +773,51 @@ describe('AC-S5-03 deploy templates', () => {
           ].join('\n'),
         ),
       ).toEqual([]);
+    });
+  });
+
+  describe('7. REVIEW-1 R4 final test polish', () => {
+    it('REV-002: executes the exact $nodeValidateScript here-string shipped in install-bridge-task.ps1.example', () => {
+      const ps1 = read(WINDOWS_FILE);
+      const extracted = /^\$nodeValidateScript\s*=\s*@'\r?\n([\s\S]*?)\r?\n'@\s*$/m.exec(ps1)?.[1];
+      expect(extracted).toBeDefined();
+      expect(extracted!.trim().length).toBeGreaterThan(0);
+      const extractedScript = extracted!;
+
+      const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'synodx-validate-'));
+      try {
+        const runValidator = (content: string | null) => {
+          const envFile = path.join(tmpDir, 'bridge.env');
+          if (content === null) fs.rmSync(envFile, { force: true });
+          else fs.writeFileSync(envFile, content, 'utf8');
+          return spawnSync(process.execPath, ['-e', extractedScript, envFile], { encoding: 'utf8' });
+        };
+
+        // Pending, double-quoted empty, single-quoted empty, missing, and placeholder secrets fail closed.
+        expect(
+          runValidator('RELAY_HOST_SECRET= # pending\nRELAY_WS_URL=wss://relay.example.com/ws\n').status,
+        ).not.toBe(0);
+        expect(
+          runValidator('RELAY_HOST_SECRET=""\nRELAY_WS_URL=wss://relay.example.com/ws\n').status,
+        ).not.toBe(0);
+        expect(
+          runValidator("RELAY_HOST_SECRET=''\nRELAY_WS_URL=wss://relay.example.com/ws\n").status,
+        ).not.toBe(0);
+        expect(runValidator('RELAY_WS_URL=wss://relay.synodx.internal/ws\n').status).not.toBe(0);
+        expect(
+          runValidator(
+            'RELAY_HOST_SECRET=replace-with-strong-random-host-secret\nRELAY_WS_URL=wss://relay.synodx.internal/ws\n',
+          ).status,
+        ).not.toBe(0);
+        // Valid non-placeholder secret and endpoint pass (endpoint avoids the "example" placeholder pattern).
+        expect(
+          runValidator(
+            'RELAY_HOST_SECRET=prod_valid_secret_value_0123456789\nRELAY_WS_URL=wss://relay.synodx.internal/ws\n',
+          ).status,
+        ).toBe(0);
+      } finally {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+      }
     });
   });
 });
