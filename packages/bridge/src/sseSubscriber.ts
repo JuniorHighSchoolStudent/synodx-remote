@@ -327,7 +327,7 @@ export class LoopbackSseSubscriber {
       return controller.signal.aborted ? 'ok' : 'error';
     }
     if (this.stopped || controller.signal.aborted) {
-      await res.body?.cancel().catch(() => undefined);
+      void res.body?.cancel().catch(() => undefined);
       return 'ok';
     }
     if (res.status === 401 || res.status === 403) {
@@ -383,7 +383,7 @@ export class LoopbackSseSubscriber {
       }
     } finally {
       signal.removeEventListener('abort', onAbort);
-      await cancelReader();
+      cancelReader();
       reader.releaseLock();
     }
   }
