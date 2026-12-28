@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>io.synodx.bridge</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/local/bin/node</string>
+    <string>/opt/synodx-remote/packages/bridge/dist/cli.js</string>
+    <string>run</string>
+  </array>
+  <key>WorkingDirectory</key>
+  <string>/opt/synodx-remote</string>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>BRIDGE_STATE_DIR</key>
+    <string>/usr/local/var/synodx-bridge</string>
+    <key>SYNODX_HOST_ID</key>
+    <string>pc-home</string>
+    <key>SYNODX_LOCAL_URL</key>
+    <string>http://127.0.0.1:8765</string>
+    <key>RELAY_WS_URL</key>
+    <string>wss://your-domain.example.com/synodx-relay/ws</string>
+    <key>PWA_BASE_URL</key>
+    <string>https://your-domain.example.com/synodx</string>
+  </dict>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>StandardOutPath</key>
+  <string>/var/log/synodx/bridge.out.log</string>
+  <key>StandardErrorPath</key>
+  <string>/var/log/synodx/bridge.err.log</string>
+</dict>
+</plist>

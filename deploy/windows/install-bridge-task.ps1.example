@@ -1,0 +1,59 @@
+# Installs the SynodX PC Bridge Daemon as a Windows Scheduled Task.
+# Run from an elevated PowerShell prompt after copying deploy/.env.example to $EnvFile.
+param(
+  [string]$RepoDir = 'C:\Program Files\synodx-remote',
+  [string]$EnvFile = 'C:\ProgramData\synodx-bridge\bridge.env',
+  [string]$StateDir = 'C:\ProgramData\synodx-bridge',
+  [string]$TaskName = 'SynodXBridge',
+  [string]$NodeExe = 'node.exe'
+)
+
+$ErrorActionPreference = 'Stop'
+
+$bridgeCli = Join-Path $RepoDir 'packages\bridge\dist\cli.js'
+if (-not (Test-Path -LiteralPath $bridgeCli)) {
+  throw "Bridge CLI not found: $bridgeCli"
+}
+
+if (-not (Test-Path -LiteralPath $StateDir)) {
+  New-Item -ItemType Directory -Path $StateDir -Force | Out-Null
+}
+
+# Load generic key=value pairs from $EnvFile into the process and machine
+# environment so the scheduled task inherits them on startup.
+if (Test-Path -LiteralPath $EnvFile) {
+  foreach ($line in Get-Content -LiteralPath $EnvFile) {
+    if ($line -match '^\s*#') { continue }
+    if ($line -match '^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*?)\s*$') {
+      $key = $Matches[1]
+      $val = $Matches[2]
+      if ($val -match '^"(.*)"$' -or $val -match "^'(.*)'$") {
+        $val = $Matches[1]
+      }
+      [Environment]::SetEnvironmentVariable($key, $val, 'Process')
+      [Environment]::SetEnvironmentVariable($key, $val, 'Machine')
+    }
+  }
+}
+
+# Pin BRIDGE_STATE_DIR to the resolved state directory.
+$env:BRIDGE_STATE_DIR = $StateDir
+[Environment]::SetEnvironmentVariable('BRIDGE_STATE_DIR', $StateDir, 'Machine')
+
+$action = New-ScheduledTaskAction -Execute $NodeExe -Argument "`"$bridgeCli`" run" -WorkingDirectory $RepoDir
+$trigger = New-ScheduledTaskTrigger -AtStartup
+$settings = New-ScheduledTaskSettingsSet `
+  -AllowStartIfOnBatteries `
+  -DontStopIfGoingOnBatteries `
+  -StartWhenAvailable `
+  -RestartCount 3 `
+  -RestartInterval (New-TimeSpan -Minutes 1) `
+  -ExecutionTimeLimit (New-TimeSpan -Days 0)
+
+Register-ScheduledTask `
+  -TaskName $TaskName `
+  -Action $action `
+  -Trigger $trigger `
+  -Settings $settings `
+  -Description 'SynodX PC Bridge Daemon' `
+  -Force
