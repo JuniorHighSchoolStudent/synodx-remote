@@ -7,7 +7,11 @@ const NO_STORE_PATH_TOKENS = [
   '/egress/',
   '/callback/',
 ];
-const SAFE_FRAGMENT_RE = /^#\/(?:approvals|feed|tasks|events)(?:\/[A-Za-z0-9._:-]{1,128})?$/;
+const MAX_DEEP_LINK_FRAGMENT_LENGTH = 320;
+const PATH_OR_SECRET_TEST_RE = /(?:[A-Za-z]:\\[^\s]+|\/(?:Users|home|etc|var|root)\/[^\s]+|Bearer\s+[A-Za-z0-9._-]+|sk-[A-Za-z0-9_-]{12,}|```[\s\S]*```)/;
+const SAFE_HOST_ID_RE = /^[A-Za-z0-9._-]{1,64}$/;
+const SAFE_PROJECT_ID_RE = /^[A-Za-z0-9._:-]{1,64}$/;
+const SAFE_TARGET_ID_RE = /^[A-Za-z0-9._:-]{1,128}$/;
 const DEFAULT_FRAGMENT = '#/approvals';
 const NAV_MESSAGE_SCHEMA = 'synodx-sw-nav/1';
 
@@ -15,13 +19,44 @@ function shouldBypassCache(pathname) {
   return NO_STORE_PATH_TOKENS.some((token) => pathname.includes(token));
 }
 
+function isSafeFragmentId(value, re) {
+  return typeof value === 'string'
+    && value === value.trim()
+    && re.test(value)
+    && !PATH_OR_SECRET_TEST_RE.test(value);
+}
+
+function canonicalFragmentOrNull(trimmed) {
+  if (!trimmed || trimmed.startsWith('#pair=') || trimmed.includes('..') || trimmed.includes('://')) return null;
+  if (trimmed.length > MAX_DEEP_LINK_FRAGMENT_LENGTH || /\s/.test(trimmed)) return null;
+  if (PATH_OR_SECRET_TEST_RE.test(trimmed) || !trimmed.startsWith('#/')) return null;
+  const segments = trimmed.slice(2).split('/');
+  if (segments.some((segment) => segment.length === 0)) return null;
+  const [first, second, third, fourth, fifth, sixth] = segments;
+  if (first === 'feed' || first === 'connect') return segments.length === 1 ? trimmed : null;
+  if (first === 'approvals') {
+    if (segments.length === 1) return trimmed;
+    if (segments.length === 2 && isSafeFragmentId(second, SAFE_TARGET_ID_RE)) return trimmed;
+    return null;
+  }
+  if (first !== 'hosts' || !isSafeFragmentId(second, SAFE_HOST_ID_RE)) return null;
+  if (third === 'feed' && segments.length === 3) return trimmed;
+  if (third === 'approvals') {
+    if (segments.length === 3) return trimmed;
+    if (segments.length === 4 && isSafeFragmentId(fourth, SAFE_TARGET_ID_RE)) return trimmed;
+    return null;
+  }
+  if (third === 'projects' && isSafeFragmentId(fourth, SAFE_PROJECT_ID_RE)) {
+    if (fifth === 'feed' && segments.length === 5) return trimmed;
+    if (fifth === 'approvals' && segments.length === 5) return trimmed;
+    if (fifth === 'approvals' && segments.length === 6 && isSafeFragmentId(sixth, SAFE_TARGET_ID_RE)) return trimmed;
+  }
+  return null;
+}
+
 function safeFragment(raw) {
   if (typeof raw !== 'string') return DEFAULT_FRAGMENT;
-  const trimmed = raw.trim();
-  if (trimmed.length > 160 || trimmed.includes('..') || trimmed.includes('://') || /\s/.test(trimmed)) {
-    return DEFAULT_FRAGMENT;
-  }
-  return SAFE_FRAGMENT_RE.test(trimmed) ? trimmed : DEFAULT_FRAGMENT;
+  return canonicalFragmentOrNull(raw.trim()) ?? DEFAULT_FRAGMENT;
 }
 
 function safeText(value, fallback, maxLength) {

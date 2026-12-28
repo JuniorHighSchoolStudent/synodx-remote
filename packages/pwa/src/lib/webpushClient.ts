@@ -57,6 +57,7 @@ export interface EnableWebPushArgs {
   profile: ConnectionProfile;
   storage?: StorageLike;
   unsubscribeOldHost?: (owner: WebPushOwnerRecord) => Promise<void> | void;
+  oldHostCleanupTimeoutMs?: number;
 }
 
 export type EnableWebPushResult =
@@ -68,7 +69,8 @@ export type EnableWebPushResult =
         | 'vapid_key_unavailable'
         | 'notification_permission_denied'
         | 'registration_unavailable'
-        | 'subscribe_failed';
+        | 'subscribe_failed'
+        | 'owner_persist_failed';
     };
 
 export interface ReconcileWebPushOwnerArgs {
@@ -143,14 +145,26 @@ export function readWebPushOwner(storage?: StorageLike): WebPushOwnerRecord | nu
   return rec as unknown as WebPushOwnerRecord;
 }
 
-export function saveWebPushOwner(record: WebPushOwnerRecord, storage?: StorageLike): void {
+export function sameWebPushOwner(a: WebPushOwnerRecord, b: WebPushOwnerRecord): boolean {
+  return a.entryId === b.entryId
+    && a.hostId === b.hostId
+    && a.deviceId === b.deviceId
+    && a.clientPublicKey === b.clientPublicKey
+    && a.keyEpoch === b.keyEpoch
+    && a.applicationServerKey === b.applicationServerKey
+    && a.endpoint === b.endpoint;
+}
+
+export function saveWebPushOwner(record: WebPushOwnerRecord, storage?: StorageLike): boolean {
   const target = resolveStorage(storage);
-  if (!target) return;
+  if (!target) return false;
   try {
     target.setItem(WEBPUSH_OWNER_STORAGE_KEY, JSON.stringify(record));
   } catch {
-    // Ignore storage quota / private-mode failures.
+    return false;
   }
+  const persisted = readWebPushOwner(storage);
+  return persisted !== null && sameWebPushOwner(persisted, record);
 }
 
 export function clearWebPushOwner(storage?: StorageLike): void {
@@ -160,6 +174,49 @@ export function clearWebPushOwner(storage?: StorageLike): void {
     target.removeItem(WEBPUSH_OWNER_STORAGE_KEY);
   } catch {
     // Ignore storage failures.
+  }
+}
+
+export function clearWebPushOwnerIfMatching(
+  expected: WebPushOwnerRecord,
+  storage?: StorageLike,
+): boolean {
+  if (!resolveStorage(storage)) return false;
+  const current = readWebPushOwner(storage);
+  if (current === null || !sameWebPushOwner(current, expected)) return false;
+  clearWebPushOwner(storage);
+  return true;
+}
+
+function ownerStillCurrent(storage: StorageLike | undefined, expected: WebPushOwnerRecord): boolean {
+  if (!resolveStorage(storage)) return true;
+  const current = readWebPushOwner(storage);
+  return current !== null && sameWebPushOwner(current, expected);
+}
+
+function casClearOwner(expected: WebPushOwnerRecord, storage?: StorageLike): boolean {
+  if (!resolveStorage(storage)) return true;
+  return clearWebPushOwnerIfMatching(expected, storage);
+}
+
+async function runBoundedOldHostCleanup(
+  owner: WebPushOwnerRecord,
+  cleanup: ((owner: WebPushOwnerRecord) => Promise<void> | void) | undefined,
+  timeoutMs: number,
+): Promise<void> {
+  if (!cleanup) return;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      Promise.resolve().then(() => cleanup(owner)),
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, timeoutMs);
+      }),
+    ]);
+  } catch {
+    // Best-effort cleanup on an offline or removed old host.
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
   }
 }
 
@@ -282,15 +339,14 @@ export async function enableWebPushForProfile(args: EnableWebPushArgs): Promise<
     && existing.endpoint === owner.endpoint
     && bytesEqual(existing.options?.applicationServerKey, vapidBytes);
   let active = existing;
+  const tookOver = !alreadyOwned;
   if (alreadyOwned && existing) {
     if (!(await postSubscribe(args.transport, existing))) return { ok: false, error: 'subscribe_failed' };
   } else {
-    if (owner && args.unsubscribeOldHost) {
-      try {
-        await args.unsubscribeOldHost(owner);
-      } catch {
-        // Never block takeover on an offline or removed old host.
-      }
+    if (owner) {
+      await runBoundedOldHostCleanup(
+        owner, args.unsubscribeOldHost, args.oldHostCleanupTimeoutMs ?? 1500,
+      );
     }
     await safeUnsubscribe(existing);
     try {
@@ -302,7 +358,13 @@ export async function enableWebPushForProfile(args: EnableWebPushArgs): Promise<
   }
   if (!active) return { ok: false, error: 'subscribe_failed' };
   const nextOwner = buildOwnerRecord(args, active, publicKey);
-  saveWebPushOwner(nextOwner, args.storage);
+  if (!saveWebPushOwner(nextOwner, args.storage)) {
+    if (tookOver) {
+      await postUnsubscribe(args.transport, active.endpoint);
+      await safeUnsubscribe(active);
+    }
+    return { ok: false, error: 'owner_persist_failed' };
+  }
   return { ok: true, owner: nextOwner };
 }
 
@@ -311,26 +373,29 @@ export async function reconcileWebPushOwnerOnLoad(args: ReconcileWebPushOwnerArg
   if (!owner) return { cleared: false, unsubscribed: false };
   const entry = args.hostBook.hosts.find((h) => h.id === owner.entryId);
   const existing = await getExistingSubscription(args.registration);
+  if (!ownerStillCurrent(args.storage, owner)) return { cleared: false, unsubscribed: false };
   const identityMatch = entry !== undefined && ownerMatchesProfile(owner, entry.id, entry.profile);
   const endpointMatch = existing !== null && existing.endpoint === owner.endpoint;
   const keyMatch = existing !== null
     && bytesEqual(existing.options?.applicationServerKey, urlBase64ToUint8Array(owner.applicationServerKey));
   if (identityMatch && endpointMatch && keyMatch) return { cleared: false, unsubscribed: false };
-  clearWebPushOwner(args.storage);
   const unsubscribed = !entry && existing !== null && existing.endpoint === owner.endpoint
     ? await safeUnsubscribe(existing)
     : false;
-  return { cleared: true, unsubscribed };
+  const cleared = casClearOwner(owner, args.storage);
+  return cleared ? { cleared: true, unsubscribed } : { cleared: false, unsubscribed: false };
 }
 
 async function cleanupWebPushOwner(args: WebPushCleanupArgs, owner: WebPushOwnerRecord): Promise<WebPushCleanupResult> {
   const existing = await getExistingSubscription(args.registration);
+  if (!ownerStillCurrent(args.storage, owner)) return { cleared: false, unsubscribed: false };
   await postUnsubscribe(args.transport, owner.endpoint);
+  if (!ownerStillCurrent(args.storage, owner)) return { cleared: false, unsubscribed: false };
   const unsubscribed = existing !== null && existing.endpoint === owner.endpoint
     ? await safeUnsubscribe(existing)
     : false;
-  clearWebPushOwner(args.storage);
-  return { cleared: true, unsubscribed };
+  const cleared = casClearOwner(owner, args.storage);
+  return cleared ? { cleared: true, unsubscribed } : { cleared: false, unsubscribed: false };
 }
 
 export async function disableWebPushForProfile(args: WebPushCleanupArgs): Promise<WebPushCleanupResult> {

@@ -247,11 +247,8 @@ function lockedNotice(state: ApprovalSubmissionState): string {
 
 function extractBodyRevision(body: unknown): number | undefined {
   if (!body || typeof body !== 'object' || Array.isArray(body)) return undefined;
-  const record = body as Record<string, unknown>;
-  for (const field of ['inbox_revision', 'revision', 'expected_revision']) {
-    const value = record[field];
-    if (typeof value === 'number' && Number.isSafeInteger(value)) return value;
-  }
+  const value = (body as Record<string, unknown>).inbox_revision;
+  if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 1) return value;
   return undefined;
 }
 
@@ -310,7 +307,7 @@ function applyRecordResult(record: SubmissionRecord, result: RecordResultInput):
     return;
   }
   const status = result.status;
-  if (status >= 200 && status <= 299) {
+  if (status === 200) {
     applySuccessResult(record, result.body);
     return;
   }
@@ -461,6 +458,17 @@ export function createApprovalSubmissionTracker(options: { keyGenerator?: () => 
             ok: false,
             error: 'opposite_decision_blocked',
             notice: '上次提交结果未确认，仅允许使用原决策重试或手动刷新',
+          };
+        }
+        if (
+          args.hostId !== existing.submittedHostId
+          || args.projectId !== existing.submittedProjectId
+          || args.expectedRevision !== existing.submittedRevision
+        ) {
+          return {
+            ok: false,
+            error: 'submission_locked',
+            notice: '当前待办版本与上次提交不一致，请刷新后重试',
           };
         }
         const reusedKey = existing.idempotencyKey ?? keyGenerator();

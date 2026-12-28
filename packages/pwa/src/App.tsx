@@ -1,6 +1,7 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   parsePairingInput,
+  WEBPUSH_UNSUBSCRIBE_PATH,
   type ExportedX25519KeyPair,
   type MobileApprovalItem,
   type MobileFeedSnapshot,
@@ -117,6 +118,7 @@ export interface ServiceWorkerMessageEventLike {
 
 export interface ServiceWorkerMessageTargetLike {
   controller?: unknown;
+  ready?: unknown;
   getRegistration?: () => Promise<{ active?: unknown } | null | undefined>;
   addEventListener?: (type: 'message', listener: (event: ServiceWorkerMessageEventLike) => void) => void;
   removeEventListener?: (type: 'message', listener: (event: ServiceWorkerMessageEventLike) => void) => void;
@@ -353,6 +355,66 @@ function resolveServiceWorkerTarget(
   return (nav?.serviceWorker as unknown as ServiceWorkerMessageTargetLike | undefined) ?? null;
 }
 
+function isPushRegistrationLike(value: unknown): value is PushRegistrationLike {
+  return Boolean(value && typeof value === 'object' && 'pushManager' in value
+    && (value as PushRegistrationLike).pushManager);
+}
+
+function isThenable(value: unknown): value is PromiseLike<unknown> {
+  return Boolean(value && (typeof value === 'object' || typeof value === 'function')
+    && typeof (value as PromiseLike<unknown>).then === 'function');
+}
+
+function useResolvedPushRegistration(
+  explicit: PushRegistrationLike | null | undefined,
+  swTarget: ServiceWorkerMessageTargetLike | null,
+): PushRegistrationLike | null {
+  const [resolved, setResolved] = useState<PushRegistrationLike | null>(null);
+  useEffect(() => {
+    if (explicit !== undefined) return;
+    let cancelled = false;
+    const navReady = (globalThis as unknown as {
+      navigator?: { serviceWorker?: { ready?: unknown } };
+    }).navigator?.serviceWorker?.ready;
+    const ready = swTarget?.ready ?? navReady;
+    if (!isThenable(ready)) {
+      setResolved(null);
+      return;
+    }
+    void Promise.resolve(ready).then((value) => {
+      if (!cancelled) setResolved(isPushRegistrationLike(value) ? value : null);
+    }).catch(() => {
+      if (!cancelled) setResolved(null);
+    });
+    return () => { cancelled = true; };
+  }, [explicit, swTarget]);
+  return explicit !== undefined ? explicit : resolved;
+}
+
+function useWebPushOpQueue() {
+  const webPushOpSeqRef = useRef(0);
+  const tailRef = useRef<Promise<unknown>>(Promise.resolve());
+  const enqueueWebPushOp = useCallback(<T,>(op: (seq: number) => Promise<T>): Promise<T | undefined> => {
+    const seq = ++webPushOpSeqRef.current;
+    const run = tailRef.current.then(() => (seq === webPushOpSeqRef.current ? op(seq) : undefined));
+    tailRef.current = run.catch(() => undefined);
+    return run;
+  }, []);
+  return { webPushOpSeqRef, enqueueWebPushOp };
+}
+
+type WebPushOpQueue = ReturnType<typeof useWebPushOpQueue>;
+
+function useWebPushRuntime(
+  explicitRegistration: PushRegistrationLike | null | undefined,
+  serviceWorkerTarget: ServiceWorkerMessageTargetLike | null | undefined,
+) {
+  const swTarget = resolveServiceWorkerTarget(serviceWorkerTarget);
+  const effectivePushRegistration = useResolvedPushRegistration(explicitRegistration, swTarget);
+  const queue = useWebPushOpQueue();
+  return { swTarget, effectivePushRegistration, queue };
+}
+
 function isValidSwNavData(data: unknown): data is { fragment: string } {
   if (!data || typeof data !== 'object' || Array.isArray(data)) return false;
   const rec = data as Record<string, unknown>;
@@ -384,6 +446,7 @@ function decisionDisabledByTracker(
   args: {
     entryId: string | null;
     projectId: string;
+    feed?: MobileFeedSnapshot | null;
     item: MobileApprovalItem;
     decision: 'approve' | 'reject';
   },
@@ -396,7 +459,10 @@ function decisionDisabledByTracker(
     kind: args.item.kind,
   }));
   if (snapshot.state === 'idle') return false;
-  if (snapshot.state === 'retry_eligible_same_decision') return snapshot.decision !== args.decision;
+  if (snapshot.state === 'retry_eligible_same_decision') {
+    if (args.feed && effectiveItemRevision(args.item, args.feed) !== snapshot.submittedRevision) return true;
+    return snapshot.decision !== args.decision;
+  }
   return true;
 }
 
@@ -1134,7 +1200,7 @@ async function submitTrackedDecision(args: TrackedDecisionArgs): Promise<boolean
     if (!args.guard.isCurrent(args.capturedGen)) return false;
     const snap = args.tracker.recordResult(begun.key, { ok: true, status: res.status, body: res.body });
     args.bumpTracker();
-    if (res.status >= 200 && res.status <= 299) {
+    if (res.status === 200) {
       args.onNotice(`已提交：${args.decision === 'approve' ? '批准' : '打回'}`);
     } else if (snap.notice) args.onNotice(snap.notice);
     if (snap.needsAutoRefresh) void args.onRefresh();
@@ -1921,6 +1987,8 @@ function settleSessionFeedRefresh(
     args.options.liveFeedRef.current = null;
     args.options.decisionAuthRef.current.feedGeneration = null;
     args.options.decisionAuthRef.current.liveFeedNonce = null;
+    freeze.setFeedIsStale(true);
+    args.syncFreezeState();
   }
   const notices = freeze.approvalTrackerRef.current.reconcileWithFeed(
     args.options.localActiveEntryIdRef?.current ?? '',
@@ -2565,6 +2633,7 @@ interface HostControlsArgs {
   transportFactory?: (profile: ConnectionProfile) => RemoteTransport;
   activeTransport?: RemoteTransport | null;
   pushRegistration?: PushRegistrationLike | null;
+  webPushOpQueue: WebPushOpQueue;
   hostBook: HostProfileBook;
   activeProjectId: string | null;
   activeProjectIdRef: React.RefObject<string | null>;
@@ -2775,7 +2844,9 @@ function useHostBookControls(args: HostControlsArgs) {
         args.disambiguatedChoiceRef.current = null;
       }
       setNotice('已移除已保存主机');
-      void cleanupWebPushForRemovedHost({ ...args, entryId });
+      void args.webPushOpQueue.enqueueWebPushOp(() => cleanupWebPushForRemovedHost({
+        ...args, registration: args.pushRegistration, entryId,
+      }));
     } catch {
       if (isMutationStale(guard, start.startIdentityEpoch, start.navEpoch)) return;
       restoreFailedWriterBlock(guard);
@@ -2973,6 +3044,7 @@ interface AppControllerArgs {
   transportFactory?: (profile: ConnectionProfile) => RemoteTransport;
   freeze: FreezeCoordinator;
   pushRegistration?: PushRegistrationLike | null;
+  webPushOpQueue: WebPushOpQueue;
   generationRef: React.RefObject<ProfileGenerationGuard>;
   decisionAuthRef: React.RefObject<DecisionAuthState>;
   disposeLiveTransportRef: React.RefObject<(() => void) | null>;
@@ -3172,7 +3244,7 @@ function useAppController(args: AppControllerArgs) {
   const controls = useHostBookControls({
     ...common, storage: args.storage, locks: args.locks, windowTarget: args.windowTarget,
     transportFactory: args.transportFactory, activeTransport: session.transport,
-    pushRegistration: args.pushRegistration,
+    pushRegistration: args.pushRegistration, webPushOpQueue: args.webPushOpQueue,
     hostBook: args.hostBook, activeProjectId: args.activeProjectId,
     activeProjectIdRef: args.activeProjectIdRef,
     ambiguousDeepLink: args.ambiguousDeepLink, deviceKeys: args.deviceKeys,
@@ -3659,18 +3731,16 @@ function useWebPushOwnerReconciliation(args: {
   hostBook: HostProfileBook;
   registration?: PushRegistrationLike | null;
   storage?: StorageLike;
+  webPushOpQueue: WebPushOpQueue;
 }): void {
-  const seqRef = useRef(0);
+  const enqueue = args.webPushOpQueue.enqueueWebPushOp;
   useEffect(() => {
     if (!args.registration) return;
-    const seq = ++seqRef.current;
-    void reconcileWebPushOwnerOnLoad({
-      hostBook: args.hostBook, registration: args.registration, storage: args.storage,
-    }).then((res) => {
-      if (seq === seqRef.current && res.cleared) return;
-    }).catch(() => undefined);
+    void enqueue(() => reconcileWebPushOwnerOnLoad({
+      hostBook: args.hostBook, registration: args.registration ?? null, storage: args.storage,
+    })).catch(() => undefined);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [args.hostBook, args.registration]);
+  }, [args.hostBook, args.registration, enqueue]);
 }
 
 function webPushErrorNotice(error: Extract<EnableWebPushResult, { ok: false }>['error']): string {
@@ -3678,6 +3748,7 @@ function webPushErrorNotice(error: Extract<EnableWebPushResult, { ok: false }>['
   if (error === 'notification_permission_denied') return '浏览器通知权限被拒绝，无法启用 WebPush';
   if (error === 'vapid_key_unavailable') return '宿主机未启用 WebPush 或 VAPID 公钥不可用';
   if (error === 'registration_unavailable') return '当前浏览器不支持 Service Worker Push 管理';
+  if (error === 'owner_persist_failed') return 'WebPush 状态保存失败，请稍后重试';
   return 'WebPush 订阅失败，请稍后重试';
 }
 
@@ -3685,6 +3756,7 @@ interface WebPushToggleArgs {
   storage?: StorageLike;
   locks?: LockManagerLike;
   registration?: PushRegistrationLike | null;
+  webPushOpQueue: WebPushOpQueue;
   transportFactory?: (profile: ConnectionProfile) => RemoteTransport;
   activeTransport: RemoteTransport | null;
   hostBook: HostProfileBook;
@@ -3695,7 +3767,25 @@ interface WebPushToggleArgs {
   setNotice: (notice: string) => void;
 }
 
-async function runWebPushToggle(args: WebPushToggleArgs, enabled: boolean): Promise<void> {
+async function postRemoteOldHostUnsubscribe(args: WebPushToggleArgs, owner: { entryId: string; endpoint: string }) {
+  const entry = args.hostBook.hosts.find((h) => h.id === owner.entryId);
+  const oldTransport = entry
+    ? createSessionTransportForProfile(entry.profile, args.transportFactory, args.storage, args.locks)
+    : null;
+  try {
+    await oldTransport?.request('POST', WEBPUSH_UNSUBSCRIBE_PATH, { body: { endpoint: owner.endpoint } });
+  } catch {
+    // Best-effort remote cleanup on an offline or removed old host.
+  } finally {
+    oldTransport?.close();
+  }
+}
+
+async function runWebPushToggle(
+  args: WebPushToggleArgs,
+  enabled: boolean,
+  isCurrent: () => boolean,
+): Promise<void> {
   const transport = args.activeTransport;
   if (args.frozen || !transport || transport.capabilities?.webPushManagement !== true) return;
   if (!args.registration || !args.profile || !args.entryId) return;
@@ -3704,6 +3794,7 @@ async function runWebPushToggle(args: WebPushToggleArgs, enabled: boolean): Prom
       transport, registration: args.registration, storage: args.storage,
       entryId: args.entryId, profile: args.profile,
     });
+    if (!isCurrent()) return;
     args.bump();
     args.setNotice(res.cleared ? '已关闭 WebPush 通知' : 'WebPush 通知未启用');
     return;
@@ -3711,21 +3802,9 @@ async function runWebPushToggle(args: WebPushToggleArgs, enabled: boolean): Prom
   const res = await enableWebPushForProfile({
     transport, registration: args.registration, entryId: args.entryId,
     profile: args.profile, storage: args.storage,
-    unsubscribeOldHost: async (oldOwner) => {
-      const entry = args.hostBook.hosts.find((h) => h.id === oldOwner.entryId);
-      const oldTransport = entry
-        ? createSessionTransportForProfile(entry.profile, args.transportFactory, args.storage, args.locks)
-        : null;
-      try {
-        await cleanupWebPushOnHostRemoval({
-          transport: oldTransport, registration: args.registration ?? null,
-          storage: args.storage, entryId: oldOwner.entryId,
-        });
-      } finally {
-        oldTransport?.close();
-      }
-    },
+    unsubscribeOldHost: (oldOwner) => postRemoteOldHostUnsubscribe(args, oldOwner),
   });
+  if (!isCurrent()) return;
   args.bump();
   if (!res.ok) {
     args.setNotice(webPushErrorNotice(res.error));
@@ -3734,18 +3813,28 @@ async function runWebPushToggle(args: WebPushToggleArgs, enabled: boolean): Prom
   args.setNotice('已开启 WebPush 通知');
 }
 
-function useWebPushToggle(args: WebPushToggleArgs) {
+function isWebPushEnabledForEntry(args: WebPushToggleArgs): boolean {
   const owner = readWebPushOwner(args.storage);
-  const enabled = Boolean(owner && args.entryId && owner.entryId === args.entryId);
+  return Boolean(owner && args.entryId && owner.entryId === args.entryId);
+}
+
+function useWebPushToggle(args: WebPushToggleArgs) {
+  const enabled = isWebPushEnabledForEntry(args);
   const managed = args.activeTransport?.capabilities?.webPushManagement === true;
   const disabled = args.frozen || !managed || !args.registration || !args.profile || !args.entryId;
   const hint = args.activeTransport?.mode === 'direct_http' || args.profile?.mode === 'direct_http'
     ? '直连模式不支持 WebPush，请使用 E2EE Relay 模式'
     : !managed ? '当前连接不支持 WebPush 管理'
       : args.frozen ? '连接已冻结，暂不可管理 WebPush' : null;
+  const enqueue = args.webPushOpQueue.enqueueWebPushOp;
+  const seqRef = args.webPushOpQueue.webPushOpSeqRef;
   return {
     enabled, disabled, hint,
-    toggle: () => { void runWebPushToggle(args, enabled); },
+    toggle: () => {
+      void enqueue((seq) => runWebPushToggle(
+        args, isWebPushEnabledForEntry(args), () => seqRef.current === seq,
+      ));
+    },
   };
 }
 
@@ -3761,9 +3850,22 @@ function usePwaExtras(args: WebPushToggleArgs & {
     actions: args.actions, storage: args.storage, locks: args.locks, guard: args.guard,
   });
   useWebPushOwnerReconciliation({
-    hostBook: args.hostBook, registration: args.registration, storage: args.storage,
+    hostBook: args.hostBook, registration: args.registration,
+    storage: args.storage, webPushOpQueue: args.webPushOpQueue,
   });
   return useWebPushToggle(args);
+}
+
+function makeDecisionDisabled(
+  frozen: boolean,
+  tracker: ApprovalSubmissionTracker,
+  entryId: string | null,
+  projectId: string,
+  feed: MobileFeedSnapshot | null,
+): (item: MobileApprovalItem, decision: 'approve' | 'reject') => boolean {
+  return (item, decision) => frozen || decisionDisabledByTracker(tracker, {
+    entryId, projectId, feed, item, decision,
+  });
 }
 
 export function App(props: AppProps = {}) {
@@ -3772,6 +3874,8 @@ export function App(props: AppProps = {}) {
     serviceWorkerTarget, pushRegistration, onDecisionHandlerChange,
   } = props;
   const windowTarget = resolveWindowTarget(explicitWindowTarget);
+  const { swTarget, effectivePushRegistration, queue: webPushOpQueue } =
+    useWebPushRuntime(pushRegistration, serviceWorkerTarget);
   const freeze = useFreezeCoordinator(windowTarget);
   const local = useAppLocalState(storage, windowTarget);
   const {
@@ -3788,7 +3892,8 @@ export function App(props: AppProps = {}) {
   } = guardHandlers;
   const tryReleaseIdentityResetBarrier = useAppIdentityResetRelease(local, guardHandlers, storage, windowTarget);
   const { session, actions, controls, appActions } = useAppController({
-    windowTarget, storage, locks, transportFactory, freeze, pushRegistration,
+    windowTarget, storage, locks, transportFactory, freeze,
+    pushRegistration: effectivePushRegistration, webPushOpQueue,
     generationRef: guard.generationRef, decisionAuthRef: guard.decisionAuthRef,
     disposeLiveTransportRef: guard.disposeLiveTransportRef,
     retiredPublicKeyRef: guard.retiredPublicKeyRef, pendingIdentityResetRef: guard.pendingIdentityResetRef,
@@ -3814,19 +3919,17 @@ export function App(props: AppProps = {}) {
   useEffect(() => { guard.syncDerivedDecisionBlock(); });
   clearFeedUiRef.current = () => { session.setFeedState(null); };
   const webPush = usePwaExtras({
-    storage, locks, registration: pushRegistration, transportFactory,
+    storage, locks, registration: effectivePushRegistration, webPushOpQueue, transportFactory,
     activeTransport: session.transport, hostBook, profile, entryId: localActiveEntryId,
     frozen: writeFreeze.frozen, bump: freeze.bumpTracker, setNotice: session.setNotice,
-    windowTarget, serviceWorkerTarget, actions: appActions,
+    windowTarget, serviceWorkerTarget: swTarget, actions: appActions,
     guard: guard.mutationGuard,
   });
   const effectiveDraft = draft ?? buildDefaultProfileForKeys(deviceKeys ?? { publicKey: '', privateKeyPkcs8: '' });
-  const isDecisionDisabled = (item: MobileApprovalItem, decision: 'approve' | 'reject') =>
-    writeFreeze.frozen || decisionDisabledByTracker(freeze.approvalTrackerRef.current, {
-      entryId: localActiveEntryId,
-      projectId: session.feedState?.feed.project_id ?? effectiveDraft.hostId,
-      item, decision,
-    });
+  const isDecisionDisabled = makeDecisionDisabled(
+    writeFreeze.frozen, freeze.approvalTrackerRef.current, localActiveEntryId,
+    session.feedState?.feed.project_id ?? effectiveDraft.hostId, session.feedState?.feed ?? null,
+  );
   return (
     <AppView
       tab={tab}

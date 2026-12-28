@@ -46,29 +46,33 @@ function useVoiceRuntime(
 
   useEffect(() => {
     if (!frozen) return;
+    generationRef.current += 1;
     recorderRef.current?.stop();
     speechRef.current?.stop();
-  }, [frozen]);
+    setRecording(false);
+    setSpeechListening(false);
+    setBusy(false);
+  }, [frozen, setBusy]);
 
   useEffect(() => {
-    const gen = ++generationRef.current;
-    const isCurrent = () => generationRef.current === gen;
+    generationRef.current += 1;
     const handleClipReady = async (bytes: Uint8Array) => {
-      if (!transport || !isCurrent() || frozenRef.current) return;
+      const opGen = generationRef.current;
+      if (!transport || frozenRef.current) return;
       setBusy(true);
       try {
         const result = await transcribeClip(transport, bytes);
-        if (!isCurrent() || frozenRef.current) return;
+        if (generationRef.current !== opGen || frozenRef.current) return;
         if (result.transcript) {
           setText(result.transcript);
           setSource('local_stt');
         }
         noticeRef.current(result.notice);
       } catch (err) {
-        if (!isCurrent() || frozenRef.current) return;
+        if (generationRef.current !== opGen || frozenRef.current) return;
         noticeRef.current(err instanceof Error ? err.message : '离线 STT 转写失败');
       } finally {
-        if (isCurrent() && !frozenRef.current) setBusy(false);
+        if (generationRef.current === opGen) setBusy(false);
       }
     };
     const recorder = createVoiceRecorderController({
@@ -81,24 +85,27 @@ function useVoiceRuntime(
       createRecorder: (stream) => new MediaRecorder(stream as MediaStream) as unknown as MediaRecorderLike,
       onClipReady: (bytes) => handleClipReady(bytes),
       onStateChange: (next) => {
-        if (isCurrent()) setRecording(next);
+        if (frozenRef.current) setRecording(false);
+        else setRecording(next);
       },
       onError: (message) => {
-        if (isCurrent()) noticeRef.current(message);
+        if (!frozenRef.current) noticeRef.current(message);
       },
     });
     const speech = createSpeechRecognitionController({
       locale: 'zh-CN',
       onTranscript: (transcript) => {
-        if (!isCurrent() || frozenRef.current || !transcript) return;
+        const opGen = generationRef.current;
+        if (generationRef.current !== opGen || frozenRef.current || !transcript) return;
         setText(transcript);
         setSource('browser_speech_recognition');
       },
       onStateChange: (next) => {
-        if (isCurrent()) setSpeechListening(next);
+        if (frozenRef.current) setSpeechListening(false);
+        else setSpeechListening(next);
       },
       onError: (message) => {
-        if (isCurrent()) noticeRef.current(message);
+        if (!frozenRef.current) noticeRef.current(message);
       },
     });
     recorderRef.current = recorder;
@@ -143,7 +150,7 @@ export function VoiceBar({
   const sendText = async () => {
     const prompt = text.trim();
     if (frozenRef.current || !prompt || !transport || busy) return;
-    const gen = runtime.generationRef.current;
+    const opGen = runtime.generationRef.current;
     setBusy(true);
     try {
       const res = await transport.request('POST', '/api/v1/voice/intake', {
@@ -157,7 +164,7 @@ export function VoiceBar({
           mode: 'ask',
         },
       });
-      if (runtime.generationRef.current !== gen || frozenRef.current) return;
+      if (runtime.generationRef.current !== opGen || frozenRef.current) return;
       if (res.status >= 200 && res.status < 300) {
         setText('');
         onDispatched('已加密下发指令');
@@ -165,11 +172,11 @@ export function VoiceBar({
         onDispatched(`下发失败 (${res.status})`);
       }
     } catch (err) {
-      if (runtime.generationRef.current === gen && !frozenRef.current) {
+      if (runtime.generationRef.current === opGen && !frozenRef.current) {
         onDispatched(err instanceof Error ? err.message : '发送失败');
       }
     } finally {
-      if (runtime.generationRef.current === gen && !frozenRef.current) setBusy(false);
+      if (runtime.generationRef.current === opGen) setBusy(false);
     }
   };
 
