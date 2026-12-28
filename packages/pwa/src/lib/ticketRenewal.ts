@@ -47,6 +47,7 @@ export function computeRetryDelayMs(remainingMs: number): number {
 
 export type TicketRenewAttemptResult =
   | { kind: 'renewed'; response: RemoteTicketRenewResponse }
+  | { kind: 'stale_discarded' }
   | { kind: 'unsupported_404' }
   | { kind: 'terminal_error'; status?: number; error: string }
   | { kind: 'retryable_error'; error: string };

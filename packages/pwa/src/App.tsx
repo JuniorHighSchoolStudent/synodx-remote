@@ -1285,8 +1285,15 @@ async function submitTrackedDecision(args: TrackedDecisionArgs): Promise<boolean
   args.bumpTracker();
   try {
     const res = await args.active.request(req.method, req.path, decisionRequestOptions(args.activeProjectId, req.body));
-    if (!stillAuthorized()) return false;
+    if (!stillAuthorized()) {
+      if (res.status === 403) args.tracker.abandonSubmitting(begun.key);
+      else args.tracker.recordResult(begun.key, { ok: true, status: res.status, body: res.body });
+      args.bumpTracker();
+      return false;
+    }
     if (res.status === 403 && args.onForbidden403) {
+      args.tracker.abandonSubmitting(begun.key);
+      args.bumpTracker();
       args.onForbidden403(res.body);
       return false;
     }
@@ -1298,9 +1305,9 @@ async function submitTrackedDecision(args: TrackedDecisionArgs): Promise<boolean
     if (snap.needsAutoRefresh) void args.onRefresh();
     return res.status === 200;
   } catch (err) {
+    const snap = args.tracker.recordResult(begun.key, { ok: false, error: err });
+    args.bumpTracker();
     if (stillAuthorized()) {
-      const snap = args.tracker.recordResult(begun.key, { ok: false, error: err });
-      args.bumpTracker();
       args.onNotice(snap.notice ?? (err instanceof Error ? err.message : '审批失败'));
       if (snap.needsAutoRefresh) void args.onRefresh();
     }
@@ -1626,6 +1633,7 @@ interface AccessGuidanceProps {
   onSelectProject: (projectId: string) => void;
   onConfirmRetireHost: (entryId: string) => void;
   onDismissRetireHost: () => void;
+  onBeforeVoiceWrite?: (kind: 'voice_intake' | 'voice_transcribe', projectId: string) => Promise<boolean>;
 }
 
 function AccessGuidanceBanners(props: AccessGuidanceProps) {
@@ -1769,6 +1777,7 @@ interface AppViewProps {
   onSelectProject: (projectId: string) => void;
   onConfirmRetireHost: (entryId: string) => void;
   onDismissRetireHost: () => void;
+  onBeforeVoiceWrite?: (kind: 'voice_intake' | 'voice_transcribe', projectId: string) => Promise<boolean>;
 }
 
 function TopbarHeader(props: {
@@ -1911,6 +1920,7 @@ function AppView(props: AppViewProps) {
         readOnly={props.sessionRole === 'viewer'}
         projectLocked={props.allowedProjects !== null && (props.emptyIntersection || props.pendingManualProjectSwitch || !props.activeProjectId)}
         authResetKey={props.authResetKey}
+        beforeWrite={props.onBeforeVoiceWrite}
       />
       <nav className="bottom-nav">
         <div className="bottom-nav-inner">
@@ -2037,8 +2047,18 @@ interface S7SessionBridge {
   retryProjects: (transport: RemoteTransport | null, gen: number, triggerFeed: (projectId?: string | null) => void) => Promise<void>;
   selectRestrictedProject: (projectId: string, triggerFeed: (projectId: string) => void) => void;
   checkPreWriteAllowed: (profile: ConnectionProfile | null, projectId: string | null) => boolean;
+  verifyPreWriteAuthorization: (args: {
+    transport: RemoteTransport | null;
+    profile: ConnectionProfile | null;
+    projectId: string | null;
+    writeKind: 'approval' | 'voice_intake' | 'voice_transcribe' | 'webpush_manage';
+  }) => Promise<{ ok: true } | { ok: false; notice: string }>;
   resetForProfile: (profile: ConnectionProfile | null) => void;
-  applyRenewedMetadata: (res: RemoteTicketRenewResponse, profile: ConnectionProfile) => Promise<void>;
+  applyRenewedMetadata: (
+    res: RemoteTicketRenewResponse,
+    profile: ConnectionProfile,
+    transport: RemoteTransport,
+  ) => Promise<boolean>;
 }
 
 interface RemoteSessionOptions {
@@ -2248,7 +2268,7 @@ function subscribeSessionTransport(args: {
   };
 }
 
-function dispatchSessionDecision(args: {
+async function dispatchSessionDecision(args: {
   active: RemoteTransport;
   capturedGen: number;
   guard: ProfileGenerationGuard;
@@ -2275,9 +2295,7 @@ function dispatchSessionDecision(args: {
   const bound = args.feedState;
   const localEntryId = args.localActiveEntryIdRef.current;
   const activeProjectId = args.activeProjectIdRef.current;
-  if (args.s7 && !args.s7.checkPreWriteAllowed(args.profile, activeProjectId)) {
-    return Promise.resolve(false);
-  }
+  if (args.s7 && !args.s7.checkPreWriteAllowed(args.profile, activeProjectId)) return false;
   if (
     args.writeFreezeRef.current.frozen
     || args.decisionAuthRef.current.blocked
@@ -2290,7 +2308,7 @@ function dispatchSessionDecision(args: {
     || bound.projectId !== activeProjectId
     || args.routeAgreement === false
     || !(args.currentRouteAgreement?.() ?? true)
-  ) return Promise.resolve(false);
+  ) return false;
   const decisionArgs: GuardedApprovalDecisionArgs = {
     transport: args.active,
     guard: args.guard,
@@ -2314,7 +2332,23 @@ function dispatchSessionDecision(args: {
     onNotice: args.onNotice,
     onRefresh: args.onRefresh,
   };
-  if (!canDispatchGuardedDecision(decisionArgs)) return Promise.resolve(false);
+  if (!canDispatchGuardedDecision(decisionArgs)) return false;
+  if (args.s7) {
+    const preAuthGen = args.s7.authGenRef.current.current();
+    const verified = await args.s7.verifyPreWriteAuthorization({
+      transport: args.active,
+      profile: args.profile,
+      projectId: activeProjectId,
+      writeKind: 'approval',
+    });
+    if (!verified.ok) {
+      args.onNotice(verified.notice);
+      return false;
+    }
+    if (!args.guard.isCurrent(args.capturedGen) || !args.s7.authGenRef.current.isCurrent(preAuthGen)) {
+      return false;
+    }
+  }
   return submitTrackedDecision({
     active: args.active, capturedGen: args.capturedGen, guard: args.guard,
     authGenGuard: args.s7?.authGenRef.current,
@@ -2553,6 +2587,8 @@ function deriveSessionWriteFreeze(
     hasProfile: profile !== null,
     role: s7?.sessionRoleRef.current ?? null,
     accessFenceKind: s7?.activeFenceRef.current?.kind ?? null,
+    activeProjectId: activeProjectId ?? null,
+    forbiddenProjects: s7?.activeFenceRef.current?.forbiddenProjects ?? null,
     projectScopeBlocked: restrictedBlocked,
     standbyOtherTab: standby,
   });
@@ -2819,6 +2855,7 @@ async function reconcileBootstrapActiveProfile(args: {
 function continuityErrorNotice(error: Extract<ImportPairingContinuityResult, { ok: false }>['error']): string {
   if (error === 'invalid_rotation_proof') return '配对导入失败：密钥轮换证明验证失败，已拒绝替换旧主机';
   if (error === 'rotation_destination_collision') return '配对导入失败：目标主机冲突，已拒绝自动替换';
+  if (error === 'host_book_capacity_full') return '已保存主机数量已达上限（20），请先确认替换/移除旧主机后再导入';
   return '配对导入已取消';
 }
 
@@ -2874,6 +2911,9 @@ async function importBootstrapPendingBundle(args: {
       || isMutationStale(guard, start.startIdentityEpoch, start.navEpoch)) return;
     if (!result.ok) {
       restoreFailedWriterBlock(guard);
+      if (result.error === 'host_book_capacity_full' && result.unresolvedPredecessors?.length) {
+        args.s7?.setPendingRetirementEntries(result.unresolvedPredecessors);
+      }
       args.setNotice(continuityErrorNotice(result.error));
       return;
     }
@@ -3048,6 +3088,9 @@ async function importPairingIntoBook(args: {
       || isMutationStale(args.mutationGuard, start.startIdentityEpoch, start.navEpoch)) return;
     if (!result.ok) {
       restoreFailedWriterBlock(args.mutationGuard);
+      if (result.error === 'host_book_capacity_full' && result.unresolvedPredecessors?.length) {
+        args.s7?.setPendingRetirementEntries(result.unresolvedPredecessors);
+      }
       args.onNotice(continuityErrorNotice(result.error));
       return;
     }
@@ -3223,6 +3266,7 @@ interface OldHostCleanupContext {
   storage?: StorageLike;
   locks?: LockManagerLike;
   oldHostCleanupTimeoutMs?: number;
+  isStandby?: boolean;
 }
 
 async function runAppBounded<T>(promise: Promise<T>, timeoutMs: number): Promise<T | undefined> {
@@ -3299,7 +3343,7 @@ async function postRemoteUnsubscribeForEntry(
   entry: SavedHostEntry | undefined,
   endpoint: string,
 ): Promise<void> {
-  if (!entry) return;
+  if (!entry || ctx.isStandby) return;
   if (canReuseActiveTransport(ctx, entry)) {
     await runAppBounded(
       Promise.resolve().then(() => ctx.activeTransport!.request(
@@ -3364,6 +3408,7 @@ interface HostControlsArgs {
   activeTransport?: RemoteTransport | null;
   activeProfile?: ConnectionProfile | null;
   connStateRef?: React.RefObject<ConnectionStatus>;
+  isStandby?: boolean;
   pendingRemovalCleanupsRef?: React.RefObject<PendingRemovalCleanup[]>;
   syncWebPushOwner?: () => void;
   pushRegistration?: PushRegistrationLike | null;
@@ -3568,6 +3613,7 @@ function useHostBookControls(args: HostControlsArgs) {
       connStateRef: args.connStateRef ?? { current: INITIAL_CONN_STATE },
       transportFactory: args.transportFactory, storage, locks,
       oldHostCleanupTimeoutMs: args.oldHostCleanupTimeoutMs,
+      isStandby: args.isStandby,
     };
     try {
       await removeHostProfileLocked(hostBook, entryId, {
@@ -3990,10 +4036,17 @@ function useAppController(args: AppControllerArgs) {
     setNotice: session.setNotice,
   });
   const appActions = makeAppActions(args, common, session.setNotice, clearFeedState);
+  const isStandby = Boolean(
+    args.s7 && (
+      args.s7.leadershipStateRef.current?.role === 'standby_other_tab'
+      || (args.profile?.mode === 'relay_e2ee' && !args.s7.canOpenTransport)
+    ),
+  );
   const controls = useHostBookControls({
     ...common, storage: args.storage, locks: args.locks, windowTarget: args.windowTarget,
     transportFactory: args.transportFactory, activeTransport: session.transport,
     activeProfile: args.profile, connStateRef: args.connStateRef ?? session.connStateRef,
+    isStandby,
     pendingRemovalCleanupsRef: args.pendingRemovalCleanupsRef,
     syncWebPushOwner: args.syncWebPushOwner,
     pushRegistration: args.pushRegistration, webPushOpQueue: args.webPushOpQueue,
@@ -4556,6 +4609,8 @@ interface WebPushToggleArgs extends OldHostCleanupContext {
   pendingRemovalCleanupsRef: React.RefObject<PendingRemovalCleanup[]>;
   profile: ConnectionProfile | null;
   entryId: string | null;
+  activeProjectId?: string | null;
+  s7?: S7SessionBridge;
   webPushOpQueue: WebPushOpQueue;
   webPushOwner: WebPushOwnerRecord | null;
   webPushBusy: boolean;
@@ -4575,6 +4630,20 @@ async function runWebPushToggle(args: WebPushToggleArgs, intent: 'disable' | 'en
   const startGen = args.generationRef.current.current();
   const isCurrent = () => !args.writeFreezeRef.current.frozen
     && args.generationRef.current.current() === startGen;
+  if (args.s7) {
+    const preAuthGen = args.s7.authGenRef.current.current();
+    const verified = await args.s7.verifyPreWriteAuthorization({
+      transport,
+      profile: args.profile,
+      projectId: args.activeProjectId ?? null,
+      writeKind: 'webpush_manage',
+    });
+    if (!verified.ok) {
+      args.setNotice(verified.notice);
+      return;
+    }
+    if (!isCurrent() || !args.s7.authGenRef.current.isCurrent(preAuthGen)) return;
+  }
   if (intent === 'disable') {
     const res = await disableWebPushForProfile({
       transport, registration: args.registration, storage: args.storage,
@@ -5053,7 +5122,11 @@ function createS7FenceActions(env: S7BridgeEnv) {
     core.leadershipCtrlRef.current?.stop();
     if (profile) {
       const key = accessFenceKey(profile);
-      void core.fenceCoordinator.recordFence({ key, kind, reason }, key).then((res) => {
+      const now = env.props.nowMs?.() ?? Date.now();
+      core.setActiveFence({
+        key, kind, clearScreen: true, pendingReconcile: false, forbiddenProjects: [], updatedAt: now, reason,
+      });
+      void core.fenceCoordinator.recordFence({ key, kind, reason, nowMs: now }, key).then((res) => {
         core.setActiveFence(res.entry);
         if (res.storageWriteFailed) core.setFenceStorageError(true);
       });
@@ -5071,6 +5144,23 @@ function createS7FenceActions(env: S7BridgeEnv) {
     if (input.allowedProjects !== undefined) core.setAllowedProjects(input.allowedProjects);
     if (profile) {
       const key = accessFenceKey(profile);
+      const now = env.props.nowMs?.() ?? Date.now();
+      const prevForbidden = core.activeFenceRef.current?.forbiddenProjects ?? [];
+      const nextForbidden = input.projectId
+        ? Array.from(new Set([...prevForbidden, input.projectId])).sort()
+        : prevForbidden;
+      core.setActiveFence({
+        key,
+        kind: input.kind,
+        clearScreen: true,
+        pendingReconcile: Boolean(input.pendingReconcile),
+        forbiddenProjects: nextForbidden,
+        ...(input.role !== undefined ? { role: input.role } : {}),
+        ...(input.allowedProjects !== undefined ? { allowedProjects: input.allowedProjects } : {}),
+        ...(input.accessRevision !== undefined ? { accessRevision: input.accessRevision } : {}),
+        updatedAt: now,
+        ...(input.reason ? { reason: input.reason } : {}),
+      });
       void core.fenceCoordinator.recordFence({
         key,
         kind: input.kind,
@@ -5080,6 +5170,7 @@ function createS7FenceActions(env: S7BridgeEnv) {
         accessRevision: input.accessRevision,
         pendingReconcile: input.pendingReconcile,
         reason: input.reason,
+        nowMs: now,
       }, key).then((res) => {
         core.setActiveFence(res.entry);
         if (res.storageWriteFailed) core.setFenceStorageError(true);
@@ -5179,8 +5270,13 @@ function useS7FenceSyncEffect(
       return;
     }
     enforceRead(fenceKey);
-    const unsub = core.fenceCoordinator.subscribe((key, entry) => {
+    const unsub = core.fenceCoordinator.subscribe((key, entry, origin) => {
       if (key !== fenceKey) return;
+      if (origin === 'local') {
+        core.setActiveFence(entry);
+        env.guardHandlers.guard.syncDerivedDecisionBlock();
+        return;
+      }
       if (entry === null) {
         core.setActiveFence(null);
         env.guardHandlers.guard.syncDerivedDecisionBlock();
@@ -5200,11 +5296,123 @@ function useS7FenceSyncEffect(
   }, [fenceKey, windowTarget]);
 }
 
+async function verifyLocklessPreWriteSession(
+  env: S7BridgeEnv,
+  actions: ReturnType<typeof createS7FenceActions>,
+  args: {
+    transport: RemoteTransport | null;
+    profile: ConnectionProfile | null;
+    projectId: string | null;
+    writeKind: 'approval' | 'voice_intake' | 'voice_transcribe' | 'webpush_manage';
+  },
+  checkLocal: (profile: ConnectionProfile | null, projectId: string | null) => boolean,
+): Promise<{ ok: true } | { ok: false; notice: string }> {
+  const { core, props, windowTarget } = env;
+  if (!checkLocal(args.profile, args.projectId)) {
+    return { ok: false, notice: '当前权限状态禁止写操作' };
+  }
+  const hasWebLocks = resolveNavigatorWebLocks(props.leaderLocks, windowTarget?.navigator) !== null;
+  if (hasWebLocks || !isRemoteSessionTransport(args.transport) || !args.transport) {
+    return { ok: true };
+  }
+  let res: { status: number; body: unknown };
+  try {
+    res = await args.transport.request<unknown>('GET', REMOTE_SESSION_PATH);
+  } catch {
+    return { ok: false, notice: '无法确认最新权限状态，已阻止写操作' };
+  }
+  if (res.status === 404) return checkLocal(args.profile, args.projectId) ? { ok: true } : { ok: false, notice: '当前权限状态禁止写操作' };
+  if (res.status === 403) {
+    const code = extract403ErrorCode(res.body);
+    actions.applyNonTerminalFence({
+      kind: code === 'project_scope_forbidden' ? 'project_forbidden' : 'role_downgraded',
+      projectId: args.projectId,
+      reason: code || 'prewrite_session_403',
+    });
+    return { ok: false, notice: '权限已变更或受限，已阻止写操作' };
+  }
+  const info = res.status === 200 ? parseRemoteSessionInfo(res.body) : null;
+  if (!info) return { ok: false, notice: '权限校验失败，已阻止写操作' };
+  if (core.accessRevisionRef.current === null || info.access_revision >= core.accessRevisionRef.current) {
+    core.accessRevisionRef.current = info.access_revision;
+    core.setSessionRole(info.role);
+    core.setAllowedProjects(info.allowed_projects);
+  }
+  if (info.role === 'viewer') {
+    actions.applyNonTerminalFence({
+      kind: 'role_downgraded',
+      role: 'viewer',
+      allowedProjects: info.allowed_projects,
+      accessRevision: info.access_revision,
+      reason: 'prewrite_viewer_downgrade',
+    });
+    return { ok: false, notice: '当前设备已降级为只读访客（viewer），已阻止写操作' };
+  }
+  if (info.allowed_projects !== null) {
+    const scopedDenied = args.writeKind === 'webpush_manage'
+      ? (info.allowed_projects.length === 0 || (args.projectId !== null && !info.allowed_projects.includes(args.projectId)))
+      : (!args.projectId || !info.allowed_projects.includes(args.projectId));
+    if (scopedDenied) {
+      actions.applyNonTerminalFence({
+        kind: 'project_forbidden',
+        projectId: args.projectId,
+        role: info.role,
+        allowedProjects: info.allowed_projects,
+        accessRevision: info.access_revision,
+        reason: 'prewrite_project_forbidden',
+      });
+      return { ok: false, notice: '当前项目无写权限，已阻止操作' };
+    }
+  }
+  return checkLocal(args.profile, args.projectId)
+    ? { ok: true }
+    : { ok: false, notice: '当前权限状态禁止写操作' };
+}
+
+async function applyS7RenewedMetadata(
+  env: S7BridgeEnv,
+  res: RemoteTicketRenewResponse,
+  profile: ConnectionProfile,
+  transport: RemoteTransport,
+): Promise<boolean> {
+  const { core, props, local } = env;
+  if (core.accessRevisionRef.current !== null && res.access_revision < core.accessRevisionRef.current) {
+    return false;
+  }
+  let merged: Awaited<ReturnType<typeof mergeRenewedTicketLocked>>;
+  try {
+    merged = await mergeRenewedTicketLocked(
+      {
+        identity: transportIdentityOf(profile),
+        relayTicket: res.relay_ticket,
+        issuedTtlSec: res.issued_ttl_sec,
+        role: res.role,
+        allowedProjects: res.allowed_projects,
+        accessRevision: res.access_revision,
+      },
+      { storage: props.storage, locks: props.locks },
+    );
+  } catch {
+    return false;
+  }
+  if (!merged.updated || !merged.profile) return false;
+  if (core.accessRevisionRef.current !== null && res.access_revision < core.accessRevisionRef.current) {
+    return false;
+  }
+  transport.updateRelayTicket?.(res.relay_ticket, transportIdentityOf(profile));
+  local.profileRef.current = merged.profile;
+  local.setHostBook(merged.book);
+  core.accessRevisionRef.current = res.access_revision;
+  core.setSessionRole(res.role);
+  core.setAllowedProjects(res.allowed_projects);
+  return true;
+}
+
 function createS7BridgeMethods(
   env: S7BridgeEnv,
   actions: ReturnType<typeof createS7FenceActions>,
 ) {
-  const { core, props, local, guardHandlers } = env;
+  const { core, local, guardHandlers } = env;
   const isProjectScopeAllowed = (projectId: string | null) => {
     const allowed = core.allowedProjectsRef.current;
     if (allowed === null) return true;
@@ -5239,35 +5447,20 @@ function createS7BridgeMethods(
         return false;
       }
       if (read.fence.kind === 'role_downgraded') return false;
-      if (read.fence.kind === 'project_forbidden' && projectId && read.fence.forbiddenProjects.includes(projectId)) {
+      if (read.fence.kind === 'project_forbidden' && (!projectId || read.fence.forbiddenProjects.includes(projectId))) {
         return false;
       }
     }
     if (core.sessionRoleRef.current === 'viewer') return false;
     return isProjectScopeAllowed(projectId);
   };
-  const applyRenewedMetadata = async (res: RemoteTicketRenewResponse, profile: ConnectionProfile) => {
-    const merged = await mergeRenewedTicketLocked(
-      {
-        identity: transportIdentityOf(profile),
-        relayTicket: res.relay_ticket,
-        issuedTtlSec: res.issued_ttl_sec,
-        role: res.role,
-        allowedProjects: res.allowed_projects,
-        accessRevision: res.access_revision,
-      },
-      { storage: props.storage, locks: props.locks },
-    );
-    if (merged.updated && merged.profile) {
-      local.profileRef.current = merged.profile;
-      local.setHostBook(merged.book);
-    }
-    core.accessRevisionRef.current = res.access_revision;
-    core.setSessionRole(res.role);
-    core.setAllowedProjects(res.allowed_projects);
-  };
+  const verifyPreWriteAuthorization: S7SessionBridge['verifyPreWriteAuthorization'] = (args) =>
+    verifyLocklessPreWriteSession(env, actions, args, checkPreWriteAllowed);
+  const applyRenewedMetadata: S7SessionBridge['applyRenewedMetadata'] = (res, profile, transport) =>
+    applyS7RenewedMetadata(env, res, profile, transport);
   const selectRestrictedProject = (projectId: string, triggerFeed: (projectId: string) => void) => {
     if (!core.effectiveVisibleProjectsRef.current.includes(projectId)) return;
+    const sameProject = local.activeProjectIdRef.current === projectId;
     core.setPendingManualProjectSwitch(false);
     guardHandlers.setActiveProjectId(projectId);
     const profile = local.profileRef.current;
@@ -5282,11 +5475,11 @@ function createS7BridgeMethods(
         accessFenceKey(profile),
       ).then((r) => core.setActiveFence(r.fence));
     }
-    triggerFeed(projectId);
+    if (sameProject) triggerFeed(projectId);
   };
   return {
     isProjectScopeAllowed, runSessionSingleFlight, checkPreWriteAllowed,
-    applyRenewedMetadata, selectRestrictedProject,
+    verifyPreWriteAuthorization, applyRenewedMetadata, selectRestrictedProject,
   };
 }
 
@@ -5352,6 +5545,7 @@ function useS7SessionBridge(args: Omit<S7BridgeEnv, 'core'>): S7SessionBridge {
     },
     selectRestrictedProject: methods.selectRestrictedProject,
     checkPreWriteAllowed: methods.checkPreWriteAllowed,
+    verifyPreWriteAuthorization: methods.verifyPreWriteAuthorization,
     resetForProfile: () => {
       core.setSessionRole(null);
       core.setAllowedProjects(null);
@@ -5398,8 +5592,11 @@ function useS7TicketRenewalEffect(args: {
       renew: async (): Promise<TicketRenewAttemptResult> => {
         const capturedAuthGen = s7.authGenRef.current.current();
         const res = await transport.request<unknown>('POST', REMOTE_TICKET_RENEW_PATH, { body: {} });
-        if (!generationRef.current.isCurrent(capturedGen) || !s7.authGenRef.current.isCurrent(capturedAuthGen)) {
-          return { kind: 'terminal_error', error: 'stale_auth_gen' };
+        if (!generationRef.current.isCurrent(capturedGen)) {
+          return { kind: 'terminal_error', error: 'stale_transport_gen' };
+        }
+        if (!s7.authGenRef.current.isCurrent(capturedAuthGen)) {
+          return { kind: 'stale_discarded' };
         }
         if (res.status === 404) return { kind: 'unsupported_404' };
         if (res.status === 401 || res.status === 403) {
@@ -5407,14 +5604,17 @@ function useS7TicketRenewalEffect(args: {
         }
         if (res.status === 200) {
           const parsed = parseRenewResponse(res.body);
-          if (parsed) return { kind: 'renewed', response: parsed };
+          if (parsed) {
+            const currentProfile = profileRef.current ?? profile;
+            const applied = await s7.applyRenewedMetadata(parsed, currentProfile, transport);
+            if (!applied) return { kind: 'stale_discarded' };
+            if (!generationRef.current.isCurrent(capturedGen) || !s7.authGenRef.current.isCurrent(capturedAuthGen)) {
+              return { kind: 'stale_discarded' };
+            }
+            return { kind: 'renewed', response: parsed };
+          }
         }
         return { kind: 'retryable_error', error: `http_${res.status}` };
-      },
-      onRenewed: (renewed) => {
-        const currentProfile = profileRef.current ?? profile;
-        transport.updateRelayTicket?.(renewed.relay_ticket, transportIdentityOf(currentProfile));
-        void s7.applyRenewedMetadata(renewed, currentProfile);
       },
       onExpired: () => {
         session.applyConnStatus({
@@ -5489,8 +5689,12 @@ interface AppWebPushExtrasWiring extends AppControllerWiring {
 }
 
 function useAppWebPushExtras(args: AppWebPushExtrasWiring) {
-  const { props, windowTarget, freeze, local, guardHandlers, runtime, session } = args;
+  const { props, windowTarget, freeze, local, guardHandlers, runtime, session, s7 } = args;
   const guard = guardHandlers.guard;
+  const isStandby = Boolean(
+    s7.leadershipStateRef.current?.role === 'standby_other_tab'
+    || (local.profile?.mode === 'relay_e2ee' && !s7.canOpenTransport),
+  );
   return usePwaExtras({
     storage: props.storage, locks: props.locks,
     oldHostCleanupTimeoutMs: props.oldHostCleanupTimeoutMs,
@@ -5500,6 +5704,7 @@ function useAppWebPushExtras(args: AppWebPushExtrasWiring) {
     activeTransport: session.transport, hostBook: local.hostBook,
     profile: local.profile, entryId: local.localActiveEntryId,
     activeEntryId: local.localActiveEntryId, activeProfile: local.profile,
+    activeProjectId: local.activeProjectId, s7, isStandby,
     connStateRef: session.connStateRef,
     pendingRemovalCleanupsRef: runtime.pendingRemovalCleanupsRef,
     syncWebPushOwner: runtime.syncWebPushOwner, onBusyChange: runtime.setWebPushBusy,
@@ -5509,6 +5714,23 @@ function useAppWebPushExtras(args: AppWebPushExtrasWiring) {
     windowTarget, serviceWorkerTarget: runtime.swTarget, actions: args.appActions,
     guard: guard.mutationGuard,
   });
+}
+
+function makeBeforeVoiceWrite(
+  s7: S7SessionBridge,
+  session: ReturnType<typeof useAppController>['session'],
+  local: ReturnType<typeof useAppLocalState>,
+) {
+  return async (kind: 'voice_intake' | 'voice_transcribe', projectId: string): Promise<boolean> => {
+    const res = await s7.verifyPreWriteAuthorization({
+      transport: session.transport,
+      profile: local.profileRef.current,
+      projectId: local.activeProjectIdRef.current ?? (projectId || null),
+      writeKind: kind,
+    });
+    if (!res.ok) session.setNotice(res.notice);
+    return res.ok;
+  };
 }
 
 export function App(props: AppProps = {}) {
@@ -5554,55 +5776,35 @@ export function App(props: AppProps = {}) {
   };
   return (
     <AppView
-      tab={tab}
-      setTab={setTab}
-      localActiveEntryId={localActiveEntryId}
-      missingHostId={missingHostId}
+      tab={tab} setTab={setTab} localActiveEntryId={localActiveEntryId} missingHostId={missingHostId}
       title={session.feedState?.feed.project_id ?? profile?.hostId ?? '未连接'}
-      connState={session.connState}
-      notice={session.notice}
+      connState={session.connState} notice={session.notice}
       feed={session.feedState?.feed ?? null}
       approvalsCount={session.feedState?.feed.pending_approvals?.length ?? 0}
       onRefresh={() => void session.refreshFeedWithOptions({ manual: true })}
       onDecision={(item, decision) => void session.handleDecision(item, decision)}
-      draft={effectiveDraft}
-      onDraftChange={local.setDraft}
-      onApply={() => void actions.applyDraft()}
-      deviceKey={deviceKeys?.publicKey ?? ''}
-      onCopyPublicKey={actions.copyDevicePublicKey}
-      onImportPairing={actions.importPairingInput}
-      onResetKeys={() => void actions.resetDeviceKeys()}
-      transport={session.transport}
-      onNotice={session.setNotice}
-      hostBook={hostBook}
-      highlightedApprovalId={highlightedApprovalId}
-      ambiguousDeepLink={ambiguousDeepLink}
+      draft={effectiveDraft} onDraftChange={local.setDraft} onApply={() => void actions.applyDraft()}
+      deviceKey={deviceKeys?.publicKey ?? ''} onCopyPublicKey={actions.copyDevicePublicKey}
+      onImportPairing={actions.importPairingInput} onResetKeys={() => void actions.resetDeviceKeys()}
+      transport={session.transport} onNotice={session.setNotice} hostBook={hostBook}
+      highlightedApprovalId={highlightedApprovalId} ambiguousDeepLink={ambiguousDeepLink}
       onPickAmbiguousHost={(entryId) => void controls.pickAmbiguousHost(entryId)}
       onSwitchHost={(entryId) => void controls.switchHost(entryId)}
       onRemoveHost={(entryId) => void controls.removeHost(entryId)}
-      onAddHost={actions.addHostDraft}
-      writeFreeze={writeFreeze}
-      isDecisionDisabled={isDecisionDisabled}
-      webPushEnabled={webPush.enabled}
-      webPushDisabled={webPush.disabled}
-      webPushHint={webPush.hint}
-      onToggleWebPush={webPush.toggle}
-      sessionRole={s7.sessionRole}
-      leadershipState={s7.leadershipState}
-      onManualTakeover={s7.manualTakeover}
-      fenceStorageError={s7.fenceStorageError}
-      activeFence={s7.activeFence}
-      allowedProjects={s7.allowedProjects}
-      effectiveVisibleProjects={s7.effectiveVisibleProjects}
-      activeProjectId={local.activeProjectId}
-      emptyIntersection={s7.emptyIntersection}
-      pendingManualProjectSwitch={s7.pendingManualProjectSwitch}
-      pendingRetirementEntries={s7.pendingRetirementEntries}
-      authResetKey={s7.authResetKey}
+      onAddHost={actions.addHostDraft} writeFreeze={writeFreeze} isDecisionDisabled={isDecisionDisabled}
+      webPushEnabled={webPush.enabled} webPushDisabled={webPush.disabled}
+      webPushHint={webPush.hint} onToggleWebPush={webPush.toggle}
+      sessionRole={s7.sessionRole} leadershipState={s7.leadershipState}
+      onManualTakeover={s7.manualTakeover} fenceStorageError={s7.fenceStorageError}
+      activeFence={s7.activeFence} allowedProjects={s7.allowedProjects}
+      effectiveVisibleProjects={s7.effectiveVisibleProjects} activeProjectId={local.activeProjectId}
+      emptyIntersection={s7.emptyIntersection} pendingManualProjectSwitch={s7.pendingManualProjectSwitch}
+      pendingRetirementEntries={s7.pendingRetirementEntries} authResetKey={s7.authResetKey}
       onRetryProjects={() => void s7.retryProjects(session.transport, session.sessionGen, (p) => { void session.refreshFeed(session.transport, session.sessionGen, p); })}
       onSelectProject={(pid) => s7.selectRestrictedProject(pid, (p) => { void session.refreshFeed(session.transport, session.sessionGen, p); })}
       onConfirmRetireHost={confirmRetireHost}
       onDismissRetireHost={() => s7.setPendingRetirementEntries([])}
+      onBeforeVoiceWrite={makeBeforeVoiceWrite(s7, session, local)}
     />
   );
 }

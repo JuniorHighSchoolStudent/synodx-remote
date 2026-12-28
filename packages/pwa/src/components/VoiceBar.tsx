@@ -31,11 +31,15 @@ async function transcribeClip(
   return { transcript: '', notice: `离线 STT 不可用 (${res.status})，请使用输入法语音` };
 }
 
+export type VoiceWriteKind = 'voice_intake' | 'voice_transcribe';
+export type VoiceBeforeWriteGuard = (kind: VoiceWriteKind, projectId: string) => Promise<boolean>;
+
 interface VoiceControllersArgs {
   effectGen: number;
   generationRef: React.MutableRefObject<number>;
   frozenRef: React.RefObject<boolean>;
   projectIdRef: React.RefObject<string>;
+  beforeWriteRef: React.RefObject<VoiceBeforeWriteGuard | undefined>;
   transport: RemoteTransport | null;
   setText: (text: string) => void;
   setSource: (source: VoiceSource) => void;
@@ -49,12 +53,17 @@ function createVoiceControllers(args: VoiceControllersArgs): {
   recorder: VoiceRecorderController;
   speech: SpeechRecognitionController;
 } {
-  const { effectGen, generationRef, frozenRef, projectIdRef, transport } = args;
+  const { effectGen, generationRef, frozenRef, projectIdRef, beforeWriteRef, transport } = args;
   const isActive = () => generationRef.current === effectGen && !frozenRef.current;
   const handleClipReady = async (bytes: Uint8Array) => {
     if (!isActive() || !transport) return;
     args.setBusy(true);
     try {
+      const guard = beforeWriteRef.current;
+      if (guard) {
+        const allowed = await guard('voice_transcribe', projectIdRef.current);
+        if (!allowed || !isActive()) return;
+      }
       const result = await transcribeClip(transport, bytes, projectIdRef.current);
       if (!isActive()) return;
       if (result.transcript) {
@@ -109,6 +118,7 @@ function useVoiceRuntime(
   transport: RemoteTransport | null,
   frozenRef: React.RefObject<boolean>,
   projectIdRef: React.RefObject<string>,
+  beforeWriteRef: React.RefObject<VoiceBeforeWriteGuard | undefined>,
   frozen: boolean,
   projectId: string,
   authResetKey: number,
@@ -146,7 +156,7 @@ function useVoiceRuntime(
       return;
     }
     const { recorder, speech } = createVoiceControllers({
-      effectGen, generationRef, frozenRef, projectIdRef, transport, setText, setSource,
+      effectGen, generationRef, frozenRef, projectIdRef, beforeWriteRef, transport, setText, setSource,
       setBusy, noticeRef, setRecording, setSpeechListening,
     });
     recorderRef.current = recorder;
@@ -173,6 +183,7 @@ async function dispatchVoiceIntake(args: {
   projectId: string;
   source: VoiceSource;
   transport: RemoteTransport;
+  beforeWrite?: VoiceBeforeWriteGuard;
   opGen: number;
   generationRef: React.RefObject<number>;
   frozenRef: React.RefObject<boolean>;
@@ -183,6 +194,10 @@ async function dispatchVoiceIntake(args: {
   const scopedProject = args.projectId.trim();
   args.setBusy(true);
   try {
+    if (args.beforeWrite) {
+      const allowed = await args.beforeWrite('voice_intake', scopedProject || args.projectId);
+      if (!allowed || args.generationRef.current !== args.opGen || args.frozenRef.current) return;
+    }
     const res = await args.transport.request('POST', '/api/v1/voice/intake', {
       ...(scopedProject ? { query: { project: scopedProject } } : {}),
       body: {
@@ -219,6 +234,7 @@ export function VoiceBar({
   readOnly = false,
   projectLocked = false,
   authResetKey = 0,
+  beforeWrite,
 }: {
   transport: RemoteTransport | null;
   projectId: string;
@@ -227,6 +243,7 @@ export function VoiceBar({
   readOnly?: boolean;
   projectLocked?: boolean;
   authResetKey?: number;
+  beforeWrite?: VoiceBeforeWriteGuard;
 }) {
   const [text, setText] = useState('');
   const [busy, setBusy] = useState(false);
@@ -236,9 +253,11 @@ export function VoiceBar({
   frozenRef.current = effectiveFrozen;
   const projectIdRef = useRef(projectId);
   projectIdRef.current = projectId;
+  const beforeWriteRef = useRef(beforeWrite);
+  beforeWriteRef.current = beforeWrite;
   const speechSupported = isBrowserSpeechSupported();
   const runtime = useVoiceRuntime(
-    transport, frozenRef, projectIdRef, effectiveFrozen, projectId, authResetKey,
+    transport, frozenRef, projectIdRef, beforeWriteRef, effectiveFrozen, projectId, authResetKey,
     setText, setSource, setBusy, onDispatched,
   );
   const controlsDisabled = effectiveFrozen || !transport || busy;
@@ -251,6 +270,7 @@ export function VoiceBar({
       projectId: projectIdRef.current,
       source,
       transport,
+      beforeWrite: beforeWriteRef.current,
       opGen: runtime.generationRef.current,
       generationRef: runtime.generationRef,
       frozenRef,

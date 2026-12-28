@@ -51,11 +51,15 @@ export function resolveNavigatorWebLocks(
   navLike?: { locks?: unknown } | null,
 ): WebLockManagerLike | null {
   if (explicit !== undefined) return explicit;
-  const candidate = navLike !== undefined && navLike !== null
-    ? navLike.locks
-    : (globalThis as unknown as { navigator?: { locks?: unknown } }).navigator?.locks;
-  if (candidate && typeof (candidate as WebLockManagerLike).request === 'function') {
-    return candidate as WebLockManagerLike;
+  try {
+    const candidate = navLike !== undefined && navLike !== null
+      ? navLike.locks
+      : (globalThis as unknown as { navigator?: { locks?: unknown } }).navigator?.locks;
+    if (candidate && typeof (candidate as WebLockManagerLike).request === 'function') {
+      return candidate as WebLockManagerLike;
+    }
+  } catch {
+    return null;
   }
   return null;
 }

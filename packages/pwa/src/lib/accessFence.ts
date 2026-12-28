@@ -71,6 +71,8 @@ export interface RecordAccessFenceInput {
   nowMs?: number;
 }
 
+export type AccessFenceOrigin = 'local' | 'broadcast';
+
 export interface AccessFenceCoordinator {
   readonly hasWebLocks: boolean;
   recordFence(input: RecordAccessFenceInput, activeKey?: string | null): Promise<AccessFenceWriteResult>;
@@ -85,7 +87,7 @@ export interface AccessFenceCoordinator {
     storageWriteFailed: boolean;
     corruptOrUnreadable: boolean;
   };
-  subscribe(listener: (key: string, entry: AccessFenceEntry | null) => void): () => void;
+  subscribe(listener: (key: string, entry: AccessFenceEntry | null, origin: AccessFenceOrigin) => void): () => void;
   dispose(): void;
 }
 
@@ -306,8 +308,12 @@ function openBroadcastChannel(factory?: BroadcastChannelFactory): BroadcastChann
 
 function resolveFenceLocks(explicit?: LockManagerLike | null): LockManagerLike | null {
   if (explicit !== undefined) return explicit;
-  const nav = (globalThis as unknown as { navigator?: { locks?: LockManagerLike } }).navigator?.locks;
-  return nav && typeof nav.request === 'function' ? nav : null;
+  try {
+    const nav = (globalThis as unknown as { navigator?: { locks?: LockManagerLike } }).navigator?.locks;
+    return nav && typeof nav.request === 'function' ? nav : null;
+  } catch {
+    return null;
+  }
 }
 
 class AccessFenceCoordinatorImpl implements AccessFenceCoordinator {
@@ -317,7 +323,7 @@ class AccessFenceCoordinatorImpl implements AccessFenceCoordinator {
   private readonly nowFn: () => number;
   private readonly channel: BroadcastChannelLike | null;
   private readonly memoryEntries = new Map<string, AccessFenceEntry>();
-  private readonly listeners = new Set<(key: string, entry: AccessFenceEntry | null) => void>();
+  private readonly listeners = new Set<(key: string, entry: AccessFenceEntry | null, origin: AccessFenceOrigin) => void>();
   private storageWriteFailed = false;
   private readonly boundBroadcast: (ev: { data: unknown }) => void;
 
@@ -337,8 +343,8 @@ class AccessFenceCoordinatorImpl implements AccessFenceCoordinator {
     }
   }
 
-  private notify(key: string, entry: AccessFenceEntry | null): void {
-    for (const listener of [...this.listeners]) listener(key, entry);
+  private notify(key: string, entry: AccessFenceEntry | null, origin: AccessFenceOrigin): void {
+    for (const listener of [...this.listeners]) listener(key, entry, origin);
   }
 
   private handleBroadcast(ev: { data: unknown }): void {
@@ -348,7 +354,7 @@ class AccessFenceCoordinatorImpl implements AccessFenceCoordinator {
     }
     if (msg.op === 'remove') {
       this.memoryEntries.delete(msg.key);
-      this.notify(msg.key, null);
+      this.notify(msg.key, null, 'broadcast');
       return;
     }
     if (msg.op === 'upsert') {
@@ -356,7 +362,7 @@ class AccessFenceCoordinatorImpl implements AccessFenceCoordinator {
       if (!parsed || parsed.key !== msg.key) return;
       const merged = mergeAccessFenceEntry(this.memoryEntries.get(msg.key), parsed);
       this.memoryEntries.set(msg.key, merged);
-      this.notify(msg.key, merged);
+      this.notify(msg.key, merged, 'broadcast');
     }
   }
 
@@ -397,7 +403,7 @@ class AccessFenceCoordinatorImpl implements AccessFenceCoordinator {
       const broadcastSent = this.postBroadcast({
         schema: ACCESS_FENCE_SCHEMA, op: 'upsert', key: input.key, entry: merged,
       });
-      this.notify(input.key, merged);
+      this.notify(input.key, merged, 'local');
       return { entry: merged, storageWriteFailed: !persisted, broadcastSent };
     });
   }
@@ -431,7 +437,7 @@ class AccessFenceCoordinatorImpl implements AccessFenceCoordinator {
         );
         if (!persisted) this.storageWriteFailed = true;
         this.postBroadcast({ schema: ACCESS_FENCE_SCHEMA, op: 'remove', key });
-        this.notify(key, null);
+        this.notify(key, null, 'local');
         return { fence: null, storageWriteFailed: !persisted };
       }
       const updated: AccessFenceEntry = {
@@ -453,7 +459,7 @@ class AccessFenceCoordinatorImpl implements AccessFenceCoordinator {
       );
       if (!persisted) this.storageWriteFailed = true;
       this.postBroadcast({ schema: ACCESS_FENCE_SCHEMA, op: 'upsert', key, entry: updated });
-      this.notify(key, updated);
+      this.notify(key, updated, 'local');
       return { fence: updated, storageWriteFailed: !persisted };
     });
   }
@@ -467,7 +473,7 @@ class AccessFenceCoordinatorImpl implements AccessFenceCoordinator {
       const persisted = writeFenceStore({ schema: ACCESS_FENCE_SCHEMA, entries }, this.storage);
       if (!persisted) this.storageWriteFailed = true;
       this.postBroadcast({ schema: ACCESS_FENCE_SCHEMA, op: 'remove', key });
-      this.notify(key, null);
+      this.notify(key, null, 'local');
       return { removed: existed, storageWriteFailed: !persisted };
     });
   }
@@ -487,7 +493,7 @@ class AccessFenceCoordinatorImpl implements AccessFenceCoordinator {
     };
   }
 
-  subscribe(listener: (key: string, entry: AccessFenceEntry | null) => void): () => void {
+  subscribe(listener: (key: string, entry: AccessFenceEntry | null, origin: AccessFenceOrigin) => void): () => void {
     this.listeners.add(listener);
     return () => { this.listeners.delete(listener); };
   }

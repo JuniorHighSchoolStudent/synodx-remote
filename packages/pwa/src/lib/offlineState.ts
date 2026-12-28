@@ -15,6 +15,8 @@ export interface WriteFreezeInput {
   hasProfile: boolean;
   role?: DeviceRole | null;
   accessFenceKind?: AccessFenceKind | null;
+  activeProjectId?: string | null;
+  forbiddenProjects?: readonly string[] | null;
   projectScopeBlocked?: boolean;
   standbyOtherTab?: boolean;
 }
@@ -41,6 +43,16 @@ export interface WriteFreezeState {
   banner: string | null;
 }
 
+function isActiveProjectFenced(input: WriteFreezeInput): boolean {
+  if (input.projectScopeBlocked) return true;
+  if (input.accessFenceKind !== 'project_forbidden') return false;
+  if (input.forbiddenProjects === undefined) return true;
+  const active = typeof input.activeProjectId === 'string' ? input.activeProjectId.trim() : '';
+  if (!active) return true;
+  if (!input.forbiddenProjects || input.forbiddenProjects.length === 0) return false;
+  return input.forbiddenProjects.includes(active);
+}
+
 export function deriveWriteFreezeState(input: WriteFreezeInput): WriteFreezeState {
   const stale = input.feedIsStale;
   if (!input.hasProfile) return { frozen: true, stale, reason: 'no_profile', banner: null };
@@ -65,7 +77,7 @@ export function deriveWriteFreezeState(input: WriteFreezeInput): WriteFreezeStat
   if (!input.connState.hostOnline) {
     return { frozen: true, stale, reason: 'host_offline', banner: '宿主机离线，只读冻结中' };
   }
-  if (input.accessFenceKind === 'project_forbidden' || input.projectScopeBlocked) {
+  if (isActiveProjectFenced(input)) {
     return { frozen: true, stale, reason: 'project_scope_blocked', banner: '当前项目无访问权限或无可用授权项目，已冻结写操作' };
   }
   if (input.role === 'viewer' || input.accessFenceKind === 'role_downgraded') {
@@ -237,6 +249,7 @@ export interface ApprovalSubmissionTracker {
   getState(key: string): ApprovalSubmissionSnapshot;
   beginSubmit(args: BeginSubmitArgs): BeginSubmitResult;
   recordResult(key: string, result: RecordResultInput): ApprovalSubmissionSnapshot;
+  abandonSubmitting(key: string): boolean;
   reconcileWithFeed(entryId: string, feed: unknown, options?: ReconcileFeedOptions): ReconcileNotice[];
   resetAll(): void;
 }
@@ -509,6 +522,12 @@ export function createApprovalSubmissionTracker(options: { keyGenerator?: () => 
       if (!record || record.state !== 'submitting') return toSnapshot(record);
       applyRecordResult(record, result);
       return toSnapshot(record);
+    },
+    abandonSubmitting(key) {
+      const record = records.get(key);
+      if (!record || record.state !== 'submitting') return false;
+      records.delete(key);
+      return true;
     },
     reconcileWithFeed(entryId, feed, opts = {}) {
       const notices: ReconcileNotice[] = [];

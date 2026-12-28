@@ -249,30 +249,34 @@ export function getActiveHostProfile(book: HostProfileBook): ConnectionProfile |
   return book.hosts.find((entry) => entry.id === book.activeId)?.profile ?? null;
 }
 
-function evictHostOverflow(hosts: SavedHostEntry[], protectedId: string): SavedHostEntry[] {
+function evictHostOverflow(
+  hosts: SavedHostEntry[],
+  protectedIds: string | ReadonlySet<string>,
+): { hosts: SavedHostEntry[]; overflowed: boolean } {
+  const keep = typeof protectedIds === 'string' ? new Set([protectedIds]) : protectedIds;
   const result = [...hosts].sort((a, b) => b.lastUsedAt - a.lastUsedAt);
   while (result.length > MAX_SAVED_HOSTS) {
     let evictIndex = -1;
     let evictTime = Infinity;
     for (let index = 0; index < result.length; index += 1) {
       const candidate = result[index]!;
-      if (candidate.id === protectedId) continue;
+      if (keep.has(candidate.id)) continue;
       if (candidate.lastUsedAt < evictTime) {
         evictTime = candidate.lastUsedAt;
         evictIndex = index;
       }
     }
-    if (evictIndex < 0) break;
+    if (evictIndex < 0) return { hosts: result, overflowed: true };
     result.splice(evictIndex, 1);
   }
-  return result;
+  return { hosts: result, overflowed: false };
 }
 
 function computeUpsertedHostBook(
   book: HostProfileBook,
   profile: ConnectionProfile,
-  options: { label?: string; nowMs?: number } = {},
-): HostProfileBook {
+  options: { label?: string; nowMs?: number; protectedIds?: ReadonlySet<string> } = {},
+): { book: HostProfileBook; overflowed: boolean } {
   const id = deriveHostEntryId(profile);
   const nowMs = options.nowMs ?? Date.now();
   const existing = book.hosts.find((entry) => entry.id === id);
@@ -281,11 +285,17 @@ function computeUpsertedHostBook(
   const merged = existing
     ? book.hosts.map((item) => (item.id === id ? entry : item))
     : [...book.hosts, entry];
+  const keep = new Set<string>(options.protectedIds ?? []);
+  keep.add(id);
+  const evicted = evictHostOverflow(merged, keep);
   return {
-    schema: HOST_BOOK_SCHEMA,
-    revision: book.revision + 1,
-    activeId: id,
-    hosts: evictHostOverflow(merged, id),
+    book: {
+      schema: HOST_BOOK_SCHEMA,
+      revision: book.revision + 1,
+      activeId: id,
+      hosts: evicted.hosts,
+    },
+    overflowed: evicted.overflowed,
   };
 }
 
@@ -339,7 +349,7 @@ export function upsertHostProfile(
   options: { label?: string; storage?: StorageLike; nowMs?: number } = {},
 ): HostProfileBook {
   assertFreshBookRevision(book.revision, options.storage);
-  const next = computeUpsertedHostBook(book, profile, options);
+  const next = computeUpsertedHostBook(book, profile, options).book;
   saveHostProfileBook(next, options.storage);
   return next;
 }
@@ -349,7 +359,7 @@ export async function upsertHostProfileLocked(
   profile: ConnectionProfile,
   options: HostBookMutationOptions & { label?: string; nowMs?: number } = {},
 ): Promise<HostProfileBook> {
-  return persistLockedHostBook(book, options, (stored) => computeUpsertedHostBook(stored, profile, options));
+  return persistLockedHostBook(book, options, (stored) => computeUpsertedHostBook(stored, profile, options).book);
 }
 
 export function switchActiveHost(book: HostProfileBook, entryId: string, storage?: StorageLike): HostProfileBook {
@@ -438,6 +448,7 @@ export interface RenewedTicketMergePatch {
 
 export interface RenewedTicketMergeResult {
   updated: boolean;
+  reason?: 'identity_not_found' | 'stale_access_revision';
   book: HostProfileBook;
   profile: ConnectionProfile | null;
 }
@@ -449,11 +460,11 @@ export function mergeRenewedTicket(
   const idx = book.hosts.findIndex(
     (entry) => entry.profile.mode === 'relay_e2ee' && sameTransportIdentity(entry.profile, patch.identity),
   );
-  if (idx < 0) return { updated: false, book, profile: null };
+  if (idx < 0) return { updated: false, reason: 'identity_not_found', book, profile: null };
   const target = book.hosts[idx]!;
   const prevRev = target.profile.accessRevision;
   if (prevRev !== undefined && patch.accessRevision !== undefined && patch.accessRevision < prevRev) {
-    return { updated: false, book, profile: target.profile };
+    return { updated: false, reason: 'stale_access_revision', book, profile: target.profile };
   }
   const nextProfile: ConnectionProfile = {
     ...target.profile,
@@ -517,7 +528,12 @@ export type ImportPairingContinuityResult =
     }
   | {
       ok: false;
-      error: 'invalid_rotation_proof' | 'rotation_destination_collision' | 'host_book_mutation_aborted';
+      error:
+        | 'invalid_rotation_proof'
+        | 'rotation_destination_collision'
+        | 'host_book_capacity_full'
+        | 'host_book_mutation_aborted';
+      unresolvedPredecessors?: SavedHostEntry[];
     };
 
 async function buildImportedRelayProfile(
@@ -577,7 +593,7 @@ function replaceHostEntryInBook(
     schema: HOST_BOOK_SCHEMA,
     revision: book.revision + 1,
     activeId: nextId,
-    hosts: evictHostOverflow([...remaining, nextEntry], nextId),
+    hosts: evictHostOverflow([...remaining, nextEntry], nextId).hosts,
   };
 }
 
@@ -635,16 +651,20 @@ export async function importPairingBundleWithContinuity(
         && entry.id !== nextId
         && entry.profile.hostId === options.bundle.host_id,
     );
-    const nextBook = computeUpsertedHostBook(current, imported, { nowMs });
+    const protectedIds = new Set<string>([nextId, ...unresolvedPredecessors.map((entry) => entry.id)]);
+    const upserted = computeUpsertedHostBook(current, imported, { nowMs, protectedIds });
+    if (upserted.overflowed) {
+      return { ok: false, error: 'host_book_capacity_full', unresolvedPredecessors };
+    }
     if (options.shouldCommit && !options.shouldCommit()) {
       return { ok: false, error: 'host_book_mutation_aborted' };
     }
-    saveHostProfileBook(nextBook, target ?? undefined);
+    saveHostProfileBook(upserted.book, target ?? undefined);
     return {
       ok: true,
       mode: unresolvedPredecessors.length > 0 ? 'fresh_recovery_pending_retirement' : 'upserted',
       profile: imported,
-      book: nextBook,
+      book: upserted.book,
       replacedEntryId: null,
       replacedProfile: null,
       unresolvedPredecessors,

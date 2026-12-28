@@ -54,6 +54,7 @@ import {
   type WebLockManagerLike,
 } from './lib/tabLeadership.js';
 import {
+  ACCESS_FENCE_LOCK_NAME,
   ACCESS_FENCE_STORAGE_KEY,
   accessFenceKey,
   createAccessFenceCoordinator,
@@ -11226,6 +11227,723 @@ describe('S7 Wave 2C (WP-S7-4): tabLeadership, accessFence, ticketRenewal, conti
       } finally {
         await envB.dispose();
       }
+    });
+
+    // -------------------------------------------------------------------------
+    // R1 -> R2 Audit Remediation Regressions (R1-01..R1-07, SUP-01, SUP-02)
+    // -------------------------------------------------------------------------
+    describe('S7 R1->R2 audit regressions (R1-01..R1-07, SUP-01, SUP-02)', () => {
+      function findFirstAttr(root: Record<string, unknown>, attr: string): string | null {
+        const val = (root.getAttribute as ((k: string) => string | null) | undefined)?.(attr);
+        if (val !== null && val !== undefined) return val;
+        for (const ch of ((root.childNodes as Array<Record<string, unknown>>) ?? [])) {
+          const found = findFirstAttr(ch, attr);
+          if (found !== null) return found;
+        }
+        return null;
+      }
+
+      function findInputs(root: Record<string, unknown>, placeholder: string): Array<Record<string, unknown>> {
+        const out: Array<Record<string, unknown>> = [];
+        const walk = (n: Record<string, unknown>) => {
+          if (n.tagName === 'INPUT' && (n.getAttribute as (k: string) => string | null)('placeholder') === placeholder) {
+            out.push(n);
+          }
+          for (const ch of ((n.childNodes as Array<Record<string, unknown>>) ?? [])) walk(ch);
+        };
+        walk(root);
+        return out;
+      }
+
+      function setMiniInput(node: Record<string, unknown>, val: string) {
+        if (!Object.getOwnPropertyDescriptor(node, 'type')) {
+          Object.defineProperty(node, 'type', { value: 'text', configurable: true, writable: true });
+        }
+        if (!node.attachEvent) node.attachEvent = () => undefined;
+        if (!node.detachEvent) node.detachEvent = () => undefined;
+        (node.dispatchEvent as (e: Record<string, unknown>) => void)({ type: 'focusin' });
+        node.value = val;
+        (node.dispatchEvent as (e: Record<string, unknown>) => void)({ type: 'keyup' });
+      }
+
+      it('R1-01: delayed local Web Lock fence callback does NOT double-advance authGenRef or drop in-flight /projects', async () => {
+        const { storage } = await seedS7Storage();
+        let fenceLockGate = deferred<void>();
+        let holdFenceLock = false;
+        const serialLocks: LockManagerLike = {
+          async request<T>(name: string, cb: () => Promise<T>): Promise<T> {
+            if (name === ACCESS_FENCE_LOCK_NAME && holdFenceLock) {
+              await fenceLockGate.promise;
+            }
+            return cb();
+          },
+        };
+        let projectsGate: ReturnType<typeof deferred<void>> | null = null;
+        let allowed: string[] = ['proj-a', 'proj-b'];
+        let coreProjects: string[] = ['proj-a', 'proj-b'];
+        const mock = createS7RemoteTransport(async (method, path, opts) => {
+          if (method === 'GET' && path === REMOTE_SESSION_PATH) {
+            return {
+              status: 200,
+              body: {
+                ok: true, host_id: 'host-s7', device_id: 'dev-s7', role: 'operator',
+                allowed_projects: allowed, key_epoch: 1, host_key_epoch: 1,
+                access_revision: 1, ticket_renewal_enabled: false,
+              } satisfies RemoteSessionInfoResponse,
+            };
+          }
+          if (method === 'GET' && path === '/api/v1/projects') {
+            if (projectsGate) await projectsGate.promise;
+            return {
+              status: 200,
+              body: {
+                ok: true, schema: 'synodx-projects-list/2',
+                data: { active_project_id: coreProjects[0] ?? null, projects: coreProjects.map((project_id) => ({ project_id })) },
+              },
+            };
+          }
+          if (method === 'GET' && path === '/api/v1/mobile/feed') {
+            const pid = opts?.query?.project ?? 'proj-a';
+            return {
+              status: 200,
+              body: {
+                schema: MOBILE_FEED_SCHEMA, host_id: 'host-s7', project_id: pid, dispatch_state: 'running',
+                inbox_revision: 1, pending_approvals: [makeItem({ id: `h-${pid}`, title: `Item-${pid}`, expected_revision: 1 })],
+                active_tasks: [], latest_cursor: '1',
+              } satisfies MobileFeedSnapshot,
+            };
+          }
+          return { status: 404, body: {} };
+        });
+
+        const env = createS7MiniEnv(storage, '#/approvals');
+        try {
+          await env.render({ locks: serialLocks, transportFactory: () => mock.transport });
+          await React.act(async () => { mock.emitStatus(ONLINE); await flushMicrotasks(); });
+          expect(String(env.container.textContent)).toContain('Item-proj-a');
+
+          // Hold BOTH the local fence Web Lock AND the /projects RPC so local fence finishes while /projects is in flight!
+          holdFenceLock = true;
+          fenceLockGate = deferred<void>();
+          projectsGate = deferred<void>();
+          allowed = ['proj-b'];
+          coreProjects = ['proj-b'];
+          await React.act(async () => {
+            mock.emitEvent({
+              schema: RPC_SCHEMA, kind: 'event', cursor_id: 'c2', event_type: 'access_updated', state_revision: '2',
+              payload: { role: 'operator', allowed_projects: ['proj-b'], access_revision: 2, host_key_epoch: 1 } satisfies AccessUpdatedEventPayload,
+            });
+            await flushMicrotasks();
+          });
+          // Release fence lock FIRST (while /projects is still in flight), then release /projects!
+          await React.act(async () => {
+            fenceLockGate.resolve();
+            await flushMicrotasks();
+            projectsGate!.resolve();
+            await flushMicrotasks();
+          });
+          // /projects MUST NOT be dropped: manual switch button for proj-b MUST render!
+          expect(env.findButtons('proj-b')).toHaveLength(1);
+        } finally {
+          await env.dispose();
+        }
+      });
+
+      it('R1-02: switching manually from removed project A to valid project B unfreezes approvals and VoiceBar and executes writes', async () => {
+        const { storage } = await seedS7Storage();
+        const { locks } = createMockWebLocks();
+        let allowed: string[] = ['proj-a', 'proj-b'];
+        let coreProjects: string[] = ['proj-a', 'proj-b'];
+        const mock = createS7RemoteTransport(async (method, path, opts) => {
+          if (method === 'GET' && path === REMOTE_SESSION_PATH) {
+            return {
+              status: 200,
+              body: {
+                ok: true, host_id: 'host-s7', device_id: 'dev-s7', role: 'operator',
+                allowed_projects: allowed, key_epoch: 1, host_key_epoch: 1,
+                access_revision: 1, ticket_renewal_enabled: false,
+              } satisfies RemoteSessionInfoResponse,
+            };
+          }
+          if (method === 'GET' && path === '/api/v1/projects') {
+            return {
+              status: 200,
+              body: {
+                ok: true, schema: 'synodx-projects-list/2',
+                data: { active_project_id: coreProjects[0] ?? null, projects: coreProjects.map((project_id) => ({ project_id })) },
+              },
+            };
+          }
+          if (method === 'GET' && path === '/api/v1/mobile/feed') {
+            const pid = opts?.query?.project ?? 'proj-a';
+            return {
+              status: 200,
+              body: {
+                schema: MOBILE_FEED_SCHEMA, host_id: 'host-s7', project_id: pid, dispatch_state: 'running',
+                inbox_revision: 2, pending_approvals: [makeItem({ id: `help-${pid}`, title: `Approval-${pid}`, expected_revision: 2 })],
+                active_tasks: [], latest_cursor: '2',
+              } satisfies MobileFeedSnapshot,
+            };
+          }
+          if (method === 'POST' && path === '/api/v1/intents') {
+            return { status: 200, body: { ok: true, inbox_revision: 3 } };
+          }
+          if (method === 'POST' && path === '/api/v1/voice/intake') {
+            return { status: 200, body: { ok: true } };
+          }
+          return { status: 404, body: {} };
+        });
+
+        const env = createS7MiniEnv(storage, '#/approvals');
+        try {
+          await env.render({ leaderLocks: locks, transportFactory: () => mock.transport });
+          await React.act(async () => { mock.emitStatus(ONLINE); await flushMicrotasks(); });
+          expect(String(env.container.textContent)).toContain('Approval-proj-a');
+
+          // Remove proj-a -> screen cleared & writes frozen
+          allowed = ['proj-b'];
+          coreProjects = ['proj-b'];
+          await React.act(async () => {
+            mock.emitEvent({
+              schema: RPC_SCHEMA, kind: 'event', cursor_id: 'c2', event_type: 'access_updated', state_revision: '2',
+              payload: { role: 'operator', allowed_projects: ['proj-b'], access_revision: 2, host_key_epoch: 1 } satisfies AccessUpdatedEventPayload,
+            });
+            await flushMicrotasks();
+          });
+          expect(findFirstAttr(env.container, 'data-write-frozen')).toBe('true');
+
+          // Manually switch to valid proj-b -> feed loads, writeFreeze unfreezes, BOTH Approval & VoiceBar execute!
+          await React.act(async () => { env.clickButton('proj-b'); await flushMicrotasks(); });
+          expect(String(env.container.textContent)).toContain('Approval-proj-b');
+          expect(findFirstAttr(env.container, 'data-write-frozen')).toBe('false');
+          expect((env.findButtons('批准')[0]?.hasAttribute as (k: string) => boolean)('disabled')).toBe(false);
+
+          await React.act(async () => { env.clickButton('批准'); await flushMicrotasks(); });
+          expect(mock.calls.some((c) => c.method === 'POST' && c.path === '/api/v1/intents' && c.query?.project === 'proj-b')).toBe(true);
+
+          const voiceInput = findInputs(env.container, '输入法语音口述或输入指令…')[0]!;
+          await React.act(async () => { setMiniInput(voiceInput, '继续构建'); await flushMicrotasks(); });
+          await React.act(async () => { env.clickButton('派活'); await flushMicrotasks(); });
+          expect(mock.calls.some((c) => c.method === 'POST' && c.path === '/api/v1/voice/intake' && c.query?.project === 'proj-b')).toBe(true);
+        } finally {
+          await env.dispose();
+        }
+      });
+
+      it('R1-03: non-terminal auth change during in-flight ticket renewal discards stale result WITHOUT stopping scheduler', async () => {
+        const storage = createS7MemoryStorage();
+        const clientKeys = await generateX25519KeyPair();
+        const hostKeys = await generateX25519KeyPair();
+        storage.setItem(DEVICE_KEYPAIR_STORAGE_KEY, JSON.stringify(clientKeys));
+        const nowSec = Math.floor(Date.now() / 1000);
+        // Short-remaining ticket so renewal triggers immediately at t=0
+        const ticket0 = await mintRelayTicket(S7_SECRET, {
+          hostId: 'host-s7', deviceId: 'dev-s7', role: 'owner', ttlSec: 60, nowSec: nowSec - 35, keyEpoch: 1,
+        });
+        const staleTicket = await mintRelayTicket(S7_SECRET, {
+          hostId: 'host-s7', deviceId: 'dev-s7', role: 'owner', ttlSec: 60, nowSec, keyEpoch: 1,
+        });
+        const freshTicket = await mintRelayTicket(S7_SECRET, {
+          hostId: 'host-s7', deviceId: 'dev-s7', role: 'viewer', ttlSec: 600, nowSec, keyEpoch: 1,
+        });
+        upsertHostProfile(loadHostProfileBook(storage), {
+          mode: 'relay_e2ee', hostId: 'host-s7', deviceId: 'dev-s7', keyEpoch: 1, hostKeyEpoch: 1,
+          relayWsUrl: 'wss://relay.example/ws', relayTicket: ticket0, hostPublicKey: hostKeys.publicKey,
+          clientPrivateKeyPkcs8: clientKeys.privateKeyPkcs8, clientPublicKey: clientKeys.publicKey,
+          directBaseUrl: '', directToken: '',
+        }, { storage, nowMs: 1 });
+
+        const { locks } = createMockWebLocks();
+        const firstRenewGate = deferred<void>();
+        let renewAttempt = 0;
+        const hotSwapped: string[] = [];
+        const mock = createS7RemoteTransport(async (method, path) => {
+          if (method === 'GET' && path === REMOTE_SESSION_PATH) {
+            return {
+              status: 200,
+              body: {
+                ok: true, host_id: 'host-s7', device_id: 'dev-s7', role: 'owner',
+                allowed_projects: null, key_epoch: 1, host_key_epoch: 1,
+                access_revision: 1, ticket_renewal_enabled: true,
+              } satisfies RemoteSessionInfoResponse,
+            };
+          }
+          if (method === 'POST' && path === REMOTE_TICKET_RENEW_PATH) {
+            renewAttempt += 1;
+            if (renewAttempt === 1) {
+              await firstRenewGate.promise;
+              return {
+                status: 200,
+                body: {
+                  ok: true, relay_ticket: staleTicket, host_id: 'host-s7', device_id: 'dev-s7', role: 'owner',
+                  allowed_projects: null, key_epoch: 1, access_revision: 1, expires_at: nowSec + 60, issued_ttl_sec: 60,
+                } satisfies RemoteTicketRenewResponse,
+              };
+            }
+            return {
+              status: 200,
+              body: {
+                ok: true, relay_ticket: freshTicket, host_id: 'host-s7', device_id: 'dev-s7', role: 'viewer',
+                allowed_projects: null, key_epoch: 1, access_revision: 2, expires_at: nowSec + 600, issued_ttl_sec: 600,
+              } satisfies RemoteTicketRenewResponse,
+            };
+          }
+          if (method === 'GET' && path === '/api/v1/mobile/feed') {
+            return {
+              status: 200,
+              body: {
+                schema: MOBILE_FEED_SCHEMA, host_id: 'host-s7', project_id: 'default', dispatch_state: 'idle',
+                inbox_revision: 1, pending_approvals: [], active_tasks: [], latest_cursor: '1',
+              } satisfies MobileFeedSnapshot,
+            };
+          }
+          return { status: 404, body: {} };
+        });
+        mock.transport.updateRelayTicket = (nextTicket) => { hotSwapped.push(nextTicket); return true; };
+
+        const env = createS7MiniEnv(storage, '#/feed');
+        try {
+          await env.render({ leaderLocks: locks, transportFactory: () => mock.transport });
+          vi.useFakeTimers();
+          await React.act(async () => {
+            mock.emitStatus(ONLINE);
+            await Promise.resolve();
+            await Promise.resolve();
+          });
+          await React.act(async () => {
+            await vi.advanceTimersByTimeAsync(50);
+          });
+          expect(renewAttempt).toBe(1);
+
+          // Non-terminal access_updated arrives while renew #1 is in flight!
+          await React.act(async () => {
+            mock.emitEvent({
+              schema: RPC_SCHEMA, kind: 'event', cursor_id: 'c2', event_type: 'access_updated', state_revision: '2',
+              payload: { role: 'viewer', allowed_projects: null, access_revision: 2, host_key_epoch: 1 } satisfies AccessUpdatedEventPayload,
+            });
+            await Promise.resolve();
+            firstRenewGate.resolve();
+            await vi.advanceTimersByTimeAsync(50);
+          });
+          // Stale renew #1 MUST be discarded (NOT hot-swapped, NOT persisted!)
+          expect(hotSwapped).toEqual([]);
+          expect(loadHostProfileBook(storage).hosts[0]!.profile.relayTicket).toBe(ticket0);
+
+          // Advance past retry delay (>= 5s) -> scheduler MUST STILL BE ALIVE and fire renew #2 on same socket!
+          await React.act(async () => {
+            await vi.advanceTimersByTimeAsync(8_000);
+          });
+          expect(renewAttempt).toBeGreaterThanOrEqual(2);
+          expect(hotSwapped).toEqual([freshTicket]);
+          expect(loadHostProfileBook(storage).hosts[0]!.profile.relayTicket).toBe(freshTicket);
+        } finally {
+          vi.useRealTimers();
+          await env.dispose();
+        }
+      });
+
+      it('R1-04: approval 403 releases submitting state so after role restore + refresh the same approval succeeds at same revision', async () => {
+        const { storage } = await seedS7Storage();
+        const { locks } = createMockWebLocks();
+        let role: 'owner' | 'viewer' = 'owner';
+        let firstIntentReturns403 = true;
+        const mock = createS7RemoteTransport(async (method, path) => {
+          if (method === 'GET' && path === REMOTE_SESSION_PATH) {
+            return {
+              status: 200,
+              body: {
+                ok: true, host_id: 'host-s7', device_id: 'dev-s7', role,
+                allowed_projects: null, key_epoch: 1, host_key_epoch: 1,
+                access_revision: role === 'viewer' ? 2 : 3, ticket_renewal_enabled: false,
+              } satisfies RemoteSessionInfoResponse,
+            };
+          }
+          if (method === 'GET' && path === '/api/v1/mobile/feed') {
+            return {
+              status: 200,
+              body: {
+                schema: MOBILE_FEED_SCHEMA, host_id: 'host-s7', project_id: 'default', dispatch_state: 'idle',
+                inbox_revision: 5,
+                pending_approvals: [makeItem({ id: 'help-403', title: '待重试审批', expected_revision: 5 })],
+                active_tasks: [], latest_cursor: '5',
+              } satisfies MobileFeedSnapshot,
+            };
+          }
+          if (method === 'POST' && path === '/api/v1/intents') {
+            if (firstIntentReturns403) {
+              firstIntentReturns403 = false;
+              role = 'viewer';
+              return { status: 403, body: { error: 'role_forbidden_write' } };
+            }
+            return { status: 200, body: { ok: true, inbox_revision: 6 } };
+          }
+          return { status: 404, body: {} };
+        });
+
+        const env = createS7MiniEnv(storage, '#/approvals');
+        try {
+          await env.render({ leaderLocks: locks, transportFactory: () => mock.transport });
+          await React.act(async () => { mock.emitStatus(ONLINE); await flushMicrotasks(); });
+          expect(String(env.container.textContent)).toContain('待重试审批');
+
+          // Click approve -> returns 403 -> triggers fence & session reconcile (viewer)
+          await React.act(async () => { env.clickButton('批准'); await flushMicrotasks(); });
+          expect(mock.calls.filter((c) => c.path === '/api/v1/intents')).toHaveLength(1);
+          expect(String(env.container.textContent)).toContain('访客只读 (viewer)');
+
+          // Restore role to owner via access_updated -> same inbox_revision=5 -> button MUST NOT be stuck in submitting!
+          role = 'owner';
+          await React.act(async () => {
+            mock.emitEvent({
+              schema: RPC_SCHEMA, kind: 'event', cursor_id: 'c4', event_type: 'access_updated', state_revision: '4',
+              payload: { role: 'owner', allowed_projects: null, access_revision: 4, host_key_epoch: 1 } satisfies AccessUpdatedEventPayload,
+            });
+            await flushMicrotasks();
+          });
+          expect((env.findButtons('批准')[0]?.hasAttribute as (k: string) => boolean)('disabled')).toBe(false);
+          await React.act(async () => { env.clickButton('批准'); await flushMicrotasks(); });
+          expect(mock.calls.filter((c) => c.path === '/api/v1/intents')).toHaveLength(2);
+          expect(String(env.container.textContent)).toContain('已提交：批准');
+        } finally {
+          await env.dispose();
+        }
+      });
+
+      it('R1-05: fresh-state import at 20-host capacity preserves unresolved predecessor or returns host_book_capacity_full without evicting it', async () => {
+        const storage = createS7MemoryStorage();
+        const clientKeys = await generateX25519KeyPair();
+        const oldTargetHostKeys = await generateX25519KeyPair();
+        const freshTargetHostKeys = await generateX25519KeyPair();
+        const ticket = await mintRelayTicket(S7_SECRET, {
+          hostId: 'pc-target', deviceId: 'dev-1', role: 'owner', ttlSec: 3600, keyEpoch: 1,
+        });
+
+        // Case A: 20 hosts where the OLDEST entry (nowMs=1) is the unresolved predecessor for pc-target
+        let book = loadHostProfileBook(storage);
+        book = upsertHostProfile(book, {
+          mode: 'relay_e2ee', hostId: 'pc-target', deviceId: 'dev-1', keyEpoch: 1,
+          relayWsUrl: 'wss://relay.example/ws', relayTicket: ticket, hostPublicKey: oldTargetHostKeys.publicKey,
+          clientPrivateKeyPkcs8: clientKeys.privateKeyPkcs8, clientPublicKey: clientKeys.publicKey,
+          directBaseUrl: '', directToken: '',
+        }, { storage, nowMs: 1 });
+        const oldestPredId = book.activeId!;
+        for (let i = 1; i < MAX_SAVED_HOSTS; i += 1) {
+          book = upsertHostProfile(book, {
+            mode: 'relay_e2ee', hostId: `other-${i}`, deviceId: 'dev-1', keyEpoch: 1,
+            relayWsUrl: 'wss://relay.example/ws', relayTicket: ticket, hostPublicKey: `pk-other-${i}`,
+            clientPrivateKeyPkcs8: clientKeys.privateKeyPkcs8, clientPublicKey: clientKeys.publicKey,
+            directBaseUrl: '', directToken: '',
+          }, { storage, nowMs: 10 + i });
+        }
+        expect(loadHostProfileBook(storage).hosts).toHaveLength(MAX_SAVED_HOSTS);
+
+        const resA = await importPairingBundleWithContinuity({
+          bundle: {
+            schema: PAIRING_BUNDLE_SCHEMA, v: 1, mode: 'relay_e2ee',
+            host_id: 'pc-target', device_id: 'dev-1', key_epoch: 1,
+            relay_ws_url: 'wss://relay.example/ws', host_pubkey: freshTargetHostKeys.publicKey,
+            relay_ticket: ticket,
+          },
+          deviceKeys: clientKeys,
+          storage,
+          nowMs: 1000,
+        });
+        expect(resA.ok).toBe(true);
+        if (resA.ok) {
+          expect(resA.mode).toBe('fresh_recovery_pending_retirement');
+          expect(resA.book.hosts).toHaveLength(MAX_SAVED_HOSTS);
+          // Unresolved predecessor MUST be preserved (an unrelated oldest other-1 was evicted instead)!
+          expect(resA.book.hosts.some((h) => h.id === oldestPredId)).toBe(true);
+          expect(resA.book.hosts.some((h) => h.profile.hostId === 'other-1')).toBe(false);
+        }
+
+        // Case B: ALL 20 entries are unresolved predecessors for pc-full -> returns host_book_capacity_full without evicting any!
+        const storageFull = createS7MemoryStorage();
+        let fullBook = loadHostProfileBook(storageFull);
+        for (let i = 0; i < MAX_SAVED_HOSTS; i += 1) {
+          fullBook = upsertHostProfile(fullBook, {
+            mode: 'relay_e2ee', hostId: 'pc-full', deviceId: 'dev-1', keyEpoch: 1,
+            relayWsUrl: 'wss://relay.example/ws', relayTicket: ticket, hostPublicKey: `pk-full-${i}`,
+            clientPrivateKeyPkcs8: clientKeys.privateKeyPkcs8, clientPublicKey: clientKeys.publicKey,
+            directBaseUrl: '', directToken: '',
+          }, { storage: storageFull, nowMs: i + 1 });
+        }
+        const beforeIds = loadHostProfileBook(storageFull).hosts.map((h) => h.id);
+        const resB = await importPairingBundleWithContinuity({
+          bundle: {
+            schema: PAIRING_BUNDLE_SCHEMA, v: 1, mode: 'relay_e2ee',
+            host_id: 'pc-full', device_id: 'dev-1', key_epoch: 1,
+            relay_ws_url: 'wss://relay.example/ws', host_pubkey: freshTargetHostKeys.publicKey,
+            relay_ticket: ticket,
+          },
+          deviceKeys: clientKeys,
+          storage: storageFull,
+          nowMs: 2000,
+        });
+        expect(resB.ok).toBe(false);
+        if (!resB.ok) {
+          expect(resB.error).toBe('host_book_capacity_full');
+          expect(resB.unresolvedPredecessors).toHaveLength(MAX_SAVED_HOSTS);
+        }
+        expect(loadHostProfileBook(storageFull).hosts.map((h) => h.id)).toEqual(beforeIds);
+      });
+
+      it('R1-06: standby tab removing WebPush-owned host opens ZERO temporary transports (transportFactory calls === 0)', async () => {
+        const { storage, profile } = await seedS7Storage();
+        const entryId = deriveHostEntryId(profile);
+        saveWebPushOwner({
+          entryId, hostId: profile.hostId, deviceId: profile.deviceId,
+          clientPublicKey: profile.clientPublicKey!, keyEpoch: 1,
+          applicationServerKey: toBase64Url(new Uint8Array(65).fill(4)),
+          endpoint: 'https://push.example/sub-standby',
+        }, storage);
+        let unsubscribedLocal = 0;
+        const fakeSub: PushSubscriptionLike = {
+          endpoint: 'https://push.example/sub-standby',
+          unsubscribe: async () => { unsubscribedLocal += 1; return true; },
+        };
+        const fakeReg: PushRegistrationLike = {
+          pushManager: {
+            getSubscription: async () => fakeSub,
+            subscribe: async () => fakeSub,
+          },
+        };
+        const { locks } = createMockWebLocks();
+        let tabACalls = 0;
+        let tabBCalls = 0;
+        const envB = createS7MiniEnv(storage, '#/connect', true);
+        const envA = createS7MiniEnv(storage, '#/feed', false);
+        try {
+          await envA.render({
+            leaderLocks: locks,
+            transportFactory: () => {
+              tabACalls += 1;
+              return createS7RemoteTransport(async () => ({ status: 404, body: {} })).transport;
+            },
+          });
+          await envB.render({
+            leaderLocks: locks,
+            pushRegistration: fakeReg,
+            transportFactory: () => {
+              tabBCalls += 1;
+              return createS7RemoteTransport(async () => ({ status: 404, body: {} })).transport;
+            },
+          });
+          expect(tabACalls).toBe(1);
+          expect(tabBCalls).toBe(0);
+
+          // Standby Tab B removes the WebPush-owned host -> MUST open ZERO temporary transports!
+          await React.act(async () => { envB.clickButton('移除'); await flushMicrotasks(10); });
+          expect(tabBCalls).toBe(0);
+          expect(unsubscribedLocal).toBe(1);
+          expect(readWebPushOwner(storage)).toBeNull();
+        } finally {
+          await envA.dispose();
+          await envB.dispose();
+        }
+      });
+
+      it('R1-07/SUP-01: lockless_single_tab_only verifies authoritative GET /api/v1/remote/session before EVERY write path (approval, VoiceBar intake/transcribe, WebPush)', async () => {
+        const { storage } = await seedS7Storage();
+        let preWriteRole: 'owner' | 'viewer' = 'owner';
+        let sessionCheckCount = 0;
+        const mock = createS7RemoteTransport(async (method, path) => {
+          if (method === 'GET' && path === REMOTE_SESSION_PATH) {
+            sessionCheckCount += 1;
+            return {
+              status: 200,
+              body: {
+                ok: true, host_id: 'host-s7', device_id: 'dev-s7', role: preWriteRole,
+                allowed_projects: null, key_epoch: 1, host_key_epoch: 1,
+                access_revision: sessionCheckCount, ticket_renewal_enabled: false,
+              } satisfies RemoteSessionInfoResponse,
+            };
+          }
+          if (method === 'GET' && path === '/api/v1/mobile/feed') {
+            return {
+              status: 200,
+              body: {
+                schema: MOBILE_FEED_SCHEMA, host_id: 'host-s7', project_id: 'default', dispatch_state: 'idle',
+                inbox_revision: 1, pending_approvals: [makeItem({ id: 'h-lockless', title: 'Lockless Item', expected_revision: 1 })],
+                active_tasks: [], latest_cursor: '1',
+              } satisfies MobileFeedSnapshot,
+            };
+          }
+          if (method === 'GET' && path === WEBPUSH_VAPID_KEY_PATH) {
+            return { status: 200, body: { enabled: true, public_key: toBase64Url(new Uint8Array(65).fill(5)) } };
+          }
+          return { status: 200, body: { ok: true, transcript: 'should_not_run' } };
+        });
+        const fakeSub: PushSubscriptionLike = {
+          endpoint: 'https://push.example/lockless',
+          toJSON: () => ({ endpoint: 'https://push.example/lockless', keys: { p256dh: 'k1', auth: 'a1' } }),
+          unsubscribe: async () => true,
+        };
+        const fakeReg: PushRegistrationLike = {
+          pushManager: { getSubscription: async () => null, subscribe: async () => fakeSub },
+        };
+
+        // Test 1: Approval blocked when pre-write /remote/session reports viewer
+        const env1 = createS7MiniEnv(storage, '#/approvals');
+        try {
+          await env1.render({ leaderLocks: null, pushRegistration: fakeReg, transportFactory: () => mock.transport });
+          await React.act(async () => { mock.emitStatus(ONLINE); await flushMicrotasks(); });
+          const checksBeforeApprove = sessionCheckCount;
+          preWriteRole = 'viewer';
+          await React.act(async () => { env1.clickButton('批准'); await flushMicrotasks(); });
+          expect(sessionCheckCount).toBeGreaterThan(checksBeforeApprove);
+          expect(mock.calls.filter((c) => c.path === '/api/v1/intents')).toHaveLength(0);
+        } finally {
+          await env1.dispose();
+        }
+
+        // Test 2: VoiceBar intake blocked when pre-write /remote/session reports viewer
+        const storage2 = (await seedS7Storage()).storage;
+        preWriteRole = 'owner';
+        const env2 = createS7MiniEnv(storage2, '#/feed');
+        try {
+          await env2.render({ leaderLocks: null, transportFactory: () => mock.transport });
+          await React.act(async () => { mock.emitStatus(ONLINE); await flushMicrotasks(); });
+          const voiceInput = findInputs(env2.container, '输入法语音口述或输入指令…')[0]!;
+          await React.act(async () => { setMiniInput(voiceInput, '部署生产'); await flushMicrotasks(); });
+          const checksBeforeVoice = sessionCheckCount;
+          preWriteRole = 'viewer';
+          await React.act(async () => { env2.clickButton('派活'); await flushMicrotasks(); });
+          expect(sessionCheckCount).toBeGreaterThan(checksBeforeVoice);
+          expect(mock.calls.filter((c) => c.path === '/api/v1/voice/intake')).toHaveLength(0);
+        } finally {
+          await env2.dispose();
+        }
+
+        // Test 3: VoiceBar transcribe blocked when pre-write /remote/session reports viewer
+        const storage3 = (await seedS7Storage()).storage;
+        preWriteRole = 'owner';
+        const prevNav = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+        const prevRec = Object.getOwnPropertyDescriptor(globalThis, 'MediaRecorder');
+        const fakeNav = Object.create((globalThis as { navigator?: unknown }).navigator ?? {}) as Record<string, unknown>;
+        fakeNav.mediaDevices = { getUserMedia: async () => ({ getTracks: () => [{ stop: () => undefined }] }) };
+        class FakeRec {
+          ondataavailable: ((ev: { data: Blob }) => void) | null = null;
+          onstop: (() => void) | null = null;
+          start() {}
+          stop() {
+            this.ondataavailable?.({ data: new Blob([new Uint8Array([1, 2, 3])], { type: 'audio/webm' }) });
+            this.onstop?.();
+          }
+        }
+        Object.defineProperty(globalThis, 'navigator', { value: fakeNav, configurable: true, writable: true });
+        Object.defineProperty(globalThis, 'MediaRecorder', { value: FakeRec, configurable: true, writable: true });
+        const env3 = createS7MiniEnv(storage3, '#/feed');
+        try {
+          await env3.render({ leaderLocks: null, transportFactory: () => mock.transport });
+          await React.act(async () => { mock.emitStatus(ONLINE); await flushMicrotasks(); });
+          await React.act(async () => { env3.clickButton('录音'); await flushMicrotasks(); });
+          const checksBeforeStt = sessionCheckCount;
+          preWriteRole = 'viewer';
+          await React.act(async () => { env3.clickButton('停止'); await flushMicrotasks(); });
+          expect(sessionCheckCount).toBeGreaterThan(checksBeforeStt);
+          expect(mock.calls.filter((c) => c.path === '/api/v1/voice/transcribe')).toHaveLength(0);
+        } finally {
+          await env3.dispose();
+          if (prevNav) Object.defineProperty(globalThis, 'navigator', prevNav);
+          if (prevRec) Object.defineProperty(globalThis, 'MediaRecorder', prevRec);
+        }
+
+        // Test 4: WebPush toggle blocked when pre-write /remote/session reports viewer
+        const storage4 = (await seedS7Storage()).storage;
+        preWriteRole = 'owner';
+        const env4 = createS7MiniEnv(storage4, '#/connect');
+        try {
+          await env4.render({ leaderLocks: null, pushRegistration: fakeReg, transportFactory: () => mock.transport });
+          await React.act(async () => { mock.emitStatus(ONLINE); await flushMicrotasks(); });
+          const checksBeforePush = sessionCheckCount;
+          preWriteRole = 'viewer';
+          await React.act(async () => { env4.clickButton('开启 WebPush 通知'); await flushMicrotasks(); });
+          expect(sessionCheckCount).toBeGreaterThan(checksBeforePush);
+          expect(mock.calls.filter((c) => c.path === WEBPUSH_SUBSCRIBE_PATH)).toHaveLength(0);
+        } finally {
+          await env4.dispose();
+        }
+      });
+
+      it('SUP-02: CAS rejection of late RemoteTicketRenewResponse with stale access_revision does NOT rewind role, allowedProjects, or ticket', async () => {
+        const storage = createS7MemoryStorage();
+        const clientKeys = await generateX25519KeyPair();
+        const hostKeys = await generateX25519KeyPair();
+        storage.setItem(DEVICE_KEYPAIR_STORAGE_KEY, JSON.stringify(clientKeys));
+        const nowSec = Math.floor(Date.now() / 1000);
+        const ticket0 = await mintRelayTicket(S7_SECRET, {
+          hostId: 'host-s7', deviceId: 'dev-s7', role: 'viewer', ttlSec: 60, nowSec: nowSec - 35, keyEpoch: 1,
+        });
+        const staleOwnerTicket = await mintRelayTicket(S7_SECRET, {
+          hostId: 'host-s7', deviceId: 'dev-s7', role: 'owner', ttlSec: 3600, nowSec, keyEpoch: 1,
+        });
+        upsertHostProfile(loadHostProfileBook(storage), {
+          mode: 'relay_e2ee', hostId: 'host-s7', deviceId: 'dev-s7', keyEpoch: 1, hostKeyEpoch: 1,
+          role: 'viewer', allowedProjects: ['proj-b'], accessRevision: 5,
+          relayWsUrl: 'wss://relay.example/ws', relayTicket: ticket0, hostPublicKey: hostKeys.publicKey,
+          clientPrivateKeyPkcs8: clientKeys.privateKeyPkcs8, clientPublicKey: clientKeys.publicKey,
+          directBaseUrl: '', directToken: '',
+        }, { storage, nowMs: 1 });
+
+        const { locks } = createMockWebLocks();
+        const hotSwapped: string[] = [];
+        const mock = createS7RemoteTransport(async (method, path) => {
+          if (method === 'GET' && path === REMOTE_SESSION_PATH) {
+            return {
+              status: 200,
+              body: {
+                ok: true, host_id: 'host-s7', device_id: 'dev-s7', role: 'viewer',
+                allowed_projects: ['proj-b'], key_epoch: 1, host_key_epoch: 1,
+                access_revision: 5, ticket_renewal_enabled: true,
+              } satisfies RemoteSessionInfoResponse,
+            };
+          }
+          if (method === 'GET' && path === '/api/v1/projects') {
+            return {
+              status: 200,
+              body: { ok: true, schema: 'synodx-projects-list/2', data: { active_project_id: 'proj-b', projects: [{ project_id: 'proj-b' }] } },
+            };
+          }
+          if (method === 'POST' && path === REMOTE_TICKET_RENEW_PATH) {
+            // Late/stale renewal response claiming owner + unrestricted at OLD access_revision=2!
+            return {
+              status: 200,
+              body: {
+                ok: true, relay_ticket: staleOwnerTicket, host_id: 'host-s7', device_id: 'dev-s7',
+                role: 'owner', allowed_projects: null, key_epoch: 1, access_revision: 2,
+                expires_at: nowSec + 3600, issued_ttl_sec: 3600,
+              } satisfies RemoteTicketRenewResponse,
+            };
+          }
+          if (method === 'GET' && path === '/api/v1/mobile/feed') {
+            return {
+              status: 200,
+              body: {
+                schema: MOBILE_FEED_SCHEMA, host_id: 'host-s7', project_id: 'proj-b', dispatch_state: 'idle',
+                inbox_revision: 1, pending_approvals: [], active_tasks: [], latest_cursor: '1',
+              } satisfies MobileFeedSnapshot,
+            };
+          }
+          return { status: 404, body: {} };
+        });
+        mock.transport.updateRelayTicket = (t) => { hotSwapped.push(t); return true; };
+
+        const env = createS7MiniEnv(storage, '#/feed');
+        try {
+          await env.render({ leaderLocks: locks, transportFactory: () => mock.transport });
+          await React.act(async () => { mock.emitStatus(ONLINE); await flushMicrotasks(10); });
+          expect(mock.calls.some((c) => c.path === REMOTE_TICKET_RENEW_PATH)).toBe(true);
+          // CAS rejected stale access_revision=2 (< 5): MUST NOT rewind role, allowedProjects, or ticket!
+          expect(hotSwapped).toEqual([]);
+          expect(loadHostProfileBook(storage).hosts[0]!.profile.relayTicket).toBe(ticket0);
+          expect(loadHostProfileBook(storage).hosts[0]!.profile.accessRevision).toBe(5);
+          expect(String(env.container.textContent)).toContain('访客只读 (viewer)');
+          expect(findFirstAttr(env.container, 'data-session-role')).toBe('viewer');
+        } finally {
+          await env.dispose();
+        }
+      });
     });
   });
 });
