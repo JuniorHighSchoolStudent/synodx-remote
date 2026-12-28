@@ -29,11 +29,29 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 RELAY_CLI = REPO_ROOT / "packages" / "relay" / "dist" / "cli.js"
 BRIDGE_CLI = REPO_ROOT / "packages" / "bridge" / "dist" / "cli.js"
 PWA_INDEX = REPO_ROOT / "packages" / "pwa" / "dist" / "index.html"
+PWA_SW = REPO_ROOT / "packages" / "pwa" / "dist" / "sw.js"
 HOST_SECRET = "e2e-mobile-host-secret-min-16"
 TICKET_SECRET = "e2e-mobile-ticket-secret-min-16"
 MOBILE_FEED_SCHEMA = "synodx-mobile-feed/1"
 DEVICE_KEYPAIR_STORAGE_KEY = "synodx_remote_device_keypair_v1"
 EXPECTED_CLIP_BYTES = bytes([1, 2, 3, 4, 5, 6])
+
+# REV-003 / SUP-003: all seven documented sensitive route families. Each entry
+# pairs the SW no-store path token with one concrete path under that family.
+SENSITIVE_ROUTE_FAMILIES = (
+    ("/api/", "/api/v1/mobile/feed"),
+    ("/ws", "/ws"),
+    ("/synodx-relay/", "/synodx-relay/health"),
+    ("/metrics", "/metrics"),
+    ("/health", "/health"),
+    ("/egress/", "/egress/wecom"),
+    ("/callback/", "/callback/wecom"),
+)
+
+# R3A-REV-001: real same-origin HTTP-cache probe paths.
+CACHE_PROBE_ORDINARY_PATH = "/ordinary-cacheable"
+CACHE_PROBE_SENSITIVE_PATH_SET = frozenset(path for _, path in SENSITIVE_ROUTE_FAMILIES)
+CACHE_PROBE_HTML = b"<!doctype html><html><body>cache-probe</body></html>"
 
 # Win32 job-object constants (S5-WP2-R2-REV-004).
 JOB_OBJECT_BASIC_PROCESS_ID_LIST = 3
@@ -169,6 +187,34 @@ class CoreState:
         self.conflict_delivered = False
         self.resolved = False
         self.calls: list[dict[str, Any]] = []
+        self.seeded_approvals: list[tuple[str, str]] = []
+        # Offline-write-freeze held-refresh gate (AC-S6-02c): while armed,
+        # every /api/v1/mobile/feed request blocks until released or timeout.
+        self.feed_hold_armed = False
+        self.feed_hold_entered = threading.Event()
+        self.feed_release_event = threading.Event()
+
+    def seed_open_approval(self, approval_id: str, title: str) -> None:
+        with self.lock:
+            if not any(existing_id == approval_id for existing_id, _ in self.seeded_approvals):
+                self.seeded_approvals.append((approval_id, title))
+
+    def arm_feed_hold(self) -> None:
+        with self.lock:
+            self.feed_hold_armed = True
+            self.feed_hold_entered.clear()
+            self.feed_release_event.clear()
+
+    def wait_feed_hold_entered(self, timeout: float = 15.0) -> bool:
+        if not self.feed_hold_entered.wait(timeout):
+            raise TimeoutError("feed_hold_not_entered")
+        return True
+
+    def release_held_feed(self) -> None:
+        # Disarm before releasing so subsequent feed requests pass straight through.
+        with self.lock:
+            self.feed_hold_armed = False
+        self.feed_release_event.set()
 
     def record(self, method: str, path: str, body: dict[str, Any], status: int) -> None:
         with self.lock:
@@ -216,8 +262,14 @@ def make_handler(state: CoreState) -> type[BaseHTTPRequestHandler]:
             path = self.path.split("?", 1)[0]
             if path == "/api/v1/mobile/feed":
                 with state.lock:
+                    hold_feed = state.feed_hold_armed
+                if hold_feed:
+                    state.feed_hold_entered.set()
+                    state.feed_release_event.wait(timeout=15.0)
+                with state.lock:
                     rev = state.inbox_revision
                     resolved = state.resolved
+                    seeded_approvals = list(state.seeded_approvals)
                 approvals = [] if resolved else [{
                     "id": state.approval_id,
                     "kind": "help_request",
@@ -226,6 +278,15 @@ def make_handler(state: CoreState) -> type[BaseHTTPRequestHandler]:
                     "status": "open",
                     "expected_revision": rev,
                 }]
+                for seeded_id, seeded_title in seeded_approvals:
+                    approvals.append({
+                        "id": seeded_id,
+                        "kind": "help_request",
+                        "title": seeded_title,
+                        "summary": "请确认本次操作",
+                        "status": "open",
+                        "expected_revision": rev,
+                    })
                 payload = {
                     "schema": MOBILE_FEED_SCHEMA,
                     "host_id": state.host_id,
@@ -295,6 +356,65 @@ def start_core(state: CoreState) -> ThreadingHTTPServer:
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     return server
+
+
+class CacheProbeState:
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.hits: dict[str, int] = {}
+
+    def record_hit(self, path: str) -> int:
+        with self.lock:
+            hit = self.hits.get(path, 0) + 1
+            self.hits[path] = hit
+            return hit
+
+    def snapshot(self) -> dict[str, int]:
+        with self.lock:
+            return dict(self.hits)
+
+
+def make_cache_probe_handler(state: CacheProbeState,
+                             sw_path: Path) -> type[BaseHTTPRequestHandler]:
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, fmt: str, *args: Any) -> None:
+            return
+
+        def _send(self, status: int, body: bytes, content_type: str,
+                  cache_control: str) -> None:
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Cache-Control", cache_control)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self) -> None:
+            path = self.path.split("?", 1)[0]
+            if path == "/sw.js":
+                try:
+                    body = sw_path.read_bytes()
+                except OSError:
+                    self._send(404, b'{"error":"not_found"}',
+                               "application/json", "no-store")
+                    return
+                self._send(200, body, "application/javascript; charset=utf-8", "no-store")
+                return
+            if path == "/cache-probe.html":
+                self._send(200, CACHE_PROBE_HTML, "text/html; charset=utf-8", "no-store")
+                return
+            if path == CACHE_PROBE_ORDINARY_PATH or path in CACHE_PROBE_SENSITIVE_PATH_SET:
+                hit = state.record_hit(path)
+                body = json.dumps(
+                    {"ok": True, "path": path, "hit": hit}).encode("utf-8")
+                self._send(200, body, "application/json", "public, max-age=3600")
+                return
+            self._send(404, b'{"error":"not_found"}', "application/json", "no-store")
+
+    return Handler
 
 
 # --- Exact 64-bit-safe Win32 job-object structures ---------------------------
@@ -1155,9 +1275,17 @@ def main() -> None:
     tmp_dir = Path(tempfile.mkdtemp(prefix="synodx-playwright-mobile-"))
     servers: list[ThreadingHTTPServer] = []
     processes: list[ManagedProcess] = []
+    cores: list[CoreState] = []
     browser = None
     context = None
     cleanup_errors: list[str] = []
+
+    def release_all_feed_holds() -> None:
+        for core in cores:
+            try:
+                core.release_held_feed()
+            except Exception as exc:  # noqa: BLE001
+                cleanup_errors.append(f"core_feed_release_failed:{exc}")
 
     def cleanup_browser() -> None:
         nonlocal browser, context
@@ -1175,6 +1303,8 @@ def main() -> None:
             browser = None
 
     def cleanup() -> None:
+        # Never let a held feed request deadlock HTTP server shutdown on failure.
+        release_all_feed_holds()
         cleanup_browser()
         for managed in reversed(processes):
             try:
@@ -1200,6 +1330,7 @@ def main() -> None:
     try:
         core_a = CoreState("host-a", "proj-alpha", "help:101", "Deploy approval alpha", cas_conflict=True)
         core_b = CoreState("host-b", "proj-beta", "help:201", "Beta release check", cas_conflict=False)
+        cores.extend([core_a, core_b])
         server_a = start_core(core_a)
         servers.append(server_a)
         server_b = start_core(core_b)
@@ -1415,8 +1546,748 @@ def main() -> None:
                 ),
                 15000, "voice_intake_not_recorded",
             )
+
+            # Step 6A: real Chromium offline write-freeze + held post-reconnect feed (AC-S6-02c).
+            core_a.seed_open_approval("help-alpha-offline", "Offline freeze check alpha")
+            page_b.get_by_role("button", name="进度", exact=True).click()
+            page_b.get_by_role("button", name="刷新", exact=True).click()
+            page_b.get_by_role("button", name="审批", exact=False).first.click()
+            page_b.get_by_text("Offline freeze check alpha", exact=True).wait_for(
+                state="visible", timeout=15000)
+            wait_until(
+                lambda: page_b.locator(".app-shell").get_attribute("data-write-frozen") == "false",
+                15000, "host_a_unfrozen_before_offline",
+            )
+            approve_button = page_b.get_by_role("button", name="批准", exact=True).first
+            reject_button = page_b.get_by_role("button", name="打回", exact=True).first
+            record_button = page_b.get_by_role("button", name="录音", exact=True).first
+            dispatch_button = page_b.get_by_role("button", name="派活", exact=True).first
+            voice_input = page_b.locator("input[placeholder='输入法语音口述或输入指令…']")
+            freeze_banner = page_b.locator('[role="status"].freeze-banner')
+            offline_draft = "offline freeze draft"
+
+            def all_five_controls_enabled() -> bool:
+                return (
+                    not approve_button.is_disabled()
+                    and not reject_button.is_disabled()
+                    and not record_button.is_disabled()
+                    and not voice_input.is_disabled()
+                    and not dispatch_button.is_disabled()
+                )
+
+            wait_until(
+                lambda: not approve_button.is_disabled() and not reject_button.is_disabled()
+                and not record_button.is_disabled() and not voice_input.is_disabled(),
+                10000, "host_a_controls_not_enabled_before_offline",
+            )
+            # REV-007: freeze must preserve a non-empty draft and must freeze
+            # the dispatch button even though the draft is non-empty.
+            voice_input.fill(offline_draft)
+            wait_until(all_five_controls_enabled, 10000,
+                       "host_a_all_five_controls_not_enabled_before_offline")
+            assert_true(all_five_controls_enabled(),
+                        "host_a_all_five_controls_not_enabled_before_offline")
+            assert_true(not dispatch_button.is_disabled(),
+                        "host_a_dispatch_not_enabled_with_draft_before_offline")
+            assert_true(voice_input.input_value() == offline_draft,
+                        "offline_draft_not_applied_before_offline")
+            voice_intake_count_before_offline = len(
+                core_a.find_calls("/api/v1/voice/intake"))
+
+            def assert_write_freeze_active(label: str, require_readonly_text: bool) -> None:
+                assert_true(
+                    page_b.locator(".app-shell").get_attribute("data-write-frozen") == "true",
+                    f"{label}_write_frozen_attr_not_true")
+                assert_true(
+                    page_b.locator(".app-shell").get_attribute("data-feed-stale") == "true",
+                    f"{label}_feed_stale_attr_not_true")
+                assert_true(freeze_banner.is_visible(), f"{label}_freeze_banner_not_visible")
+                banner_text = freeze_banner.inner_text().strip()
+                assert_true(len(banner_text) > 0, f"{label}_freeze_banner_text_empty")
+                reason = freeze_banner.get_attribute("data-freeze-reason")
+                assert_true(isinstance(reason, str) and reason not in ("", "ready"),
+                            f"{label}_freeze_banner_reason_invalid:{reason}")
+                if require_readonly_text:
+                    assert_true(
+                        "只读" in banner_text or "冻结" in banner_text or "禁止审批与派活" in banner_text,
+                        f"{label}_freeze_banner_missing_readonly_notice:{banner_text}")
+                for control_name, control in (
+                    ("approve", approve_button),
+                    ("reject", reject_button),
+                    ("record", record_button),
+                    ("dispatch", dispatch_button),
+                ):
+                    assert_true(control.is_disabled(),
+                                f"{label}_control_not_disabled:{control_name}")
+                assert_true(voice_input.is_disabled(), f"{label}_voice_input_not_disabled")
+                assert_true(
+                    page_b.locator(".voice-dock").get_attribute("data-frozen") == "true",
+                    f"{label}_voice_dock_not_frozen")
+
+            context.set_offline(True)
+            page_b.locator('.app-shell[data-write-frozen="true"]').wait_for(
+                state="attached", timeout=10000)
+            wait_until(lambda: freeze_banner.is_visible(), 10000, "offline_freeze_banner_not_visible")
+            assert_true(freeze_banner.get_attribute("data-freeze-reason") == "browser_offline",
+                        "offline_freeze_reason_not_browser_offline")
+            assert_write_freeze_active("offline", require_readonly_text=True)
+            assert_true(voice_input.input_value() == offline_draft,
+                        "offline_draft_not_preserved")
+            assert_true(dispatch_button.is_disabled(),
+                        "offline_dispatch_not_disabled_with_draft")
+
+            # Arm the feed hold BEFORE going back online so the reconnect refresh is
+            # provably in flight and cannot accidentally unfreeze writes prematurely.
+            core_a.arm_feed_hold()
+            context.set_offline(False)
+            core_a.wait_feed_hold_entered(timeout=15.0)
+            page_b.wait_for_timeout(300)
+            assert_write_freeze_active("held_refresh", require_readonly_text=False)
+            assert_true(voice_input.input_value() == offline_draft,
+                        "held_refresh_draft_not_preserved")
+            assert_true(dispatch_button.is_disabled() == True,
+                        "held_refresh_dispatch_not_disabled_with_draft")
+
+            core_a.release_held_feed()
+            wait_until(
+                lambda: page_b.locator(".app-shell").get_attribute("data-write-frozen") == "false",
+                15000, "held_refresh_unfreeze_timeout",
+            )
+            wait_until(all_five_controls_enabled, 10000,
+                       "held_refresh_controls_not_reenabled")
+            assert_true(all_five_controls_enabled(),
+                        "held_refresh_controls_not_reenabled")
+            assert_true(voice_input.input_value() == offline_draft,
+                        "held_refresh_draft_not_preserved_after_unfreeze")
+            assert_true(
+                len(core_a.find_calls("/api/v1/voice/intake")) == voice_intake_count_before_offline,
+                "offline_draft_submitted_during_freeze")
+            assert_true(
+                not any(c["body"].get("raw_transcript") == offline_draft
+                        for c in core_a.find_calls("/api/v1/voice/intake")),
+                "offline_draft_submitted_during_freeze")
+            voice_input.fill("")
+            assert_true(
+                page_b.locator(".voice-dock").get_attribute("data-frozen") == "false",
+                "held_refresh_voice_dock_still_frozen")
+            wait_until(lambda: freeze_banner.count() == 0, 5000,
+                       "held_refresh_banner_still_visible")
+
+            # Step 6B: installed sw.js verification in real Chromium (AC-S6-02c).
+            def read_sw_state() -> dict[str, Any]:
+                return page_b.evaluate(
+                    """async () => {
+                        const reg = await navigator.serviceWorker.ready;
+                        const controller = navigator.serviceWorker.controller;
+                        return {
+                            activeScriptUrl: reg.active ? reg.active.scriptURL : null,
+                            scope: reg.scope,
+                            controllerScriptUrl: controller ? controller.scriptURL : null,
+                        };
+                    }"""
+                )
+
+            sw_state = read_sw_state()
+            if not sw_state.get("controllerScriptUrl"):
+                page_b.reload(wait_until="domcontentloaded")
+                wait_until(
+                    lambda: page_b.evaluate("() => !!navigator.serviceWorker.controller"),
+                    15000, "sw_controller_missing_after_reload",
+                )
+                page_b.get_by_text("proj-alpha", exact=True).first.wait_for(
+                    state="visible", timeout=15000)
+                sw_state = read_sw_state()
+            sw_script_url = sw_state.get("activeScriptUrl")
+            sw_scope = sw_state.get("scope")
+            assert_true(isinstance(sw_script_url, str) and sw_script_url.endswith("/sw.js"),
+                        f"sw_active_script_url_invalid:{sw_script_url}")
+            assert_true(sw_state.get("controllerScriptUrl") == sw_script_url,
+                        "sw_controller_script_url_mismatch")
+            expected_sw_scope = f"{relay_base}/pwa/"
+            assert_true(sw_scope == expected_sw_scope, f"sw_scope_mismatch:{sw_scope}")
+
+            assert_true(len(SENSITIVE_ROUTE_FAMILIES) == 7,
+                        "sensitive_route_families_must_have_7_entries")
+            sensitive_tokens = [token for token, _ in SENSITIVE_ROUTE_FAMILIES]
+            sensitive_paths = [path for _, path in SENSITIVE_ROUTE_FAMILIES]
+            assert_true(len(set(sensitive_paths)) == 7,
+                        "sensitive_paths_must_have_7_distinct_entries")
+            expected_tokens = {
+                "/api/", "/ws", "/synodx-relay/", "/metrics",
+                "/health", "/egress/", "/callback/",
+            }
+            expected_paths = {
+                "/api/v1/mobile/feed", "/ws", "/synodx-relay/health", "/metrics",
+                "/health", "/egress/wecom", "/callback/wecom",
+            }
+            assert_true(set(sensitive_tokens) == expected_tokens
+                        and len(sensitive_tokens) == 7,
+                        f"sw_sensitive_route_prefixes_incomplete:{sensitive_tokens}")
+            assert_true(set(sensitive_paths) == expected_paths
+                        and len(sensitive_paths) == 7,
+                        f"sw_sensitive_route_paths_incomplete:{sensitive_paths}")
+            for token, path in SENSITIVE_ROUTE_FAMILIES:
+                assert_true(token in path, f"sw_sensitive_prefix_path_mismatch:{token}:{path}")
+
+            sw_fetches = page_b.evaluate(
+                """async (paths) => {
+                    const results = [];
+                    for (const path of paths) {
+                        try {
+                            const res = await fetch(path, { cache: 'no-store' });
+                            results.push({ path, status: res.status });
+                        } catch (err) {
+                            results.push({ path, error: String(err) });
+                        }
+                    }
+                    return results;
+                }""",
+                sensitive_paths,
+            )
+            assert_true(len(sw_fetches) == len(sensitive_paths), "sw_sensitive_fetch_count_mismatch")
+            tested_fetch_paths = [result.get("path") for result in sw_fetches]
+            for path in sensitive_paths:
+                assert_true(path in tested_fetch_paths,
+                            f"sw_sensitive_path_not_tested:{path}")
+            for token, path in SENSITIVE_ROUTE_FAMILIES:
+                assert_true(
+                    any(token in tested_path for tested_path in tested_fetch_paths),
+                    f"sw_sensitive_prefix_not_tested:{token}")
+            for result in sw_fetches:
+                assert_true(isinstance(result.get("status"), int),
+                            f"sw_sensitive_fetch_failed:{result.get('path')}:{result.get('error')}")
+
+            def read_cache_storage_snapshot() -> dict[str, Any]:
+                return page_b.evaluate(
+                    """async () => {
+                        const names = await caches.keys();
+                        const urls = [];
+                        for (const name of names) {
+                            const cache = await caches.open(name);
+                            const requests = await cache.keys();
+                            for (const request of requests) urls.push(request.url);
+                        }
+                        return { names, urls };
+                    }"""
+                )
+
+            def assert_no_sensitive_cache_entries(label: str,
+                                                   snapshot: dict[str, Any]) -> None:
+                for stored_url in snapshot.get("urls") or []:
+                    for token in sensitive_tokens:
+                        assert_true(token not in stored_url,
+                                    f"{label}_sensitive_response_cached:{stored_url}")
+                        assert_true(token not in urllib.parse.unquote(stored_url),
+                                    f"{label}_sensitive_response_cached_decoded:{stored_url}")
+
+            cache_snapshot = read_cache_storage_snapshot()
+            assert_no_sensitive_cache_entries("sw", cache_snapshot)
+
+            sw_fetch = page_b.evaluate(
+                """async (url) => {
+                    const res = await fetch(url, { cache: 'no-store' });
+                    return {
+                        status: res.status,
+                        cacheControl: res.headers.get('cache-control') || '',
+                        text: await res.text(),
+                    };
+                }""",
+                sw_script_url,
+            )
+            assert_true(sw_fetch.get("status") == 200, "sw_script_fetch_failed")
+            assert_true("no-store" in (sw_fetch.get("cacheControl") or "").lower(),
+                        "sw_script_cache_control_missing_no_store")
+            sw_text = sw_fetch.get("text") or ""
+            for snippet in (
+                "cache: 'no-store'",
+                "includeUncontrolled: false",
+                "self.registration.scope",
+                "client.url.startsWith(scope)",
+                "new URL(fragment, scope).href",
+                "synodx-sw-nav/1",
+            ):
+                assert_true(snippet in sw_text, f"sw_script_missing_rule:{snippet}")
+            for token in sensitive_tokens:
+                assert_true(token in sw_text, f"sw_script_missing_sensitive_token:{token}")
+
+            # REV-002: positive control + isolated invalid-source and wrong-origin
+            # controls for synodx-sw-nav/1 using the exact canonical deep-link
+            # fragments accepted by parseDeepLinkHash in App.tsx.
+            valid_host_a_fragment = "#/hosts/host-a/projects/proj-alpha/approvals"
+            valid_host_b_fragment = "#/hosts/host-b/projects/proj-beta/approvals"
+            page_origin = page_b.evaluate("() => window.location.origin")
+            baseline_active_entry = page_b.locator(".app-shell").get_attribute(
+                "data-active-entry-id")
+            assert_true(bool(baseline_active_entry),
+                        "sw_controls_baseline_active_entry_missing")
+
+            def dispatch_synodx_sw_nav(fragment: str, *, use_controller_source: bool,
+                                       origin: str) -> None:
+                page_b.evaluate(
+                    """({ fragment, useControllerSource, origin }) => {
+                        const controller = navigator.serviceWorker.controller;
+                        if (!controller) throw new Error('sw_controller_missing');
+                        navigator.serviceWorker.dispatchEvent(new MessageEvent('message', {
+                            data: {
+                                schema: 'synodx-sw-nav/1',
+                                type: 'synodx_navigate',
+                                fragment,
+                            },
+                            origin,
+                            source: useControllerSource ? controller : null,
+                        }));
+                    }""",
+                    {
+                        "fragment": fragment,
+                        "useControllerSource": use_controller_source,
+                        "origin": origin,
+                    },
+                )
+
+            def assert_proj_alpha_baseline(label: str) -> None:
+                current_hash = page_b.evaluate("() => window.location.hash")
+                assert_true(current_hash == valid_host_a_fragment,
+                            f"{label}_hash_changed:{current_hash}")
+                active_entry = page_b.locator(".app-shell").get_attribute(
+                    "data-active-entry-id")
+                assert_true(active_entry == baseline_active_entry and bool(active_entry),
+                            f"{label}_changed_active_entry:{active_entry}")
+                topbar_text = page_b.locator(".topbar").inner_text()
+                assert_true("proj-alpha" in topbar_text,
+                            f"{label}_lost_proj_alpha:{topbar_text}")
+                assert_true("proj-beta" not in page_b.locator("body").inner_text(),
+                            f"{label}_projected_proj_beta")
+
+            # Positive control: a valid controller-sourced same-origin message
+            # must actually switch the App to host-b / proj-beta and set the hash.
+            dispatch_synodx_sw_nav(
+                valid_host_b_fragment,
+                use_controller_source=True,
+                origin=page_origin,
+            )
+            wait_until(
+                lambda: page_b.evaluate("() => window.location.hash") == valid_host_b_fragment,
+                15000, "sw_positive_control_hash_not_applied",
+            )
+            page_b.get_by_text("proj-beta", exact=True).first.wait_for(
+                state="visible", timeout=15000)
+            wait_until(
+                lambda: "proj-beta" in page_b.locator(".topbar").inner_text(),
+                15000, "sw_positive_control_proj_beta_not_active",
+            )
+            positive_active_entry = page_b.locator(".app-shell").get_attribute(
+                "data-active-entry-id")
+            assert_true(bool(positive_active_entry)
+                        and positive_active_entry != baseline_active_entry,
+                        "sw_positive_control_active_entry_not_switched")
+            assert_true("proj-alpha" not in page_b.locator(".topbar").inner_text(),
+                        "sw_positive_control_proj_alpha_still_active")
+
+            # Restore baseline to host-a / proj-alpha via the same valid path.
+            dispatch_synodx_sw_nav(
+                valid_host_a_fragment,
+                use_controller_source=True,
+                origin=page_origin,
+            )
+            wait_until(
+                lambda: page_b.evaluate("() => window.location.hash") == valid_host_a_fragment,
+                15000, "sw_baseline_restore_hash_not_applied",
+            )
+            page_b.get_by_text("proj-alpha", exact=True).first.wait_for(
+                state="visible", timeout=15000)
+            wait_until(
+                lambda: page_b.locator(".app-shell").get_attribute(
+                    "data-active-entry-id") == baseline_active_entry
+                and "proj-alpha" in page_b.locator(".topbar").inner_text(),
+                15000, "sw_baseline_restore_not_complete",
+            )
+            assert_proj_alpha_baseline("sw_baseline_restore")
+
+            # Negative control 1: invalid source ONLY (origin and data remain valid).
+            page_b.evaluate(
+                """({ fragment, origin }) => {
+                    const payload = {
+                        schema: 'synodx-sw-nav/1',
+                        type: 'synodx_navigate',
+                        fragment,
+                    };
+                    navigator.serviceWorker.dispatchEvent(new MessageEvent('message', {
+                        data: payload,
+                        origin,
+                        source: null,
+                    }));
+                    window.postMessage(payload, '*');
+                }""",
+                {"fragment": valid_host_b_fragment, "origin": page_origin},
+            )
+            page_b.wait_for_timeout(250)
+            assert_proj_alpha_baseline("sw_invalid_source")
+
+            # Negative control 2: wrong origin ONLY (source and data remain valid).
+            dispatch_synodx_sw_nav(
+                valid_host_b_fragment,
+                use_controller_source=True,
+                origin="https://evil.example",
+            )
+            page_b.wait_for_timeout(250)
+            assert_proj_alpha_baseline("sw_wrong_origin")
+
+            # Run the real served sw.js handlers inside Chromium with the real
+            # registration.scope: cold-launch URL resolution + scope-bound client
+            # selection + no-store fetch rules for sensitive paths.
+            scope_harness = page_b.evaluate(
+                """async ({ scope, swText, bypassPaths }) => {
+                    const handlers = {};
+                    const fetchCalls = [];
+                    const opened = [];
+                    const messages = [];
+                    const matchAllCalls = [];
+                    let matchAllResult = [];
+                    const mockSelf = {
+                        registration: {
+                            scope,
+                            showNotification: () => Promise.resolve(),
+                        },
+                        clients: {
+                            matchAll: (opts) => {
+                                matchAllCalls.push(opts);
+                                return Promise.resolve(matchAllResult);
+                            },
+                            openWindow: (url) => {
+                                opened.push(url);
+                                return Promise.resolve(null);
+                            },
+                        },
+                        addEventListener: (type, fn) => {
+                            (handlers[type] = handlers[type] || []).push(fn);
+                        },
+                    };
+                    const mockFetch = (input, init) => {
+                        fetchCalls.push({
+                            url: String(input && input.url ? input.url : input),
+                            init: init || null,
+                        });
+                        return Promise.resolve(new Response('{}', { status: 200 }));
+                    };
+                    const factory = new Function('self', 'fetch', swText);
+                    factory(mockSelf, mockFetch);
+
+                    let bypassResponded = 0;
+                    const bypassedPaths = [];
+                    for (const path of bypassPaths) {
+                        handlers.fetch[0]({
+                            request: new Request(new URL(path, scope).href),
+                            respondWith: () => {
+                                bypassResponded += 1;
+                                bypassedPaths.push(path);
+                            },
+                        });
+                    }
+                    let nonBypassResponded = false;
+                    handlers.fetch[0]({
+                        request: new Request(new URL('/pwa/assets/app.js', scope).href),
+                        respondWith: () => { nonBypassResponded = true; },
+                    });
+                    await new Promise((resolve) => setTimeout(resolve, 0));
+
+                    const mkClient = (url) => ({
+                        url,
+                        focus: () => Promise.resolve(),
+                        postMessage: (message) => messages.push({ url, message }),
+                    });
+                    const runClick = async (fragment, clients) => {
+                        opened.length = 0;
+                        messages.length = 0;
+                        matchAllCalls.length = 0;
+                        matchAllResult = clients;
+                        const waits = [];
+                        let closed = false;
+                        handlers.notificationclick[0]({
+                            notification: {
+                                close: () => { closed = true; },
+                                data: { fragment },
+                            },
+                            waitUntil: (promise) => { waits.push(promise); },
+                        });
+                        await Promise.all(waits);
+                        return {
+                            closed,
+                            matchAllCalls: matchAllCalls.map((call) => ({
+                                type: call.type,
+                                includeUncontrolled: call.includeUncontrolled,
+                            })),
+                            opened: opened.slice(),
+                            messages: messages.slice(),
+                        };
+                    };
+                    const outOfScopeUrl = new URL('/outside/other', scope).href;
+                    const inScopeUrl = new URL('#/approvals', scope).href;
+                    const outOfScopeOnly = await runClick('#/hosts/host-a/feed', [
+                        mkClient(outOfScopeUrl),
+                    ]);
+                    const mixed = await runClick('#/hosts/host-a/feed', [
+                        mkClient(outOfScopeUrl),
+                        mkClient(inScopeUrl),
+                    ]);
+                    const unsafeFragment = await runClick('#pair=secret', []);
+                    return {
+                        handlerTypes: Object.keys(handlers).sort(),
+                        bypassResponded,
+                        bypassedPaths,
+                        bypassFetchCount: fetchCalls.length,
+                        allNoStore: fetchCalls.every((call) => call.init && call.init.cache === 'no-store'),
+                        nonBypassResponded,
+                        outOfScopeOnly,
+                        mixed,
+                        unsafeFragment,
+                        scopeResolved: new URL('#/hosts/host-a/projects/proj-alpha/approvals', scope).href
+                            === scope + '#/hosts/host-a/projects/proj-alpha/approvals',
+                        expectedInScopeFragmentUrl: scope + '#/hosts/host-a/feed',
+                        expectedDefaultFragmentUrl: new URL('#/approvals', scope).href,
+                        inScopeUrl,
+                        outOfScopeUrl,
+                    };
+                }""",
+                {
+                    "scope": sw_scope,
+                    "swText": sw_text,
+                    "bypassPaths": sensitive_paths,
+                },
+            )
+            assert_true(
+                scope_harness.get("handlerTypes") == ["fetch", "notificationclick", "push"],
+                f"sw_harness_handler_types_invalid:{scope_harness.get('handlerTypes')}")
+            assert_true(scope_harness.get("bypassResponded") == len(sensitive_paths),
+                        "sw_fetch_bypass_not_applied_to_all_sensitive_paths")
+            assert_true(scope_harness.get("bypassedPaths") == sensitive_paths,
+                        f"sw_harness_sensitive_paths_mismatch:{scope_harness.get('bypassedPaths')}")
+            for token, path in SENSITIVE_ROUTE_FAMILIES:
+                assert_true(path in (scope_harness.get("bypassedPaths") or []),
+                            f"sw_harness_sensitive_path_not_tested:{path}")
+                assert_true(any(token in tested_path for tested_path
+                                in (scope_harness.get("bypassedPaths") or [])),
+                            f"sw_harness_sensitive_prefix_not_tested:{token}")
+            assert_true(scope_harness.get("bypassFetchCount") == len(sensitive_paths)
+                        and scope_harness.get("allNoStore") is True,
+                        "sw_fetch_no_store_rule_missing")
+            assert_true(scope_harness.get("nonBypassResponded") is False,
+                        "sw_fetch_handler_responded_for_non_sensitive_pwa_asset")
+            assert_true(scope_harness.get("scopeResolved") is True,
+                        "sw_scope_fragment_resolution_mismatch")
+            out_only = scope_harness.get("outOfScopeOnly") or {}
+            assert_true(out_only.get("closed") is True, "sw_notificationclick_not_closed")
+            assert_true(out_only.get("messages") == [], "sw_out_of_scope_client_received_message")
+            assert_true(
+                out_only.get("matchAllCalls") == [{"type": "window", "includeUncontrolled": False}],
+                f"sw_matchall_options_invalid:{out_only.get('matchAllCalls')}")
+            assert_true(
+                out_only.get("opened") == [scope_harness.get("expectedInScopeFragmentUrl")],
+                f"sw_cold_launch_url_invalid:{out_only.get('opened')}")
+            mixed = scope_harness.get("mixed") or {}
+            assert_true(mixed.get("opened") == [], "sw_in_scope_client_unexpected_open_window")
+            mixed_messages = mixed.get("messages") or []
+            assert_true(len(mixed_messages) == 1,
+                        f"sw_mixed_client_message_count:{mixed_messages}")
+            assert_true(mixed_messages[0].get("url") == scope_harness.get("inScopeUrl"),
+                        "sw_out_of_scope_client_selected")
+            assert_true(
+                mixed_messages[0].get("message") == {
+                    "schema": "synodx-sw-nav/1",
+                    "type": "synodx_navigate",
+                    "fragment": "#/hosts/host-a/feed",
+                },
+                f"sw_navigation_message_invalid:{mixed_messages[0].get('message')}")
+            assert_true(
+                mixed.get("matchAllCalls") == [{"type": "window", "includeUncontrolled": False}],
+                f"sw_mixed_matchall_options_invalid:{mixed.get('matchAllCalls')}")
+            unsafe = scope_harness.get("unsafeFragment") or {}
+            assert_true(
+                unsafe.get("opened") == [scope_harness.get("expectedDefaultFragmentUrl")],
+                f"sw_unsafe_fragment_not_defaulted:{unsafe.get('opened')}")
+
+            # REV-001: real same-origin HTTP-cache experiment with ZERO Playwright
+            # routing. A Python ThreadingHTTPServer on 127.0.0.1:<ephemeral> serves
+            # sw.js, a probe page, one ordinary cacheable path and all seven
+            # sensitive route families with identical cacheable headers, recording
+            # real per-path HTTP hits.
+            assert_true(PWA_SW.is_file(), "cache_probe_sw_script_missing")
+            probe_state = CacheProbeState()
+            probe_server = ThreadingHTTPServer(
+                ("127.0.0.1", 0), make_cache_probe_handler(probe_state, PWA_SW))
+            probe_server.daemon_threads = True
+            probe_thread = threading.Thread(target=probe_server.serve_forever, daemon=True)
+            probe_thread.start()
+            probe_base = f"http://127.0.0.1:{probe_server.server_address[1]}"
+            probe_context = None
+            try:
+                # Fresh context with NO context.route / page.route calls.
+                probe_context = browser.new_context(viewport={"width": 390, "height": 844})
+                probe_page = probe_context.new_page()
+                probe_page.goto(
+                    f"{probe_base}/cache-probe.html", wait_until="domcontentloaded")
+                probe_page.evaluate(
+                    """async () => {
+                        const reg = await navigator.serviceWorker.register('/sw.js');
+                        await navigator.serviceWorker.ready;
+                        return reg.scope;
+                    }"""
+                )
+                probe_page.reload(wait_until="domcontentloaded")
+                wait_until(
+                    lambda: probe_page.evaluate("() => !!navigator.serviceWorker.controller"),
+                    15000, "cache_probe_sw_controller_missing",
+                )
+                probe_controller_url = probe_page.evaluate(
+                    "() => navigator.serviceWorker.controller.scriptURL")
+                assert_true(
+                    isinstance(probe_controller_url, str)
+                    and probe_controller_url.endswith("/sw.js"),
+                    f"cache_probe_controller_script_url_invalid:{probe_controller_url}",
+                )
+
+                # Positive HTTP-cache control: two consecutive DEFAULT-cache
+                # fetches (no `cache` init option) of a max-age=3600 response must
+                # reuse Chromium's HTTP cache, so the real server records exactly
+                # one hit and both bodies report hit=1.
+                ordinary_probe = probe_page.evaluate(
+                    """async (path) => {
+                        const url = path + '?v=1';
+                        const first = await fetch(url);
+                        const firstBody = await first.json();
+                        const second = await fetch(url);
+                        const secondBody = await second.json();
+                        return {
+                            firstStatus: first.status,
+                            firstBody,
+                            secondStatus: second.status,
+                            secondBody,
+                        };
+                    }""",
+                    CACHE_PROBE_ORDINARY_PATH,
+                )
+                assert_true(ordinary_probe.get("firstStatus") == 200
+                            and ordinary_probe.get("secondStatus") == 200,
+                            f"http_cache_control_status_invalid:{ordinary_probe}")
+                for label in ("firstBody", "secondBody"):
+                    body = ordinary_probe.get(label) or {}
+                    assert_true(
+                        body.get("ok") is True
+                        and body.get("hit") == 1
+                        and body.get("path") == CACHE_PROBE_ORDINARY_PATH,
+                        f"http_cache_control_body_invalid:{label}:{body}",
+                    )
+                ordinary_hits = probe_state.snapshot().get(CACHE_PROBE_ORDINARY_PATH, 0)
+                assert_true(ordinary_hits == 1,
+                            f"http_cache_control_server_hits_invalid:{ordinary_hits}")
+
+                # All seven sensitive route families: default-cache fetch twice.
+                # The installed sw.js must forward with cache: 'no-store', so both
+                # requests reach the real server (hit 1 then hit 2).
+                sensitive_probe_results = probe_page.evaluate(
+                    """async (paths) => {
+                        const results = [];
+                        for (const path of paths) {
+                            const url = path + '?v=1';
+                            const first = await fetch(url);
+                            const firstBody = await first.json();
+                            const second = await fetch(url);
+                            const secondBody = await second.json();
+                            results.push({
+                                path,
+                                firstStatus: first.status,
+                                firstBody,
+                                secondStatus: second.status,
+                                secondBody,
+                            });
+                        }
+                        return results;
+                    }""",
+                    sensitive_paths,
+                )
+                assert_true(len(sensitive_probe_results) == 7,
+                            "sensitive_results_must_have_7_entries")
+                assert_true(len(sensitive_probe_results) == len(sensitive_paths),
+                            "sw_default_cache_fetch_count_mismatch")
+                sensitive_probe_by_path = {
+                    item.get("path"): item for item in sensitive_probe_results
+                }
+                for token, path in SENSITIVE_ROUTE_FAMILIES:
+                    item = sensitive_probe_by_path.get(path)
+                    assert_true(item is not None,
+                                f"sw_default_cache_path_not_fetched:{token}:{path}")
+                    assert_true(item.get("firstStatus") == 200
+                                and item.get("secondStatus") == 200,
+                                f"sw_default_cache_status_invalid:{path}")
+                    first_body = item.get("firstBody") or {}
+                    second_body = item.get("secondBody") or {}
+                    assert_true(
+                        first_body.get("ok") is True
+                        and first_body.get("hit") == 1
+                        and first_body.get("path") == path,
+                        f"sw_default_cache_first_hit_invalid:{path}:{first_body}",
+                    )
+                    assert_true(
+                        second_body.get("ok") is True
+                        and second_body.get("hit") == 2
+                        and second_body.get("path") == path,
+                        f"sw_default_cache_second_hit_invalid:{path}:{second_body}",
+                    )
+                probe_hits = probe_state.snapshot()
+                for token, path in SENSITIVE_ROUTE_FAMILIES:
+                    assert_true(
+                        probe_hits.get(path, 0) == 2,
+                        f"sw_default_cache_server_hits_invalid:{token}:{path}:"
+                        f"{probe_hits.get(path, 0)}",
+                    )
+                assert_true(
+                    sorted(probe_hits) == sorted(
+                        [CACHE_PROBE_ORDINARY_PATH] + sensitive_paths),
+                    f"http_cache_probe_unexpected_paths:{probe_hits}",
+                )
+
+                cache_probe_snapshot = probe_page.evaluate(
+                    """async () => {
+                        const names = await caches.keys();
+                        const urls = [];
+                        for (const name of names) {
+                            const cache = await caches.open(name);
+                            const requests = await cache.keys();
+                            for (const request of requests) urls.push(request.url);
+                        }
+                        return { names, urls };
+                    }"""
+                )
+                for name in cache_probe_snapshot.get("names") or []:
+                    for token in sensitive_tokens:
+                        assert_true(token not in name,
+                                    f"sw_default_cache_key_sensitive:{name}")
+                        assert_true(token not in urllib.parse.unquote(name),
+                                    f"sw_default_cache_key_sensitive_decoded:{name}")
+                for stored_url in cache_probe_snapshot.get("urls") or []:
+                    for token in sensitive_tokens:
+                        assert_true(token not in stored_url,
+                                    f"sw_default_cache_sensitive_response_cached:{stored_url}")
+                        assert_true(token not in urllib.parse.unquote(stored_url),
+                                    f"sw_default_cache_sensitive_response_cached_decoded:{stored_url}")
+            finally:
+                if probe_context is not None:
+                    try:
+                        probe_context.close()
+                    except Exception as exc:  # noqa: BLE001
+                        cleanup_errors.append(f"cache_probe_context_close_failed:{exc}")
+                try:
+                    probe_server.shutdown()
+                except Exception as exc:  # noqa: BLE001
+                    cleanup_errors.append(f"cache_probe_server_shutdown_failed:{exc}")
+                try:
+                    probe_server.server_close()
+                except Exception as exc:  # noqa: BLE001
+                    cleanup_errors.append(f"cache_probe_server_close_failed:{exc}")
+                probe_thread.join(timeout=5.0)
             page_b.close()
         finally:
+            # Release any armed/held feed gate before closing the browser or servers.
+            release_all_feed_holds()
             cleanup_browser()
             try:
                 pw_stack.close()
@@ -1431,6 +2302,10 @@ def main() -> None:
             "keypair_persisted": True,
             "cas_409_to_200": True,
             "voice_two_step": True,
+            "offline_write_freeze_held_refresh": True,
+            "sw_installed_no_store_verified": True,
+            "sw_notificationclick_harness_verified": True,
+            "sw_invalid_source_and_origin_rejected": True,
         }
     except BaseException as primary_exc:
         cleanup()

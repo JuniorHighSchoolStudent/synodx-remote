@@ -1,5 +1,10 @@
 # Installs the SynodX PC Bridge Daemon as a Windows Scheduled Task.
 # Run from an elevated PowerShell prompt after copying deploy/.env.example to $EnvFile.
+# $EnvFile is ACL-restricted and holds host-only secrets, including optional WebPush
+# VAPID credentials (WEBPUSH_VAPID_PUBLIC_KEY, WEBPUSH_VAPID_PRIVATE_KEY,
+# WEBPUSH_VAPID_SUBJECT) and WeCom callback credentials (WECOM_CORP_ID,
+# WECOM_ENABLE_INTERACTIVE_BUTTONS, WECOM_CALLBACK_TOKEN, WECOM_ENCODING_AES_KEY,
+# WECOM_USERID_BINDINGS_JSON, WECOM_CALLBACK_DEADLINE_MS, WECOM_MAX_SKEW_SEC).
 param(
   [string]$RepoDir = 'C:\Program Files\synodx-remote',
   [string]$EnvFile = 'C:\ProgramData\synodx-bridge\bridge.env',

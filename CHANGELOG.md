@@ -12,11 +12,19 @@
   - 全栈与移动端 E2E：`testDomFixture.ts`、`fullStack.e2e.test.ts`、`liveStack.e2e.test.ts`、`scripts/live-e2e.mjs`（`--mock-core` / `--real-core`）及 `scripts/playwright-mobile-e2e.py`（390×844 真实 Chromium WebCrypto E2EE）。
   - 部署模板与守护脚本：三端 CLI 环境变量对齐（`deploy/.env.example`）、`deploy/docker-compose.relay.yml` 健康检查与优雅停机、systemd / launchd / Windows Task Scheduler 守护模板及 `scripts/deploy-templates.test.ts` 回归门禁。
   - 增量测试与 CI：`scripts/test-affected.mjs` 传递上游闭包与 `deploy/**` 映射，`.github/workflows/ci.yml` 新增 `--mock-core` 冒烟、`playwright-mobile-e2e` 与 `docker-smoke` 作业。
+- **S6（WebPush VAPID 推送、PWA 离线只读冻结与企业微信双向审批对齐）**：
+  - `@synodx/protocol`：新增 WebPush 订阅端点/消息载荷契约（`synodx-webpush-msg/1`）、`lockscreen_minimal` 投影、企微 `|` 分隔 `sx1` 动作码与回调控制帧类型。
+  - `@synodx/notifier`：零依赖 RFC 8291 `aes128gcm` / RFC 8292 ES256 VAPID JWT / RFC 8030 `WebPushNotifier`（`TTL` 与 JWT `exp` 解耦、HTTPS-only、默认拒绝 loopback/私网与重定向）、`WXBizMsgCrypt`（SHA-1 + AES-256-CBC + 32B PKCS#7）、仅 `owner` RBAC 的 `WeComCallbackHandler` 与 `WeComNotifier` 交互卡片。
+  - `@synodx/relay`：`/callback/wecom` 盲隧道（`GET` challenge / `POST` `template_card_event`，fail-closed `404`/`503`/`405`/`429`/`400`/`413`/`504`，零明文/零密钥）与 `/egress/wecom` 有界 LRU token 缓存及 `40014`/`42001` 同 `task_id` 幂等重试。
+  - `@synodx/bridge`：`bridge vapid-keygen` CLI（`vapid-keys.json` `0o600`）、`WebPushSubscriptionCoordinator`（配对三元组绑定、跨设备 `409`、世代围栏吊销与 `404`/`410` 条件清理）、`HostOutboundBridge` 集成 `WebPushNotifier`/`WeComNotifier`/`WeComCallbackHandler`。
+  - `@synodx/pwa`：`offlineState.ts` `(profileGen, connGen, refreshSeq)` 只读冻结与 7 态 `ApprovalSubmissionTracker`、正向 `resolved_help_ids` 确认、`sw.js` 敏感路由 `no-store` 与 `synodx-sw-nav/1` 校验、`webpushClient.ts` 单所有者推送协调（`synodx_remote_webpush_owner_v1`）。
+  - 验证与部署：扩展全栈/实时与 Playwright 移动端 E2E、`deploy/.env.example` 与守护进程模板三端变量对齐；本地 loopback fixture 验证协议、密码学与跨包集成行为；真实第三方推送云（FCM/APNs/Mozilla）与在线企微 SaaS 投递在 hermetic CI 中明确标记为 `external_vendor_not_executed`。
 
 ### Changed
 
 - 同步刷新 [docs/architecture.md](docs/architecture.md)、[docs/protocol-v1.md](docs/protocol-v1.md) 与 [README.md](README.md)，对齐 S1–S3 已合入能力（SSE 游标订阅、扫码配对 CLI 与重启安全 E2EE 续传、飞书 `pbbp2` 出站长连接双向审批、多宿主机切换与深度链接）及四层状态管理边界。
 - 更新 [README.md](README.md)、[docs/protocol-v1.md](docs/protocol-v1.md)、`package.json`、`packages/relay/src/index.ts` 与 `.synodx/doc-code-bindings.json`，对齐 S5 Relay 生产加固契约及全栈/移动端 E2E 验证入口。
+- 归档 S5 切片：将 `SR-S5-LIVE-E2E-AND-RELAY-HARDENING` 自 [docs/roadmap.md](docs/roadmap.md) 迁移至 [docs/roadmap-archive.md](docs/roadmap-archive.md)（S0–S5 归档、S6–S7 活跃）；同步刷新 [docs/protocol-v1.md](docs/protocol-v1.md)、[docs/architecture.md](docs/architecture.md) 与 [README.md](README.md)，对齐 S6 线级契约、零知识密钥边界与外部验证声明。
 
 ## [0.1.0] - 2026-12-27
 

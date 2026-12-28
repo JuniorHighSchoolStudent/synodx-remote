@@ -11,12 +11,12 @@
         "独立开发与验证",
         "自托管部署"
       ],
-      "doc_sha256": "0c85bf93acd33cbb422f035c2aecd9478ad018b43500e9e3f92213db26e6d48b",
+      "doc_sha256": "4bf35c06d55f8f0c5e3d9059216b2c1922f1b84bc6e52df370db85200cb7f13b",
       "bound_code_paths": [
         "package.json",
         "packages/bridge/src/cliCommands.ts"
       ],
-      "bound_code_digest": "28fad9103ba5f923b1cb853eb180fcafdf19804cc92eb2bd96929bc5e952f7be"
+      "bound_code_digest": "60fef39423eab7271abda35613106c509cec214b9de34e245d659d7961b5543d"
     },
     {
       "doc_slot": "architecture_contract",
@@ -29,7 +29,7 @@
         "4. 核心安全不变量",
         "5. 独立开发与演进路线"
       ],
-      "doc_sha256": "0e998b1b18b7bde82b9c3ae7a45983cbacc5feccf769ef1b8ff80c5e6d384e4d",
+      "doc_sha256": "021ecde8a9f7713b3e5195e31e3577aa2578f22d1bd31cd6db3e4307e2e00331",
       "bound_code_paths": [
         "packages/protocol/src/index.ts",
         "packages/notifier/src/index.ts",
@@ -37,7 +37,7 @@
         "packages/bridge/src/index.ts",
         "packages/pwa/src/lib/transport.ts"
       ],
-      "bound_code_digest": "196c7f3b04f52590ecc8e143a8962e2281a6c2f37e3b294c178d1a175141b71f"
+      "bound_code_digest": "3617354ceb99fba8f8f6638e09af7eceaa1103dc057c7a633a3aa2accf649e76"
     },
     {
       "doc_slot": "protocol_v1_contract",
@@ -50,7 +50,7 @@
         "4. 密文内 RPC 与事件协议（`synodx-rpc/1`）",
         "5. 脱敏通知与卡片回调契约"
       ],
-      "doc_sha256": "e9951493baa1c56efcd6b1a5902e3fc68c708f367518b52e64ddcbd6574e6b54",
+      "doc_sha256": "6fa5424bc444d302c166ecdbe326280884430cfa3da3f41643c8ea52e01a0e19",
       "bound_code_paths": [
         "packages/protocol/src/types.ts",
         "packages/protocol/src/e2ee.ts",
@@ -70,7 +70,7 @@
         "当前与后续受管产品切片矩阵",
         "历史交付入口"
       ],
-      "doc_sha256": "a7b67a59c1399da74d7117f9188d5ad9e6ac379e2be16825b1cf76c50e1e4634",
+      "doc_sha256": "e7725ba8533ba2469329532719e77eaadc1007f7dd3e83253b4e7b3505fd08ba",
       "bound_code_paths": [
         "scripts/check-governance.mjs",
         "scripts/test-affected.mjs"
@@ -84,7 +84,7 @@
       "required_headings": [
         "历史切片归档"
       ],
-      "doc_sha256": "86ca5ada039bdc4e5b020df217657daba4363aecf49bde9980551057c6e3e7b4",
+      "doc_sha256": "d3b4daf870123c7ec842729d501a4da9e72aa48ffe6a33628a69a2c6c37eb9f8",
       "bound_code_paths": [
         "scripts/check-governance.mjs"
       ],

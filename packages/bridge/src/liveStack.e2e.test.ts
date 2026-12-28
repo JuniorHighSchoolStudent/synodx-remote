@@ -1,3 +1,4 @@
+import { createHash, randomBytes } from 'node:crypto';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import http, { type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
@@ -8,6 +9,7 @@ import { describe, expect, it, test } from 'vitest';
 import {
   channelWatermarkKey,
   deriveE2eeSession,
+  encodeWeComActionKey,
   generateX25519KeyPair,
   isValidE2eeWireFrame,
   MOBILE_FEED_SCHEMA,
@@ -25,9 +27,11 @@ import { createBlindRelayServer } from '@synodx/relay';
 import {
   decodeFeishuFrame as decodePbbp2Frame,
   encodeFeishuFrame as encodePbbp2Frame,
+  encryptWeComMessage,
   getFeishuHeader,
   type FeishuOpenIdBinding,
   type FeishuPbFrame,
+  type WeComUserIdBinding,
 } from '@synodx/notifier';
 import {
   FeishuLongConnClient,
@@ -35,6 +39,7 @@ import {
   HostOutboundBridge,
   LoopbackSynodxClient,
   runBridgeCliCommand,
+  WeComCallbackHandler,
 } from '@synodx/bridge';
 import {
   channelSeqStorageKey,
@@ -119,7 +124,9 @@ function createInstrumentedWsFactory(
     let transportOnClose: ((ev: { code?: number; reason?: string }) => void) | null = null;
     Object.defineProperty(socket, 'onclose', {
       configurable: true,
-      get: () => transportOnClose && ((ev: { code?: number; reason?: string }) => {
+      // Keep observing the raw socket close even after the transport intentionally
+      // clears its own onclose handler during immediate in-band revocation teardown.
+      get: () => ((ev: { code?: number; reason?: string }) => {
         observedCloseEvents.push({ code: ev.code ?? 0, reason: ev.reason ?? '' });
         transportOnClose?.(ev);
       }),
@@ -317,19 +324,93 @@ async function startLoopbackCore(config: {
   };
 }
 
+interface WeComLiveCore {
+  url: string;
+  calls: CoreCall[];
+  setNextIntentStatus(status: number): void;
+  close(): Promise<void>;
+}
+
+async function startWeComLiveCore(): Promise<WeComLiveCore> {
+  const calls: CoreCall[] = [];
+  let nextIntentStatus: number | null = null;
+  const server = http.createServer((req, res) => {
+    void (async () => {
+      const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+      const query = Object.fromEntries(url.searchParams.entries());
+      let body: Record<string, unknown> = {};
+      if (req.method === 'POST') {
+        const chunks: Buffer[] = [];
+        for await (const chunk of req) {
+          chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk)));
+        }
+        try {
+          body = JSON.parse(Buffer.concat(chunks).toString('utf-8')) as Record<string, unknown>;
+        } catch {
+          body = {};
+        }
+      }
+      let status = 200;
+      let payload: unknown = { ok: true };
+      if (req.method === 'POST' && url.pathname === '/api/v1/intents') {
+        const injected = nextIntentStatus;
+        nextIntentStatus = null;
+        if (injected !== null) {
+          status = injected;
+          payload = { error: 'injected_retryable_failure' };
+        } else {
+          status = 200;
+          payload = { ok: true };
+        }
+      } else {
+        status = 404;
+        payload = { error: 'not_found' };
+      }
+      calls.push({
+        method: req.method ?? 'GET',
+        path: url.pathname,
+        query,
+        authorization: String(req.headers.authorization ?? ''),
+        body,
+        status,
+      });
+      res.writeHead(status, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(payload));
+    })().catch(() => {
+      if (!res.headersSent) res.writeHead(500).end('{}');
+      else res.end();
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+  const port = (server.address() as AddressInfo).port;
+  return {
+    url: `http://127.0.0.1:${port}`,
+    calls,
+    setNextIntentStatus(status: number) {
+      nextIntentStatus = status;
+    },
+    close: () => new Promise<void>((resolve) => {
+      server.close(() => resolve());
+      server.closeAllConnections?.();
+    }),
+  };
+}
+
 async function pairViaCli(opts: {
   relayWsUrl: string;
   stateDir: string;
   hostId: string;
   deviceId: string;
   clientPublicKey: string;
+  role?: 'owner' | 'operator' | 'viewer';
+  deviceToken?: string;
 }): Promise<{ pairingFragment: string; bundle: PairingBundleV1 }> {
   const res = await runBridgeCliCommand([
     'pair',
     '--device-id', opts.deviceId,
     '--client-pubkey', opts.clientPublicKey,
-    '--role', 'owner',
-    '--device-token', DEVICE_TOKEN,
+    '--role', opts.role ?? 'owner',
+    '--device-token', opts.deviceToken ?? DEVICE_TOKEN,
     '--relay-ws-url', opts.relayWsUrl,
     '--pwa-base-url', PWA_BASE_URL,
     '--state-dir', opts.stateDir,
@@ -761,6 +842,7 @@ describe('S5 Wave 2A real-socket live stack E2E', () => {
 
         await waitUntil(() => core.sseConnections() >= 1, 5000, 'sse_connection_timeout');
         const statusCountBeforeRevoke = clientStatuses.length;
+        const closeCountBeforeRevoke = observedCloseEvents.length;
         core.pushSse(
           `id: ep-live:9\nevent: delta\ndata: ${JSON.stringify({
             event_type: 'device_revoked',
@@ -782,11 +864,18 @@ describe('S5 Wave 2A real-socket live stack E2E', () => {
         await waitUntil(
           () => clientStatuses.slice(statusCountBeforeRevoke).some(
             (s) => !s.connected && s.note === '设备已被吊销',
-          ),
+          ) && observedCloseEvents.length > closeCountBeforeRevoke,
           5000,
           'production_transport_revoke_timeout',
         );
-        expect(observedCloseEvents).toContainEqual({ code: 4003, reason: 'channel_revoked' });
+        const revokeCloseEvents = observedCloseEvents.slice(closeCountBeforeRevoke);
+        expect(revokeCloseEvents.length).toBeGreaterThan(0);
+        // WP-S6-4 immediate in-band revoke_channel latch: accept either the relay's
+        // server close 4003/channel_revoked or immediate client-side teardown
+        // (ws.close() without a status code reports 1005 locally).
+        expect(revokeCloseEvents.some(
+          (ev) => (ev.code === 4003 && ev.reason === 'channel_revoked') || ev.code === 1005,
+        )).toBe(true);
         expect(relay2.metrics().buffered_bytes).toBe(0);
 
         const callsBeforeRejoin = core.calls.length;
@@ -1050,6 +1139,237 @@ describe('S5 Wave 2A real-socket live stack E2E', () => {
       }
     },
     30_000,
+  );
+
+  it(
+    '7. AC-S6-03c: live Relay /callback/wecom <-> Bridge <-> Mock Core challenge, approval, dedupe, RBAC, revocation & retry',
+    async () => {
+      const bag = new ResourceBag();
+      let originalFailure: unknown = undefined;
+      try {
+        const stateDir = mkdtempSync(path.join(os.tmpdir(), 'synodx-live-wecom-'));
+        bag.add(() => rmSync(stateDir, { recursive: true, force: true }));
+        const core = await startWeComLiveCore();
+        bag.add(() => core.close());
+        const relay = createBlindRelayServer({
+          hostSecret: HOST_SECRET,
+          ticketSecret: TICKET_SECRET,
+          enableWeComCallback: true,
+          wecomCallbackHostId: HOST_ID,
+          wecomCallbackTimeoutMs: 3000,
+        });
+        const bound = await relay.listen(0, '127.0.0.1');
+        bag.add(() => relay.close({ drainTimeoutMs: 50 }));
+
+        const env = { ...process.env, RELAY_TICKET_SECRET: TICKET_SECRET };
+        const ownerDevId = 'dev-wecom-owner';
+        const opDevId = 'dev-wecom-op';
+        const viewDevId = 'dev-wecom-view';
+        const revokedDevId = 'dev-wecom-revoked';
+        const deviceSpecs: Array<{
+          deviceId: string;
+          role: 'owner' | 'operator' | 'viewer';
+          deviceToken: string;
+        }> = [
+          { deviceId: ownerDevId, role: 'owner', deviceToken: 'tok-wecom-owner' },
+          { deviceId: opDevId, role: 'operator', deviceToken: 'tok-wecom-op' },
+          { deviceId: viewDevId, role: 'viewer', deviceToken: 'tok-wecom-view' },
+          { deviceId: revokedDevId, role: 'owner', deviceToken: 'tok-wecom-revoked' },
+        ];
+        for (const spec of deviceSpecs) {
+          const keys = await generateX25519KeyPair();
+          await pairViaCli({
+            relayWsUrl: bound.wsUrl,
+            stateDir,
+            hostId: HOST_ID,
+            deviceId: spec.deviceId,
+            clientPublicKey: keys.publicKey,
+            role: spec.role,
+            deviceToken: spec.deviceToken,
+          });
+        }
+        const revokeRes = await runBridgeCliCommand([
+          'revoke', '--device-id', revokedDevId,
+          '--state-dir', stateDir, '--host-id', HOST_ID,
+        ], env);
+        expect(revokeRes.exitCode, revokeRes.stderr).toBe(0);
+
+        const store = await HostBridgeStore.openExisting(stateDir, HOST_ID);
+        expect(store.getDevice(ownerDevId)?.revoked).toBe(false);
+        expect(store.getDevice(opDevId)?.revoked).toBe(false);
+        expect(store.getDevice(viewDevId)?.revoked).toBe(false);
+        expect(store.getDevice(revokedDevId)?.revoked).toBe(true);
+
+        const token = 'wecom-live-callback-token';
+        const aesKey = randomBytes(32).toString('base64').replace(/=+$/, '');
+        const corpId = 'corp-wecom-live';
+        const bindings: readonly WeComUserIdBinding[] = [
+          { userId: 'wx-owner', deviceId: ownerDevId, role: 'owner' },
+          { userId: 'wx-op', deviceId: opDevId, role: 'operator' },
+          { userId: 'wx-view', deviceId: viewDevId, role: 'viewer' },
+          { userId: 'wx-revoked', deviceId: revokedDevId, role: 'owner' },
+        ];
+        const localClient = new LoopbackSynodxClient(core.url, { hostId: HOST_ID });
+        const wecomHandler = new WeComCallbackHandler({
+          token,
+          encodingAesKey: aesKey,
+          corpId,
+          hostId: HOST_ID,
+          hostPublicKey: store.hostPublicKey,
+          stateFilePath: store.stateFilePath,
+          localClient,
+          bindings,
+          expectedAgentId: 1000002,
+          callbackDeadlineMs: 2200,
+          maxSkewSec: 300,
+        });
+        const bridge = new HostOutboundBridge({
+          relayWsUrl: bound.wsUrl,
+          relayHostSecret: HOST_SECRET,
+          localSynodxUrl: core.url,
+          store,
+          wecomCallbackHandler: wecomHandler,
+          pingIntervalMs: 60_000,
+        });
+        bag.add(() => bridge.stop());
+        await bridge.start();
+        await waitUntil(() => relay.stats().onlineHosts === 1, 5000, 'wecom_bridge_online_timeout');
+
+        const callbackUrl = `http://127.0.0.1:${bound.port}/callback/wecom`;
+        const nowSec = Math.floor(Date.now() / 1000);
+        const timestamp = String(nowSec);
+        let nonceSeq = 0;
+        const sign = (nonce: string, encrypted: string): string =>
+          createHash('sha1').update([token, timestamp, nonce, encrypted].sort().join(''), 'utf8').digest('hex');
+
+        // 1. GET challenge: valid signature + encrypted echostr returns exact plaintext.
+        const originalEcho = 'echo-live-verify-42';
+        const encryptedEcho = encryptWeComMessage(aesKey, corpId, originalEcho);
+        const challengeNonce = 'challenge-nonce-live';
+        const challengeUrl = new URL(callbackUrl);
+        challengeUrl.searchParams.set('msg_signature', sign(challengeNonce, encryptedEcho));
+        challengeUrl.searchParams.set('timestamp', timestamp);
+        challengeUrl.searchParams.set('nonce', challengeNonce);
+        challengeUrl.searchParams.set('echostr', encryptedEcho);
+        const challengeRes = await fetch(challengeUrl);
+        expect(challengeRes.status).toBe(200);
+        expect(await challengeRes.text()).toBe(originalEcho);
+
+        const eventKey = encodeWeComActionKey({
+          decision: 'approve',
+          hostId: HOST_ID,
+          projectId: 'proj-alpha',
+          expectedRevision: 1,
+          targetId: 'help:101',
+        });
+        expect(eventKey).toBeTruthy();
+
+        const postEvent = async (opts: {
+          userId: string;
+          taskId: string;
+          msgType?: string;
+          event?: string;
+        }): Promise<{ status: number; body: string }> => {
+          const fields: Record<string, string> = {
+            ToUserName: corpId,
+            FromUserName: opts.userId,
+            CreateTime: timestamp,
+            MsgType: opts.msgType ?? 'event',
+            Event: opts.event ?? 'template_card_event',
+            EventKey: eventKey!,
+            TaskId: opts.taskId,
+            AgentID: '1000002',
+          };
+          const plaintext = `<xml>${Object.entries(fields)
+            .map(([key, value]) => `<${key}><![CDATA[${value}]]></${key}>`)
+            .join('')}</xml>`;
+          const encrypted = encryptWeComMessage(aesKey, corpId, plaintext);
+          nonceSeq += 1;
+          const nonce = `nonce-live-${nonceSeq}`;
+          const postUrl = new URL(callbackUrl);
+          postUrl.searchParams.set('msg_signature', sign(nonce, encrypted));
+          postUrl.searchParams.set('timestamp', timestamp);
+          postUrl.searchParams.set('nonce', nonce);
+          const res = await fetch(postUrl, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/xml; charset=utf-8' },
+            body: `<xml><ToUserName><![CDATA[${corpId}]]></ToUserName><Encrypt><![CDATA[${encrypted}]]></Encrypt></xml>`,
+          });
+          return { status: res.status, body: await res.text() };
+        };
+        const intentCalls = () => core.calls.filter(
+          (call) => call.method === 'POST' && call.path === '/api/v1/intents',
+        );
+
+        // 2. Owner approval: POST -> 200 success and exactly one scoped Core intent.
+        expect(await postEvent({ userId: 'wx-owner', taskId: 'task-live-1' }))
+          .toEqual({ status: 200, body: 'success' });
+        expect(intentCalls()).toHaveLength(1);
+        expect(intentCalls()[0]).toMatchObject({
+          query: { project: 'proj-alpha' },
+          authorization: 'Bearer tok-wecom-owner',
+          status: 200,
+          body: {
+            intent_type: 'resolve_help_request',
+            expected_revision: 1,
+            payload: { help_id: 'help:101', decision: 'approve' },
+          },
+        });
+        const ownerNote = (intentCalls()[0]!.body.payload as Record<string, unknown>).note;
+        expect(typeof ownerNote).toBe('string');
+        expect((ownerNote as string).trim().length).toBeGreaterThan(0);
+
+        // 3. Replay of the same event (same TaskId/FromUserName/AgentID) is deduped.
+        expect(await postEvent({ userId: 'wx-owner', taskId: 'task-live-1' }))
+          .toEqual({ status: 200, body: 'success' });
+        expect(intentCalls()).toHaveLength(1);
+
+        // 4. RBAC + revoked owner device -> 403 with zero intents.
+        for (const [userId, taskId] of [
+          ['wx-op', 'task-live-op'],
+          ['wx-view', 'task-live-view'],
+          ['wx-revoked', 'task-live-revoked'],
+        ] as const) {
+          const denied = await postEvent({ userId, taskId });
+          expect(denied, userId).toEqual({ status: 403, body: 'forbidden' });
+        }
+        expect(intentCalls()).toHaveLength(1);
+
+        // 5. Wrong MsgType / Event is rejected with zero intents.
+        // NOTE: the production WeComCallbackHandler fails closed with 403 here.
+        for (const wrong of [
+          { userId: 'wx-owner', taskId: 'task-live-text', msgType: 'text', event: 'template_card_event' },
+          { userId: 'wx-owner', taskId: 'task-live-click', msgType: 'event', event: 'click' },
+        ]) {
+          const rejected = await postEvent(wrong);
+          expect(rejected, wrong.taskId).toEqual({ status: 403, body: 'forbidden' });
+        }
+        expect(intentCalls()).toHaveLength(1);
+
+        // 6. Retryable Core 503 -> callback 503 without commit; same event retry succeeds.
+        core.setNextIntentStatus(503);
+        expect(await postEvent({ userId: 'wx-owner', taskId: 'task-live-retry' }))
+          .toEqual({ status: 503, body: 'retry_later' });
+        expect(intentCalls()).toHaveLength(2);
+        expect(intentCalls()[1]!.status).toBe(503);
+        expect(await postEvent({ userId: 'wx-owner', taskId: 'task-live-retry' }))
+          .toEqual({ status: 200, body: 'success' });
+        const retried = intentCalls();
+        expect(retried).toHaveLength(3);
+        expect(retried.map((call) => call.status)).toEqual([200, 503, 200]);
+        expect(retried[2]).toMatchObject({
+          query: { project: 'proj-alpha' },
+          authorization: 'Bearer tok-wecom-owner',
+          body: { expected_revision: 1, payload: { help_id: 'help:101', decision: 'approve' } },
+        });
+      } catch (err) {
+        originalFailure = err;
+        throw err;
+      } finally {
+        await bag.dispose(originalFailure);
+      }
+    },
+    45_000,
   );
 
   test('ResourceBag.dispose isolates cleanup errors and preserves primary error', async () => {

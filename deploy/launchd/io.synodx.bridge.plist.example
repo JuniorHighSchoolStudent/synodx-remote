@@ -9,7 +9,12 @@
     readable only by that account (chown to the LaunchAgent user; chmod 600
     /etc/synodx/bridge.env). Node 24 loads it via the env-file flag in
     ProgramArguments at launch time; all secrets and endpoints come from the
-    env file, so never embed them in this plist.
+    env file, so never embed them in this plist. The env file also holds
+    optional host-only WebPush VAPID values (WEBPUSH_VAPID_PUBLIC_KEY,
+    WEBPUSH_VAPID_PRIVATE_KEY, WEBPUSH_VAPID_SUBJECT) and WeCom callback
+    values (WECOM_CORP_ID, WECOM_ENABLE_INTERACTIVE_BUTTONS,
+    WECOM_CALLBACK_TOKEN, WECOM_ENCODING_AES_KEY, WECOM_USERID_BINDINGS_JSON,
+    WECOM_CALLBACK_DEADLINE_MS, WECOM_MAX_SKEW_SEC).
   -->
   <key>ProgramArguments</key>
   <array>
