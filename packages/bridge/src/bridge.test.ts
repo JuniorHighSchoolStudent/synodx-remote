@@ -6258,21 +6258,50 @@ describe('WP-S6-3 R3 audit regressions (REV-001..011 + SUP-001..002)', () => {
             waitSpy.mockRestore();
           }
         } else {
-          const t0 = Date.now();
-          await expect(store.revokeDeviceWithEpochAsync('dev-1', { timeoutMs: 0 }))
-            .rejects.toThrow('state_lock_timeout');
-          expect(Date.now() - t0).toBeLessThan(50); // immediate, well before the 3000ms default
-          expect(store.getDevice('dev-1')?.revoked).toBe(false);
-          // Control: without { timeoutMs: 0 } the call waits for the 20ms release and succeeds.
-          const releaseTimer = setTimeout(releaseLock, 20);
-          await expect(store.revokeDeviceWithEpochAsync('dev-1'))
-            .resolves.toMatchObject({ revoked: true, revokedKeyEpoch: 1 });
-          clearTimeout(releaseTimer);
+          let lockReleased = false;
+          // Schedule the competing release BEFORE the { timeoutMs: 0 } call so the rejection
+          // is deterministically proven to precede lock release (zero wall-clock assertions).
+          const releaseTimer = setTimeout(() => {
+            lockReleased = true;
+            releaseLock();
+          }, 20);
+          try {
+            await expect(store.revokeDeviceWithEpochAsync('dev-1', { timeoutMs: 0 }))
+              .rejects.toThrow('state_lock_timeout');
+            expect(lockReleased).toBe(false);
+            expect(store.getDevice('dev-1')?.revoked).toBe(false);
+            // Control: without { timeoutMs: 0 } the call waits for the 20ms release and commits.
+            await expect(store.revokeDeviceWithEpochAsync('dev-1'))
+              .resolves.toMatchObject({ revoked: true, revokedKeyEpoch: 1 });
+            expect(lockReleased).toBe(true);
+            expect(store.getDevice('dev-1')?.revoked).toBe(true);
+          } finally {
+            clearTimeout(releaseTimer);
+          }
         }
       } finally {
         releaseLock();
         await holder;
       }
+      // Uncontended { timeoutMs: 0 } must still succeed on both sync and async revoke paths.
+      const freshSyncId = 'dev-fresh-sync';
+      const freshAsyncId = 'dev-fresh-async';
+      store.registerDevice({
+        deviceId: freshSyncId, deviceToken: 'tok-fresh-sync',
+        clientPublicKey: (await generateX25519KeyPair()).publicKey, role: 'owner',
+      });
+      store.registerDevice({
+        deviceId: freshAsyncId, deviceToken: 'tok-fresh-async',
+        clientPublicKey: (await generateX25519KeyPair()).publicKey, role: 'owner',
+      });
+      expect(store.getDevice(freshSyncId)?.revoked).toBe(false);
+      expect(store.getDevice(freshAsyncId)?.revoked).toBe(false);
+      expect(store.revokeDeviceWithEpoch(freshSyncId, { timeoutMs: 0 }))
+        .toMatchObject({ revoked: true, revokedKeyEpoch: 1 });
+      expect(store.getDevice(freshSyncId)).toMatchObject({ revoked: true, keyEpoch: 1 });
+      expect(await store.revokeDeviceWithEpochAsync(freshAsyncId, { timeoutMs: 0 }))
+        .toMatchObject({ revoked: true, revokedKeyEpoch: 1 });
+      expect(store.getDevice(freshAsyncId)).toMatchObject({ revoked: true, keyEpoch: 1 });
     }
   });
 
@@ -6513,6 +6542,7 @@ describe('WP-S6-3 R3 audit regressions (REV-001..011 + SUP-001..002)', () => {
   it('S6-WP3-R6-REV-003: controller-prep virtual clock and post-auth expiry guard', async () => {
     const deadlineAtMs = 100;
     vi.useFakeTimers();
+    const RealSetTimeout = globalThis.setTimeout;
     const commitSpy = vi.spyOn(BoundedEventDeduper.prototype, 'commit');
     const abortSpy = vi.spyOn(BoundedEventDeduper.prototype, 'abort');
     const setSpy = vi.spyOn(globalThis, 'setTimeout');
@@ -6689,6 +6719,47 @@ describe('WP-S6-3 R3 audit regressions (REV-001..011 + SUP-001..002)', () => {
         });
         expect(ctx.getRpcCalls()).toBe(1);
         expect(commitSpy).toHaveBeenCalledTimes(commitBefore + 1);
+        expect(vi.getTimerCount()).toBe(0);
+      }
+
+      // Case F: virtual clock crosses the receipt deadline inside the very setTimeout call
+      // that installs the deadline timer (between sampling timerDelayMs and returning the handle).
+      {
+        globalThis.AbortController = RealAbortController;
+        const ctx = await setup({});
+        const commitBefore = commitSpy.mock.calls.length;
+        const abortBefore = abortSpy.mock.calls.length;
+        const clearStart = clearSpy.mock.calls.length;
+        let injected = false;
+        const prevSetTimeout = globalThis.setTimeout;
+        try {
+          globalThis.setTimeout = ((handler: (...args: unknown[]) => void, timeout?: number, ...args: unknown[]) => {
+            if (!injected) {
+              injected = true;
+              vi.setSystemTime(Date.now() + 120); // past the receipt deadline before the handle is returned
+            }
+            return RealSetTimeout(handler, timeout, ...args);
+          }) as typeof setTimeout;
+          expect(await ctx.handler.handleRequest(ctx.post('cb-f', 'msg-f'))).toMatchObject({
+            status: 503, content_type: 'text/plain; charset=utf-8', body: 'retry_later',
+          });
+        } finally {
+          globalThis.setTimeout = prevSetTimeout;
+        }
+        expect(injected).toBe(true);
+        expect(ctx.getRpcCalls()).toBe(0);
+        expect(abortSpy).toHaveBeenCalledTimes(abortBefore + 1);
+        expect(abortSpy.mock.calls[abortBefore]?.[0]).toBe('msgid:msg-f');
+        expect(commitSpy).toHaveBeenCalledTimes(commitBefore);
+        expect(clearSpy.mock.calls.slice(clearStart)).toHaveLength(1); // installed deadline timer cleaned up
+        expect(vi.getTimerCount()).toBe(0);
+        ctx.allowRpcSuccess();
+        expect(await ctx.handler.handleRequest(ctx.post('cb-f-retry', 'msg-f'))).toMatchObject({
+          status: 200, body: 'success',
+        });
+        expect(ctx.getRpcCalls()).toBe(1);
+        expect(commitSpy).toHaveBeenCalledTimes(commitBefore + 1);
+        expect(abortSpy).toHaveBeenCalledTimes(abortBefore + 1);
         expect(vi.getTimerCount()).toBe(0);
       }
     } finally {
