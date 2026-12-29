@@ -545,7 +545,11 @@ function verifyExtractedManifestsAndBase(extractDir, expectedVersion, context, v
 function verifyExtractedArchive(archiveAbs, expectedVersion, expectedDockerfileSha, violations, context = null) {
   const extractDir = mkdtempSync(path.join(os.tmpdir(), 'synodx-release-extract-'));
   try {
-    execFileSync('tar', ['-xzf', archiveAbs, '-C', extractDir], { stdio: ['ignore', 'pipe', 'pipe'] });
+    execFileSync('tar', ['-xz'], {
+      cwd: extractDir,
+      input: readFileSync(archiveAbs),
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
     verifyExtractedManifestsAndBase(extractDir, expectedVersion, context, violations);
     const dockerAbs = path.join(extractDir, 'deploy/Dockerfile');
     if (!existsSync(dockerAbs)) {
