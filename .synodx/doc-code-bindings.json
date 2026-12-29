@@ -16,7 +16,7 @@
         "package.json",
         "packages/bridge/src/cliCommands.ts"
       ],
-      "bound_code_digest": "f7a408a00e46599dcfd55fe44da4295d0205a59e201716a18ca4028534eb1846"
+      "bound_code_digest": "3c2920502fda00b38a6f7318e6284881a850d6ab1b2369bac495c2895557a59d"
     },
     {
       "doc_slot": "architecture_contract",
@@ -81,7 +81,7 @@
         "deploy/.env.example",
         "deploy/docker-compose.relay.yml"
       ],
-      "bound_code_digest": "03b1ae20ab3ce40c67666fc30f6ea105a52a38a6f0a654f9066dcdba8015d7c2"
+      "bound_code_digest": "236ec1bd6d4df2f41f8b2d790b0f18aef9261fbb07e6f105dd722f7dc9819fad"
     },
     {
       "doc_slot": "roadmap_plan",
