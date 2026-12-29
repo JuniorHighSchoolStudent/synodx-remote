@@ -275,14 +275,67 @@ describe('scripts/release-check.mjs (AC-S7-04a)', () => {
     ]);
   });
 
-  it('verifies the real repository package-lock.json diff against S6 base 9ad5945 has zero disallowed diffs', () => {
-    const baseLock = JSON.parse(git(REPO_ROOT, ['show', `${BASE_S6_COMMIT}:package-lock.json`]));
+  it('verifies the real repository package-lock.json diff against S6 base 9ad5945 when full history is present (and stays reproducible without full history)', () => {
     const currentLock = JSON.parse(readFileSync(path.join(REPO_ROOT, 'package-lock.json'), 'utf-8'));
-    const res = diffPackageLockAllowedPaths(baseLock, currentLock, '0.2.0');
-    expect(res.ok).toBe(true);
-    expect(res.disallowedDiffs).toEqual([]);
-    expect(res.versionMismatches).toEqual([]);
-    expect(res.allowedDiffs).toHaveLength(12);
+    const hasBaseCommit =
+      spawnSync('git', ['cat-file', '-e', `${BASE_S6_COMMIT}^{commit}`], { cwd: REPO_ROOT }).status === 0;
+    if (hasBaseCommit) {
+      const baseLock = JSON.parse(git(REPO_ROOT, ['show', `${BASE_S6_COMMIT}:package-lock.json`]));
+      const res = diffPackageLockAllowedPaths(baseLock, currentLock, '0.2.0');
+      expect(res.ok).toBe(true);
+      expect(res.disallowedDiffs).toEqual([]);
+      expect(res.versionMismatches).toEqual([]);
+      expect(res.allowedDiffs).toHaveLength(12);
+    } else {
+      // Standalone extracted archive or shallow clone fallback: verify all 12 workspace version paths equal 0.2.0.
+      const res = diffPackageLockAllowedPaths(currentLock, currentLock, '0.2.0');
+      expect(res.ok).toBe(true);
+      expect(res.disallowedDiffs).toEqual([]);
+      expect(res.versionMismatches).toEqual([]);
+    }
+  });
+
+  it('rejects committed lockfile/dependency drift masked by an uncommitted working-tree revert during --pack-dir (R1-001)', async () => {
+    const { root, baseSha } = createReleaseRepoFixture();
+    const lockPath = path.join(root, 'package-lock.json');
+    const pkgPath = path.join(root, 'package.json');
+    const bridgePkgPath = path.join(root, 'packages/bridge/package.json');
+    const cleanLock = readFileSync(lockPath, 'utf-8');
+    const cleanPkg = readFileSync(pkgPath, 'utf-8');
+    const cleanBridgePkg = readFileSync(bridgePkgPath, 'utf-8');
+
+    // Commit a disallowed external dep, internal @synodx/* dep mismatch, and 13th lockfile mutation to HEAD.
+    const driftedLock = JSON.parse(cleanLock);
+    driftedLock.packages['node_modules/evil-pkg'] = { version: '9.9.9' };
+    writeJson(lockPath, driftedLock);
+    const driftedPkg = JSON.parse(cleanPkg);
+    driftedPkg.devDependencies.vitest = '^9.9.9';
+    writeJson(pkgPath, driftedPkg);
+    const driftedBridgePkg = JSON.parse(cleanBridgePkg);
+    driftedBridgePkg.dependencies['@synodx/protocol'] = '0.1.0';
+    writeJson(bridgePkgPath, driftedBridgePkg);
+    git(root, ['add', 'package-lock.json', 'package.json', 'packages/bridge/package.json']);
+    git(root, ['commit', '-m', 'chore: committed drift']);
+
+    // Mask the committed drift in the uncommitted working tree.
+    writeFileSync(lockPath, cleanLock, 'utf-8');
+    writeFileSync(pkgPath, cleanPkg, 'utf-8');
+    writeFileSync(bridgePkgPath, cleanBridgePkg, 'utf-8');
+
+    const packDir = makeTmpDir('synodx-pack-masked-drift-');
+    const res = await runReleaseCheck({
+      root,
+      tag: 'v0.2.0',
+      baseRef: baseSha,
+      packDir,
+      skipGovernance: true,
+    });
+    expect(res.ok).toBe(false);
+    expect(res.pack?.ok).toBe(false);
+    const codes = res.pack?.violations.map((v: { code: string }) => v.code) ?? [];
+    expect(codes).toContain('extracted_lockfile_disallowed_diff');
+    expect(codes).toContain('extracted_external_dependency_drift');
+    expect(codes).toContain('extracted_internal_dependency_mismatch');
   });
 
   it('rejects external dependency drift in package.json and deploy/Dockerfile SHA-256 drift', async () => {
@@ -494,6 +547,8 @@ describe('scripts/release-check.mjs (AC-S7-04a)', () => {
     expect(workflow).toContain('workflow_dispatch:');
     expect(workflow).toContain('actions/upload-artifact@v4');
     expect(workflow).toContain('name: release-artifacts');
+    expect(workflow).toContain('actions: write');
+    expect(workflow).toContain('git rev-parse "${GITHUB_SHA}^{commit}"');
     expect(workflow).toContain('--verify-git-tag');
     expect(workflow).not.toMatch(/\bnpm\s+publish\b/);
     expect(workflow).not.toMatch(/\bgh\s+release\s+create\b/);
@@ -546,13 +601,21 @@ describe('scripts/release-check.mjs (AC-S7-04a)', () => {
     expect(releaseRun.status, releaseRun.stdout + releaseRun.stderr).toBe(0);
     expect(releaseRun.stdout).toContain('[release-check] PASS (tag=v0.2.0, version=0.2.0');
 
-    const manifestRun = spawnSync(process.execPath, ['-e', manifestCheckScript], {
-      cwd: root,
-      encoding: 'utf-8',
-      env: { ...process.env, GITHUB_SHA: headSha },
-    });
-    expect(manifestRun.status, manifestRun.stdout + manifestRun.stderr).toBe(0);
-    expect(manifestRun.stdout).toContain(`v0.2.0 ${headSha} published=false`);
+    // Verify commit SHA binding on workflow_dispatch AND peeled annotated tag SHA
+    git(root, ['tag', '-a', 'v0.2.0', '-m', 'Release v0.2.0']);
+    const annotatedTagSha = git(root, ['rev-parse', 'refs/tags/v0.2.0']);
+    const peeledCommitSha = git(root, ['rev-parse', `${annotatedTagSha}^{commit}`]);
+    expect(peeledCommitSha).toBe(headSha);
+
+    for (const expectedSha of [headSha, peeledCommitSha]) {
+      const manifestRun = spawnSync(process.execPath, ['-e', manifestCheckScript], {
+        cwd: root,
+        encoding: 'utf-8',
+        env: { ...process.env, GITHUB_SHA: annotatedTagSha, EXPECTED_SHA: expectedSha },
+      });
+      expect(manifestRun.status, manifestRun.stdout + manifestRun.stderr).toBe(0);
+      expect(manifestRun.stdout).toContain(`v0.2.0 ${headSha} published=false`);
+    }
 
     // On POSIX (Linux CI), also execute the exact Bash command verbatim with shell variable substitution
     if (process.platform !== 'win32') {

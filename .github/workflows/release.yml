@@ -190,6 +190,9 @@ jobs:
     name: Release Gate & Dry-Run Artifact Packing
     needs: [verify-suite, playwright-mobile-e2e, docker-smoke]
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: write
     steps:
       - name: Checkout repository (full history)
         uses: actions/checkout@v4
@@ -223,7 +226,9 @@ jobs:
 
       - name: Verify release manifest commit binding and dry-run invariant
         run: |
-          node -e "const fs = require('node:fs'); const m = JSON.parse(fs.readFileSync('release-dist/release-manifest.json', 'utf8')); if (m.commit_sha !== process.env.GITHUB_SHA) throw new Error('commit_sha_mismatch:' + m.commit_sha + '!==' + process.env.GITHUB_SHA); if (m.published !== false) throw new Error('published_must_be_false'); console.log('verified release-manifest.json:', m.tag, m.commit_sha, 'published=' + m.published);"
+          set -euo pipefail
+          EXPECTED_SHA="$(git rev-parse "${GITHUB_SHA}^{commit}")"
+          EXPECTED_SHA="${EXPECTED_SHA}" node -e "const fs = require('node:fs'); const m = JSON.parse(fs.readFileSync('release-dist/release-manifest.json', 'utf8')); const expected = process.env.EXPECTED_SHA || process.env.GITHUB_SHA; if (m.commit_sha !== expected) throw new Error('commit_sha_mismatch:' + m.commit_sha + '!==' + expected); if (m.published !== false) throw new Error('published_must_be_false'); console.log('verified release-manifest.json:', m.tag, m.commit_sha, 'published=' + m.published);"
 
       - name: Upload release artifacts (dry-run, published=false)
         uses: actions/upload-artifact@v4

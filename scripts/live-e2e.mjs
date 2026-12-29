@@ -1296,6 +1296,79 @@ async function startS7MockCore(hostId) {
   };
 }
 
+const S7_VIEWER_INBOX_TOP_KEYS = new Set([
+  'project_id',
+  'dispatch_state',
+  'inbox_revision',
+  'help_requests',
+  'viewer',
+  'redacted',
+]);
+
+const S7_VIEWER_INBOX_ITEM_KEYS = new Set([
+  'help_id',
+  'project_id',
+  'status',
+  'title',
+  'question',
+  'created_at',
+  'updated_at',
+  'redacted',
+]);
+
+function assertS7ViewerInboxStrictSubset(body, secrets) {
+  assert(body && typeof body === 'object' && !Array.isArray(body), 's7_viewer_inbox_not_object');
+  const unexpectedTop = Object.keys(body).filter((k) => !S7_VIEWER_INBOX_TOP_KEYS.has(k));
+  assert(unexpectedTop.length === 0, `s7_viewer_inbox_unexpected_top_keys:${unexpectedTop.join(',')}`);
+  assert(body.viewer === true && body.redacted === true, 's7_viewer_inbox_flags_missing');
+  assert(typeof body.inbox_revision === 'number', 's7_viewer_inbox_revision_missing');
+  assert(Array.isArray(body.help_requests) && body.help_requests.length > 0, 's7_viewer_inbox_empty_help_requests');
+  for (const h of body.help_requests) {
+    assert(h && typeof h === 'object' && !Array.isArray(h), 's7_viewer_inbox_item_not_object');
+    const unexpectedItem = Object.keys(h).filter((k) => !S7_VIEWER_INBOX_ITEM_KEYS.has(k));
+    assert(unexpectedItem.length === 0, `s7_viewer_inbox_unexpected_item_keys:${unexpectedItem.join(',')}`);
+    assert(typeof h.help_id === 'string' && h.help_id.length > 0, 's7_viewer_inbox_help_id_missing');
+    assert(h.title === '待处理求助（访客只读摘要）', `s7_viewer_inbox_unexpected_title:${String(h.title)}`);
+    assert(h.question === '' && h.redacted === true, 's7_viewer_inbox_not_redacted');
+  }
+  assertNoSecretsInJson(body, secrets, 's7_viewer_inbox_unrest');
+}
+
+function assertS7ViewerInboxNegativeFixtures() {
+  const validFixture = {
+    inbox_revision: 1,
+    viewer: true,
+    redacted: true,
+    help_requests: [
+      {
+        help_id: 'help-1',
+        status: 'open',
+        title: '待处理求助（访客只读摘要）',
+        question: '',
+        redacted: true,
+      },
+    ],
+  };
+  assertS7ViewerInboxStrictSubset(validFixture, []);
+  let rejectedTop = false;
+  try {
+    assertS7ViewerInboxStrictSubset({ ...validFixture, actor_id: 'owner-leak' }, []);
+  } catch (err) {
+    rejectedTop = String(err.message).includes('s7_viewer_inbox_unexpected_top_keys:actor_id');
+  }
+  assert(rejectedTop, 's7_viewer_inbox_top_allowlist_negative_failed');
+  let rejectedItem = false;
+  try {
+    assertS7ViewerInboxStrictSubset({
+      ...validFixture,
+      help_requests: [{ ...validFixture.help_requests[0], raw_prompt: 'secret-leak' }],
+    }, []);
+  } catch (err) {
+    rejectedItem = String(err.message).includes('s7_viewer_inbox_unexpected_item_keys:raw_prompt');
+  }
+  assert(rejectedItem, 's7_viewer_inbox_item_allowlist_negative_failed');
+}
+
 async function assertS7ViewerParity(opts) {
   const {
     clientUnrest, clientRest, allowedProject, coreViewerFeed,
@@ -1355,12 +1428,8 @@ async function assertS7ViewerParity(opts) {
     path: '/api/v1/inbox', query: { project: allowedProject },
   }, 10000);
   assert(inboxUnrest.status === 200, `s7_viewer_inbox_unrest_not_200:${JSON.stringify(inboxUnrest.body)}`);
-  assert(inboxUnrest.body?.viewer === true && inboxUnrest.body?.redacted === true, 's7_viewer_inbox_flags_missing');
-  assert(Array.isArray(inboxUnrest.body?.help_requests) && inboxUnrest.body.help_requests.length > 0,
-    's7_viewer_inbox_empty_help_requests');
-  assert(inboxUnrest.body.help_requests.every((h) => h.question === '' && h.redacted === true),
-    's7_viewer_inbox_not_redacted');
-  assertNoSecretsInJson(inboxUnrest.body, secrets, 's7_viewer_inbox_unrest');
+  assertS7ViewerInboxStrictSubset(inboxUnrest.body, secrets);
+  assertS7ViewerInboxNegativeFixtures();
 }
 
 async function assertS7NegativeRejections(opts) {

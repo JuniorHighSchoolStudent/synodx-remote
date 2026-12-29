@@ -306,7 +306,7 @@ async function verifyVersionParity(repoRoot, targetVersion) {
   return { ok: violations.length === 0, targetVersion, protocolCompatMatrix, violations };
 }
 
-function verifyBaseRefInvariance(repoRoot, baseRef, targetVersion) {
+function verifyBaseRefInvariance(repoRoot, baseRef, targetVersion, targetTreeRoot = repoRoot) {
   const violations = [];
   let baseCommit;
   try {
@@ -322,7 +322,7 @@ function verifyBaseRefInvariance(repoRoot, baseRef, targetVersion) {
     };
   }
   const baseLock = JSON.parse(runGitText(repoRoot, ['show', `${baseCommit}:package-lock.json`]));
-  const currentLock = JSON.parse(readFileSync(path.join(repoRoot, 'package-lock.json'), 'utf-8'));
+  const currentLock = JSON.parse(readFileSync(path.join(targetTreeRoot, 'package-lock.json'), 'utf-8'));
   const lockfileDiff = diffPackageLockAllowedPaths(baseLock, currentLock, targetVersion);
   if (!lockfileDiff.ok) {
     violations.push({
@@ -333,7 +333,7 @@ function verifyBaseRefInvariance(repoRoot, baseRef, targetVersion) {
   }
   for (const rel of PACKAGE_MANIFEST_FILES) {
     const basePkg = JSON.parse(runGitText(repoRoot, ['show', `${baseCommit}:${rel}`]));
-    const currPkg = JSON.parse(readFileSync(path.join(repoRoot, rel), 'utf-8'));
+    const currPkg = JSON.parse(readFileSync(path.join(targetTreeRoot, rel), 'utf-8'));
     const baseDeps = JSON.stringify(extractExternalDepSnapshot(basePkg));
     const currDeps = JSON.stringify(extractExternalDepSnapshot(currPkg));
     if (baseDeps !== currDeps) {
@@ -341,7 +341,7 @@ function verifyBaseRefInvariance(repoRoot, baseRef, targetVersion) {
     }
   }
   const baseDockerSha = sha256Buf(runGitBuffer(repoRoot, ['show', `${baseCommit}:deploy/Dockerfile`]));
-  const currDockerSha = sha256File(path.join(repoRoot, 'deploy/Dockerfile'));
+  const currDockerSha = sha256File(path.join(targetTreeRoot, 'deploy/Dockerfile'));
   if (baseDockerSha !== currDockerSha) {
     violations.push({
       code: 'dockerfile_sha256_drift',
@@ -489,23 +489,59 @@ function verifyChecksumsFile(packDir, expectedFiles, violations) {
   }
 }
 
-function verifyExtractedArchive(archiveAbs, expectedVersion, expectedDockerfileSha, violations) {
+function verifyExtractedManifestsAndBase(extractDir, expectedVersion, context, violations) {
+  for (const rel of PACKAGE_MANIFEST_FILES) {
+    const abs = path.join(extractDir, rel);
+    if (!existsSync(abs)) {
+      violations.push({ code: 'extracted_missing_manifest', path: rel });
+      continue;
+    }
+    const pkg = JSON.parse(readFileSync(abs, 'utf-8'));
+    if (pkg.version !== expectedVersion) {
+      violations.push({ code: 'extracted_package_version_mismatch', path: rel, expected: expectedVersion, actual: pkg.version ?? null });
+    }
+    for (const section of ['dependencies', 'devDependencies']) {
+      for (const [depName, depSpec] of Object.entries(pkg[section] ?? {})) {
+        if (depName.startsWith('@synodx/') && depSpec !== expectedVersion) {
+          violations.push({
+            code: 'extracted_internal_dependency_mismatch',
+            path: rel,
+            dependency: depName,
+            expected: expectedVersion,
+            actual: depSpec,
+          });
+        }
+      }
+    }
+  }
+  const lockAbs = path.join(extractDir, 'package-lock.json');
+  if (!existsSync(lockAbs)) {
+    violations.push({ code: 'extracted_missing_lockfile' });
+  } else {
+    const lock = JSON.parse(readFileSync(lockAbs, 'utf-8'));
+    if (lock.version !== expectedVersion) {
+      violations.push({ code: 'extracted_lockfile_version_mismatch', expected: expectedVersion, actual: lock.version ?? null });
+    }
+  }
+  const extractedChangelog = verifyChangelogForRelease(extractDir, expectedVersion);
+  if (!extractedChangelog.ok) {
+    for (const v of extractedChangelog.violations) {
+      violations.push({ ...v, code: `extracted_${v.code}` });
+    }
+  }
+  if (context?.baseRef && context?.repoRoot && existsSync(lockAbs)) {
+    const extractedBase = verifyBaseRefInvariance(context.repoRoot, context.baseRef, expectedVersion, extractDir);
+    for (const v of extractedBase.violations) {
+      violations.push({ ...v, code: `extracted_${v.code}` });
+    }
+  }
+}
+
+function verifyExtractedArchive(archiveAbs, expectedVersion, expectedDockerfileSha, violations, context = null) {
   const extractDir = mkdtempSync(path.join(os.tmpdir(), 'synodx-release-extract-'));
   try {
     execFileSync('tar', ['-xzf', archiveAbs, '-C', extractDir], { stdio: ['ignore', 'pipe', 'pipe'] });
-    const pkgAbs = path.join(extractDir, 'package.json');
-    if (!existsSync(pkgAbs)) {
-      violations.push({ code: 'extracted_missing_package_json' });
-    } else {
-      const extractedPkg = JSON.parse(readFileSync(pkgAbs, 'utf-8'));
-      if (extractedPkg.version !== expectedVersion) {
-        violations.push({
-          code: 'extracted_package_version_mismatch',
-          expected: expectedVersion,
-          actual: extractedPkg.version ?? null,
-        });
-      }
-    }
+    verifyExtractedManifestsAndBase(extractDir, expectedVersion, context, violations);
     const dockerAbs = path.join(extractDir, 'deploy/Dockerfile');
     if (!existsSync(dockerAbs)) {
       violations.push({ code: 'extracted_missing_dockerfile' });
@@ -579,7 +615,7 @@ export function packAndVerifyRelease(options) {
   if (rereadManifest.published !== false || rereadManifest.commit_sha !== commitSha) {
     violations.push({ code: 'release_manifest_invariant_failed' });
   }
-  verifyExtractedArchive(archiveAbs, version, effectiveDockerfileSha, violations);
+  verifyExtractedArchive(archiveAbs, version, effectiveDockerfileSha, violations, { repoRoot, baseRef });
   return {
     ok: violations.length === 0,
     packDir: resolvedPackDir,
