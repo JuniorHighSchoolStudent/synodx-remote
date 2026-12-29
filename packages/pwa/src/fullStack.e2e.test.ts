@@ -816,12 +816,12 @@ describe('S5 Wave 2A mounted full-stack E2E', () => {
           }
         };
 
-        let baselines = captureBaselines();
         await clickAct(requireButton(fixture.container, '连接'));
         await act(async () => {
           setReactTextInput(requireInput(fixture!.container, '一键导入配对链接 / 二维码内容'), pairB.pairing_url!);
           await tick(20);
         });
+        let baselines = captureBaselines();
         await clickAct(requireButton(fixture.container, '导入配对'));
         await waitForDom(() => coreB.calls.some((c) => c.method === 'GET' && c.path === '/api/v1/mobile/feed'));
         expect(coreB.calls.find((c) => c.path === '/api/v1/mobile/feed')?.authorization).toBe('Bearer tok-b');
