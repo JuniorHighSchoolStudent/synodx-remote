@@ -2564,34 +2564,51 @@ def main() -> None:
             assert_true("S7 dual-tab approval" not in tab3.locator("body").inner_text(),
                         "s7_tab3_standby_unexpected_business_content")
 
-            # Negative measurement-path check: exercise real browser MutationObserver delay (>= 500ms) and verify budget fails.
-            tab3.evaluate(
-                """() => {
-                    const el = document.createElement('div');
-                    el.id = '__s7-delay-probe';
-                    el.textContent = 'SYNODX_DELAY_MARKER';
-                    document.body.appendChild(el);
-                }"""
+            # Negative measurement-path check: exercise real browser MutationObserver delay (>= 500ms)
+            # through measure_bidirectional_convergence in BOTH orderings (leader-before-standby and standby-before-leader).
+            for probe_page in (tab2, tab3):
+                probe_page.evaluate(
+                    """() => {
+                        const el = document.createElement('div');
+                        el.id = '__s7-delay-probe';
+                        el.textContent = 'SYNODX_DELAY_MARKER';
+                        document.body.appendChild(el);
+                    }"""
+                )
+            fast_arm = arm_browser_clear_probe(
+                tab2,
+                "SYNODX_DELAY_MARKER",
+                "document.getElementById('__s7-delay-probe') === null",
             )
             delay_arm = arm_browser_clear_probe(
                 tab3,
                 "SYNODX_DELAY_MARKER",
                 "document.getElementById('__s7-delay-probe') === null",
             )
+            assert_true(fast_arm.get("seenBefore") is True, "s7_fast_probe_marker_not_seen_before")
             assert_true(delay_arm.get("seenBefore") is True, "s7_delay_probe_marker_not_seen_before")
-            tab3.evaluate("() => { setTimeout(() => { document.getElementById('__s7-delay-probe')?.remove(); }, 550); }")
+            tab2.evaluate("() => { setTimeout(() => { document.getElementById('__s7-delay-probe')?.remove(); }, 10); }")
+            tab3.evaluate("() => { setTimeout(() => { document.getElementById('__s7-delay-probe')?.remove(); }, 600); }")
             wait_until(
-                lambda: read_browser_clear_probe(tab3).get("clearedAt") is not None,
+                lambda: read_browser_clear_probe(tab2).get("clearedAt") is not None
+                and read_browser_clear_probe(tab3).get("clearedAt") is not None,
                 3000, "s7_delay_probe_timeout",
             )
+            fast_probe = read_browser_clear_probe(tab2)
             delay_probe = read_browser_clear_probe(tab3)
-            measured_delay_ms = abs(float(delay_probe["clearedAt"]) - float(delay_probe["armedAt"]))
-            delayed_rejected = False
-            try:
-                assert_crosstab_clear_within_budget(measured_delay_ms, "negative_delayed_observer_probe")
-            except AssertionError:
-                delayed_rejected = True
-            assert_true(delayed_rejected, f"s7_crosstab_delayed_observer_not_rejected:{measured_delay_ms}")
+            for order_label, p_leader, p_standby in (
+                ("negative_delayed_standby_order", fast_probe, delay_probe),
+                ("negative_delayed_leader_order", delay_probe, fast_probe),
+            ):
+                delayed_rejected = False
+                try:
+                    measure_bidirectional_convergence(p_leader, p_standby, order_label)
+                except AssertionError:
+                    delayed_rejected = True
+                assert_true(
+                    delayed_rejected,
+                    f"s7_crosstab_{order_label}_not_rejected:{fast_probe}:{delay_probe}",
+                )
 
             # 7.5a: owner -> viewer downgrade cross-tab convergence (< 500ms) with pre-transition leader business text verified.
             tab2.get_by_role("button", name="审批", exact=False).first.click()
