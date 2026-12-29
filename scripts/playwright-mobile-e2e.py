@@ -2497,30 +2497,25 @@ def main() -> None:
             assert_true(reloaded_ticket == renewed_s7_ticket,
                         "s7_renewed_ticket_lost_after_reload")
 
-            # 7.5: < 500ms cross-tab screen clear on owner->viewer, 4004, and 4003 (browser-side MutationObserver timestamps).
-            def assert_crosstab_clear_within_budget(lag_ms: float, label: str, max_ms: float = 500.0) -> None:
-                assert_true(0.0 <= lag_ms < max_ms, f"{label}_exceeded_{int(max_ms)}ms:{lag_ms:.1f}")
+            # 7.5: < 500ms cross-tab convergence & leader DOM clearance on owner->viewer, 4004, and 4003.
+            def assert_crosstab_clear_within_budget(abs_delta_ms: float, label: str, max_ms: float = 500.0) -> None:
+                assert_true(0.0 <= abs_delta_ms < max_ms, f"{label}_exceeded_{int(max_ms)}ms:{abs_delta_ms:.1f}")
 
-            # Negative self-check: delayed clearance (>= 500ms) MUST fail the gate.
-            delayed_rejected = False
-            try:
-                assert_crosstab_clear_within_budget(501.0, "negative_delayed_probe")
-            except AssertionError:
-                delayed_rejected = True
-            assert_true(delayed_rejected, "s7_crosstab_budget_negative_check_failed")
-
-            def arm_browser_clear_probe(page, forbidden_text: str, state_predicate_js: str) -> None:
-                page.evaluate(
+            def arm_browser_clear_probe(page, forbidden_text: str, state_predicate_js: str) -> dict:
+                return page.evaluate(
                     """([forbidden, predSource]) => {
                         const pred = new Function('return Boolean(' + predSource + ');');
                         if (window.__s7ClearObs) {
                             try { window.__s7ClearObs.disconnect(); } catch {}
                         }
+                        const initialText = document.body ? (document.body.innerText || '') : '';
+                        const seenBefore = Boolean(forbidden && initialText.includes(forbidden));
+                        const armedAt = Date.now();
                         const check = () => {
                             const text = document.body ? (document.body.innerText || '') : '';
                             const textCleared = !forbidden || !text.includes(forbidden);
                             if (textCleared && pred()) {
-                                window.__s7ClearProbe = { clearedAt: Date.now(), textCleared: true };
+                                window.__s7ClearProbe = { armedAt, seenBefore, clearedAt: Date.now(), textCleared: true };
                                 if (window.__s7ClearObs) {
                                     try { window.__s7ClearObs.disconnect(); } catch {}
                                 }
@@ -2528,17 +2523,32 @@ def main() -> None:
                             }
                             return false;
                         };
-                        window.__s7ClearProbe = { clearedAt: null, textCleared: false };
-                        if (check()) return;
-                        const obs = new MutationObserver(() => { check(); });
-                        obs.observe(document.documentElement, { subtree: true, childList: true, characterData: true, attributes: true });
-                        window.__s7ClearObs = obs;
+                        window.__s7ClearProbe = { armedAt, seenBefore, clearedAt: null, textCleared: false };
+                        if (!check()) {
+                            const obs = new MutationObserver(() => { check(); });
+                            obs.observe(document.documentElement, { subtree: true, childList: true, characterData: true, attributes: true });
+                            window.__s7ClearObs = obs;
+                        }
+                        return { armedAt, seenBefore };
                     }""",
                     [forbidden_text, state_predicate_js],
                 )
 
             def read_browser_clear_probe(page) -> dict:
-                return page.evaluate("() => window.__s7ClearProbe || { clearedAt: null, textCleared: false }")
+                return page.evaluate("() => window.__s7ClearProbe || { armedAt: null, seenBefore: false, clearedAt: null, textCleared: false }")
+
+            def measure_bidirectional_convergence(leader_probe: dict, standby_probe: dict, label: str) -> dict:
+                t_leader = float(leader_probe["clearedAt"])
+                t_standby = float(standby_probe["clearedAt"])
+                signed_ms = t_standby - t_leader
+                abs_ms = abs(signed_ms)
+                assert_crosstab_clear_within_budget(abs_ms, label)
+                return {
+                    "leader_cleared_at_ms": int(t_leader),
+                    "standby_cleared_at_ms": int(t_standby),
+                    "abs_delta_ms": abs_ms,
+                    "signed_delta_ms": signed_ms,
+                }
 
             tab3 = context.new_page()
             tab3.goto(f"{pwa_base_url}/", wait_until="domcontentloaded")
@@ -2546,20 +2556,58 @@ def main() -> None:
                 lambda: tab3.locator(".app-shell").get_attribute("data-leadership-role") == "standby_other_tab",
                 15000, "s7_tab3_standby_timeout",
             )
+            # Explicitly verify standby-by-design invariant: standby opens zero host-s7 sockets and holds zero business content.
+            tab3_ws_opens = tab3.evaluate(
+                "() => (window.__synodxWsOpenUrls || []).filter((u) => u.includes('host_id=host-s7')).length"
+            )
+            assert_true(tab3_ws_opens == 0, f"s7_tab3_standby_opened_socket:{tab3_ws_opens}")
+            assert_true("S7 dual-tab approval" not in tab3.locator("body").inner_text(),
+                        "s7_tab3_standby_unexpected_business_content")
 
-            # 7.5a: owner -> viewer downgrade cross-tab convergence (< 500ms) with pre-transition business text verified.
+            # Negative measurement-path check: exercise real browser MutationObserver delay (>= 500ms) and verify budget fails.
+            tab3.evaluate(
+                """() => {
+                    const el = document.createElement('div');
+                    el.id = '__s7-delay-probe';
+                    el.textContent = 'SYNODX_DELAY_MARKER';
+                    document.body.appendChild(el);
+                }"""
+            )
+            delay_arm = arm_browser_clear_probe(
+                tab3,
+                "SYNODX_DELAY_MARKER",
+                "document.getElementById('__s7-delay-probe') === null",
+            )
+            assert_true(delay_arm.get("seenBefore") is True, "s7_delay_probe_marker_not_seen_before")
+            tab3.evaluate("() => { setTimeout(() => { document.getElementById('__s7-delay-probe')?.remove(); }, 550); }")
+            wait_until(
+                lambda: read_browser_clear_probe(tab3).get("clearedAt") is not None,
+                3000, "s7_delay_probe_timeout",
+            )
+            delay_probe = read_browser_clear_probe(tab3)
+            measured_delay_ms = abs(float(delay_probe["clearedAt"]) - float(delay_probe["armedAt"]))
+            delayed_rejected = False
+            try:
+                assert_crosstab_clear_within_budget(measured_delay_ms, "negative_delayed_observer_probe")
+            except AssertionError:
+                delayed_rejected = True
+            assert_true(delayed_rejected, f"s7_crosstab_delayed_observer_not_rejected:{measured_delay_ms}")
+
+            # 7.5a: owner -> viewer downgrade cross-tab convergence (< 500ms) with pre-transition leader business text verified.
             tab2.get_by_role("button", name="审批", exact=False).first.click()
             tab2.get_by_text("S7 dual-tab approval", exact=False).wait_for(state="visible", timeout=15000)
-            arm_browser_clear_probe(
+            arm_l_down = arm_browser_clear_probe(
                 tab2,
                 "S7 dual-tab approval",
                 "document.querySelector('.app-shell')?.getAttribute('data-session-role') === 'viewer' && document.querySelector('.app-shell')?.getAttribute('data-write-frozen') === 'true'",
             )
-            arm_browser_clear_probe(
+            arm_s_down = arm_browser_clear_probe(
                 tab3,
                 "S7 dual-tab approval",
                 "document.querySelector('.app-shell')?.getAttribute('data-session-role') === 'viewer'",
             )
+            assert_true(arm_l_down.get("seenBefore") is True, "s7_tab2_downgrade_missing_pre_content")
+            assert_true(arm_s_down.get("seenBefore") is False, "s7_tab3_downgrade_unexpected_pre_content")
             run_bridge_cli([
                 "update-device", "--device-id", "mobile-s7", "--role", "viewer",
                 "--state-dir", str(tmp_dir / "bridge-s7"), "--host-id", "host-s7",
@@ -2573,10 +2621,10 @@ def main() -> None:
                 lambda: read_browser_clear_probe(tab3).get("clearedAt") is not None,
                 5000, "s7_tab3_viewer_downgrade_timeout",
             )
-            p_down_l = read_browser_clear_probe(tab2)
-            p_down_s = read_browser_clear_probe(tab3)
-            downgrade_lag_ms = max(0.0, float(p_down_s["clearedAt"] - p_down_l["clearedAt"]))
-            assert_crosstab_clear_within_budget(downgrade_lag_ms, "s7_downgrade_crosstab_clear")
+            downgrade_timing = measure_bidirectional_convergence(
+                read_browser_clear_probe(tab2), read_browser_clear_probe(tab3), "s7_downgrade_crosstab_clear",
+            )
+            downgrade_lag_ms = downgrade_timing["abs_delta_ms"]
             assert_true("S7 dual-tab approval" not in tab2.locator("body").inner_text(),
                         "s7_tab2_viewer_business_text_not_cleared")
             assert_true("S7 dual-tab approval" not in tab3.locator("body").inner_text(),
@@ -2597,16 +2645,18 @@ def main() -> None:
             tab2.get_by_text("S7 dual-tab approval", exact=False).wait_for(state="visible", timeout=15000)
 
             # 7.5b: 4004 key_rotation_required cross-tab screen clear (< 500ms).
-            arm_browser_clear_probe(
+            arm_l_4004 = arm_browser_clear_probe(
                 tab2,
                 "S7 dual-tab approval",
                 "document.querySelector('[data-rotation-required=\"true\"]') !== null",
             )
-            arm_browser_clear_probe(
+            arm_s_4004 = arm_browser_clear_probe(
                 tab3,
                 "S7 dual-tab approval",
                 "document.querySelector('[data-rotation-required=\"true\"]') !== null",
             )
+            assert_true(arm_l_4004.get("seenBefore") is True, "s7_tab2_4004_missing_pre_content")
+            assert_true(arm_s_4004.get("seenBefore") is False, "s7_tab3_4004_unexpected_pre_content")
             rot_out = run_bridge_cli([
                 "rotate-host-key",
                 "--state-dir", str(tmp_dir / "bridge-s7"), "--host-id", "host-s7",
@@ -2624,10 +2674,10 @@ def main() -> None:
                 lambda: read_browser_clear_probe(tab3).get("clearedAt") is not None,
                 5000, "s7_tab3_4004_clear_timeout",
             )
-            p_4004_l = read_browser_clear_probe(tab2)
-            p_4004_s = read_browser_clear_probe(tab3)
-            rot_4004_lag_ms = max(0.0, float(p_4004_s["clearedAt"] - p_4004_l["clearedAt"]))
-            assert_crosstab_clear_within_budget(rot_4004_lag_ms, "s7_4004_crosstab_clear")
+            rot_4004_timing = measure_bidirectional_convergence(
+                read_browser_clear_probe(tab2), read_browser_clear_probe(tab3), "s7_4004_crosstab_clear",
+            )
+            rot_4004_lag_ms = rot_4004_timing["abs_delta_ms"]
             assert_true("S7 dual-tab approval" not in tab2.locator("body").inner_text(),
                         "s7_tab2_4004_screen_not_cleared")
             assert_true("S7 dual-tab approval" not in tab3.locator("body").inner_text(),
@@ -2652,17 +2702,23 @@ def main() -> None:
                 lambda: tab4.locator(".app-shell").get_attribute("data-leadership-role") == "standby_other_tab",
                 15000, "s7_tab4_standby_timeout",
             )
+            tab4_ws_opens = tab4.evaluate(
+                "() => (window.__synodxWsOpenUrls || []).filter((u) => u.includes('host_id=host-s7')).length"
+            )
+            assert_true(tab4_ws_opens == 0, f"s7_tab4_standby_opened_socket:{tab4_ws_opens}")
 
-            arm_browser_clear_probe(
+            arm_l_4003 = arm_browser_clear_probe(
                 tab2_rot,
                 "S7 dual-tab approval",
                 "(document.body?.innerText || '').includes('设备已被吊销')",
             )
-            arm_browser_clear_probe(
+            arm_s_4003 = arm_browser_clear_probe(
                 tab4,
                 "S7 dual-tab approval",
                 "(document.body?.innerText || '').includes('设备已被吊销')",
             )
+            assert_true(arm_l_4003.get("seenBefore") is True, "s7_tab2_4003_missing_pre_content")
+            assert_true(arm_s_4003.get("seenBefore") is False, "s7_tab4_4003_unexpected_pre_content")
             run_bridge_cli([
                 "revoke", "--device-id", "mobile-s7",
                 "--state-dir", str(tmp_dir / "bridge-s7"), "--host-id", "host-s7",
@@ -2676,10 +2732,10 @@ def main() -> None:
                 lambda: read_browser_clear_probe(tab4).get("clearedAt") is not None,
                 5000, "s7_tab4_4003_clear_timeout",
             )
-            p_4003_l = read_browser_clear_probe(tab2_rot)
-            p_4003_s = read_browser_clear_probe(tab4)
-            rev_4003_lag_ms = max(0.0, float(p_4003_s["clearedAt"] - p_4003_l["clearedAt"]))
-            assert_crosstab_clear_within_budget(rev_4003_lag_ms, "s7_4003_crosstab_clear")
+            rev_4003_timing = measure_bidirectional_convergence(
+                read_browser_clear_probe(tab2_rot), read_browser_clear_probe(tab4), "s7_4003_crosstab_clear",
+            )
+            rev_4003_lag_ms = rev_4003_timing["abs_delta_ms"]
             assert_true("S7 dual-tab approval" not in tab2_rot.locator("body").inner_text(),
                         "s7_tab2_4003_screen_not_cleared")
             assert_true("S7 dual-tab approval" not in tab4.locator("body").inner_text(),

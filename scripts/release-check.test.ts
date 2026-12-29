@@ -313,6 +313,7 @@ describe('scripts/release-check.mjs (AC-S7-04a)', () => {
     writeJson(pkgPath, driftedPkg);
     const driftedBridgePkg = JSON.parse(cleanBridgePkg);
     driftedBridgePkg.dependencies['@synodx/protocol'] = '0.1.0';
+    delete driftedBridgePkg.dependencies['@synodx/notifier'];
     writeJson(bridgePkgPath, driftedBridgePkg);
     git(root, ['add', 'package-lock.json', 'package.json', 'packages/bridge/package.json']);
     git(root, ['commit', '-m', 'chore: committed drift']);
@@ -336,6 +337,14 @@ describe('scripts/release-check.mjs (AC-S7-04a)', () => {
     expect(codes).toContain('extracted_lockfile_disallowed_diff');
     expect(codes).toContain('extracted_external_dependency_drift');
     expect(codes).toContain('extracted_internal_dependency_mismatch');
+    expect(
+      res.pack?.violations.some(
+        (v: { code: string; dependency?: string; actual?: unknown }) =>
+          v.code === 'extracted_internal_dependency_version_mismatch' &&
+          v.dependency === '@synodx/notifier' &&
+          v.actual === null,
+      ),
+    ).toBe(true);
   });
 
   it('rejects external dependency drift in package.json and deploy/Dockerfile SHA-256 drift', async () => {

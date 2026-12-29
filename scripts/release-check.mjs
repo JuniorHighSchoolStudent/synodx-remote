@@ -500,6 +500,11 @@ function verifyExtractedManifestsAndBase(extractDir, expectedVersion, context, v
     if (pkg.version !== expectedVersion) {
       violations.push({ code: 'extracted_package_version_mismatch', path: rel, expected: expectedVersion, actual: pkg.version ?? null });
     }
+    const internalViolations = [];
+    checkManifestInternalDeps(rel, pkg, expectedVersion, internalViolations);
+    for (const v of internalViolations) {
+      violations.push({ ...v, code: `extracted_${v.code}` });
+    }
     for (const section of ['dependencies', 'devDependencies']) {
       for (const [depName, depSpec] of Object.entries(pkg[section] ?? {})) {
         if (depName.startsWith('@synodx/') && depSpec !== expectedVersion) {
