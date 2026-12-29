@@ -9,6 +9,8 @@ import { createRoot, type Root } from 'react-dom/client';
 import { WebSocket as NodeWebSocket } from 'ws';
 import { describe, expect, it, test } from 'vitest';
 import {
+  REMOTE_SESSION_PATH,
+  REMOTE_TICKET_RENEW_PATH,
   WEBPUSH_SUBSCRIBE_PATH,
   WEBPUSH_VAPID_KEY_PATH,
   fromBase64Url,
@@ -33,10 +35,12 @@ import {
   generateVapidKeyPair,
 } from '@synodx/notifier';
 import { App, type AppProps, type WindowLike } from './App.js';
+import { ACCESS_FENCE_STORAGE_KEY, type BroadcastChannelFactory, type BroadcastChannelLike } from './lib/accessFence.js';
 import { loadHostProfileBook } from './lib/hostProfiles.js';
-import { loadOrCreateDeviceKeyPair } from './lib/keyStore.js';
+import { loadOrCreateDeviceKeyPair, type StorageLike } from './lib/keyStore.js';
 import { createApprovalSubmissionTracker } from './lib/offlineState.js';
-import { E2eeWssTransport, type LockManagerLike } from './lib/transport.js';
+import type { WebLockManagerLike, WebLockRequestOptions } from './lib/tabLeadership.js';
+import { E2eeWssTransport, type ConnectionProfile, type LockManagerLike, type RemoteTransport } from './lib/transport.js';
 import {
   readWebPushOwner,
   type PushRegistrationLike,
@@ -2452,4 +2456,1185 @@ describe('S6 Wave 2D live WebPush delivery & live approval tracker E2E (AC-S6-01
       await push.close();
     }
   });
+});
+
+interface SharedWebLockEntry {
+  signal?: AbortSignal;
+  run: () => void;
+  aborted: boolean;
+}
+
+function createSharedWebLockManager(): WebLockManagerLike {
+  const queues = new Map<string, SharedWebLockEntry[]>();
+  const held = new Set<string>();
+
+  const pump = (name: string) => {
+    if (held.has(name)) return;
+    const queue = queues.get(name);
+    while (queue && queue.length > 0) {
+      const next = queue.shift()!;
+      if (next.aborted) continue;
+      held.add(name);
+      next.run();
+      return;
+    }
+    if (queue && queue.length === 0) queues.delete(name);
+  };
+
+  return {
+    request<T>(
+      name: string,
+      options: WebLockRequestOptions,
+      callback: (lock: unknown) => Promise<T>,
+    ): Promise<T> {
+      if (options.signal?.aborted) {
+        return Promise.reject(Object.assign(new Error('lock_aborted'), { name: 'AbortError' }));
+      }
+      return new Promise<T>((resolve, reject) => {
+        const entry: SharedWebLockEntry = {
+          signal: options.signal,
+          aborted: false,
+          run: () => {
+            if (options.signal && onAbort) {
+              options.signal.removeEventListener('abort', onAbort);
+            }
+            Promise.resolve()
+              .then(() => callback({ name }))
+              .then(resolve, reject)
+              .finally(() => {
+                held.delete(name);
+                pump(name);
+              });
+          },
+        };
+        const onAbort = options.signal
+          ? () => {
+              entry.aborted = true;
+              const queue = queues.get(name);
+              if (queue) {
+                const idx = queue.indexOf(entry);
+                if (idx >= 0) queue.splice(idx, 1);
+              }
+              reject(Object.assign(new Error('lock_aborted'), { name: 'AbortError' }));
+            }
+          : null;
+        if (options.signal && onAbort) {
+          options.signal.addEventListener('abort', onAbort, { once: true });
+        }
+        const queue = queues.get(name) ?? [];
+        queue.push(entry);
+        queues.set(name, queue);
+        pump(name);
+      });
+    },
+  };
+}
+
+function createSharedBroadcastChannelHub(): {
+  factory: BroadcastChannelFactory;
+  setThrowOnPost: (flag: boolean) => void;
+} {
+  const channelsByName = new Map<string, Set<{
+    deliver: (msg: unknown) => void;
+    closed: boolean;
+  }>>();
+  let throwOnPost = false;
+
+  const factory: BroadcastChannelFactory = (name) => {
+    const listeners = new Set<(ev: { data: unknown }) => void>();
+    const peer = {
+      closed: false,
+      deliver: (msg: unknown) => {
+        if (peer.closed) return;
+        const ev = { data: JSON.parse(JSON.stringify(msg)) as unknown };
+        if (channel.onmessage) channel.onmessage(ev);
+        for (const fn of [...listeners]) fn(ev);
+      },
+    };
+    const peers = channelsByName.get(name) ?? new Set();
+    peers.add(peer);
+    channelsByName.set(name, peers);
+
+    const channel: BroadcastChannelLike = {
+      onmessage: null,
+      postMessage(message: unknown) {
+        if (throwOnPost) throw new Error('broadcast_post_failed');
+        for (const other of [...(channelsByName.get(name) ?? [])]) {
+          if (other !== peer && !other.closed) other.deliver(message);
+        }
+      },
+      addEventListener(_type, listener) { listeners.add(listener); },
+      removeEventListener(_type, listener) { listeners.delete(listener); },
+      close() {
+        peer.closed = true;
+        peers.delete(peer);
+        listeners.clear();
+      },
+    };
+    return channel;
+  };
+
+  return {
+    factory,
+    setThrowOnPost(flag: boolean) { throwOnPost = flag; },
+  };
+}
+
+function createTabWindow(
+  baseFixture: MiniWindowFixture,
+  options: { hash?: string; locks?: unknown } = {},
+): { windowTarget: WindowLike; container: MiniNode } {
+  const container = baseFixture.document.createElement('div');
+  baseFixture.document.body.appendChild(container);
+  const listeners = new Map<string, Set<(ev: Record<string, unknown>) => void>>();
+  const location = {
+    hash: options.hash ?? '',
+    pathname: '/app/',
+    search: '',
+    protocol: 'https:',
+    host: 'pwa.example',
+    origin: 'https://pwa.example',
+  };
+  const windowTarget: WindowLike = {
+    location,
+    navigator: { onLine: true, locks: options.locks },
+    document: baseFixture.document as unknown as WindowLike['document'],
+    history: {
+      replaceState(_data: unknown, _title: string, url?: string) {
+        if (typeof url !== 'string') return;
+        const parsed = new URL(url, location.origin);
+        location.hash = parsed.hash;
+        location.pathname = parsed.pathname;
+        location.search = parsed.search;
+      },
+    },
+    addEventListener(type, fn) {
+      if (!listeners.has(type)) listeners.set(type, new Set());
+      listeners.get(type)!.add(fn as unknown as (ev: Record<string, unknown>) => void);
+    },
+    removeEventListener(type, fn) {
+      listeners.get(type)?.delete(fn as unknown as (ev: Record<string, unknown>) => void);
+    },
+  };
+  return { windowTarget, container };
+}
+
+function firstAttrIn(root: MiniNode, name: string): string | null {
+  let found: string | null = null;
+  const walk = (node: MiniNode) => {
+    const value = node.getAttribute(name);
+    if (value !== null) found = value;
+    for (const child of node.childNodes) walk(child);
+  };
+  walk(root);
+  return found;
+}
+
+interface S7DynamicCore {
+  url: string;
+  calls: CoreCall[];
+  setVisibleProjects(ids: string[]): void;
+  close(): Promise<void>;
+}
+
+async function startS7DynamicCore(config: {
+  hostId: string;
+  initialProjects: string[];
+}): Promise<S7DynamicCore> {
+  const calls: CoreCall[] = [];
+  let visibleProjects = [...config.initialProjects];
+  const server = http.createServer((req, res) => {
+    void (async () => {
+      const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+      const query = Object.fromEntries(url.searchParams.entries());
+      let body: Record<string, unknown> = {};
+      if (req.method === 'POST') {
+        const chunks: Buffer[] = [];
+        for await (const chunk of req) {
+          chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk)));
+        }
+        try {
+          body = JSON.parse(Buffer.concat(chunks).toString('utf-8')) as Record<string, unknown>;
+        } catch {
+          body = {};
+        }
+      }
+      const requestedProject = query.project || visibleProjects[0] || 'proj-a';
+      let status = 200;
+      let payload: unknown = { ok: true };
+      if (req.method === 'GET' && url.pathname === '/api/v1/projects') {
+        payload = {
+          ok: true,
+          schema: 'synodx-projects-list/2',
+          revision: 1,
+          project_scope: { mode: 'all', project_ids: visibleProjects, restricted: false },
+          viewer_redacted: false,
+          data: {
+            projects: visibleProjects.map((id, idx) => ({
+              project_id: id,
+              display_name: id,
+              mode: 'active',
+              healthy: true,
+              is_primary: idx === 0,
+              target_root: `/secret/${id}`,
+              config_path: `/secret/${id}/synodx.json`,
+            })),
+            total: visibleProjects.length,
+            active_project_id: visibleProjects[0] ?? null,
+          },
+          empty_state: visibleProjects.length === 0 ? { code: 'no_visible_projects' } : null,
+        };
+      } else if (req.method === 'GET' && url.pathname === '/api/v1/mobile/feed') {
+        const snapshot: MobileFeedSnapshot = {
+          schema: MOBILE_FEED_SCHEMA,
+          host_id: config.hostId,
+          project_id: requestedProject,
+          dispatch_state: 'awaiting_owner',
+          inbox_revision: 1,
+          pending_approvals: [{
+            id: `help:${requestedProject}`,
+            kind: 'help_request',
+            title: `Secret owner approval ${requestedProject}`,
+            summary: `Secret owner summary ${requestedProject}`,
+            status: 'open',
+            expected_revision: 1,
+          }],
+          active_tasks: [{
+            id: `task:${requestedProject}`,
+            title: `Secret active task ${requestedProject}`,
+            stage: 'work',
+            status: 'running',
+          }],
+          latest_cursor: `ep-${requestedProject}:1`,
+        };
+        payload = snapshot;
+      } else if (req.method === 'POST' && url.pathname === '/api/v1/intents') {
+        payload = { ok: true };
+      } else if (req.method === 'POST' && url.pathname === '/api/v1/voice/transcribe') {
+        payload = { transcript: '语音测试指令' };
+      } else if (req.method === 'POST' && url.pathname === '/api/v1/voice/intake') {
+        payload = { ok: true };
+      } else {
+        status = 404;
+        payload = { error: 'not_found' };
+      }
+      calls.push({
+        method: req.method ?? 'GET',
+        path: url.pathname,
+        query,
+        authorization: String(req.headers.authorization ?? ''),
+        body,
+        status,
+      });
+      res.writeHead(status, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(payload));
+    })().catch(() => {
+      if (!res.headersSent) res.writeHead(500).end('{}');
+      else res.end();
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+  const port = (server.address() as AddressInfo).port;
+  return {
+    url: `http://127.0.0.1:${port}`,
+    calls,
+    setVisibleProjects(ids: string[]) { visibleProjects = [...ids]; },
+    close: () => new Promise<void>((resolve) => {
+      server.close(() => resolve());
+      server.closeAllConnections?.();
+    }),
+  };
+}
+
+describe('S7 mounted dual-tab PWA + live Relay + live Bridge full-stack E2E', () => {
+  it(
+    '1. dual-tab single-lock leader election (zero 4001), leader close takeover, and cross-tab 4004 & 4003 clear + WebPush cleanup',
+    async () => {
+      const bag = new ResourceBag();
+      let originalFailure: unknown = undefined;
+      const originalNavigator = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+      const originalNotification = Object.getOwnPropertyDescriptor(globalThis, 'Notification');
+      try {
+        if (originalNavigator) {
+          Object.defineProperty(globalThis, 'navigator', {
+            value: { userAgent: 'node' }, configurable: true, writable: true,
+          });
+        }
+        bag.add(() => {
+          if (originalNavigator) Object.defineProperty(globalThis, 'navigator', originalNavigator);
+          else delete (globalThis as Record<string, unknown>).navigator;
+        });
+        Object.defineProperty(globalThis, 'Notification', {
+          value: { permission: 'granted', requestPermission: async () => 'granted' },
+          configurable: true, writable: true,
+        });
+        bag.add(() => {
+          if (originalNotification) Object.defineProperty(globalThis, 'Notification', originalNotification);
+          else delete (globalThis as Record<string, unknown>).Notification;
+        });
+        const mediaEnv = createFakeMediaRecorderEnv();
+        bag.add(() => mediaEnv.restore());
+
+        const stateDir = mkdtempSync(path.join(os.tmpdir(), 'synodx-s7-dualtab-'));
+        bag.add(() => rmSync(stateDir, { recursive: true, force: true }));
+        const core = await startS7DynamicCore({ hostId: 'host-s7-dual', initialProjects: ['proj-dual'] });
+        bag.add(() => core.close());
+        const relay = createBlindRelayServer({ hostSecret: HOST_SECRET, ticketSecret: TICKET_SECRET });
+        const bound = await relay.listen(0, '127.0.0.1');
+        bag.add(() => relay.close({ drainTimeoutMs: 50 }));
+
+        const storage = createMemoryStorage();
+        const locks = createSerialLockManager();
+        const leaderLocks = createSharedWebLockManager();
+        const bcHub = createSharedBroadcastChannelHub();
+        const deviceKeys = await loadOrCreateDeviceKeyPair(storage, locks);
+
+        const pairRes = await runBridgeCliCommand([
+          'pair', '--device-id', 'mob-dual-1', '--client-pubkey', deviceKeys.publicKey,
+          '--role', 'owner', '--device-token', 'tok-dual',
+          '--relay-ws-url', bound.wsUrl, '--pwa-base-url', PWA_BASE_URL,
+          '--state-dir', stateDir, '--host-id', 'host-s7-dual',
+        ], { ...process.env, RELAY_TICKET_SECRET: TICKET_SECRET });
+        expect(pairRes.exitCode, pairRes.stderr).toBe(0);
+        const pairOut = JSON.parse(pairRes.stdout) as PairCliOutput;
+
+        const vapidKeys = generateVapidKeyPair();
+        const coordinator = new WebPushSubscriptionCoordinator(stateDir);
+        const store = await HostBridgeStore.openExisting(stateDir, 'host-s7-dual');
+        const bridge = new HostOutboundBridge({
+          relayWsUrl: bound.wsUrl,
+          relayHostSecret: HOST_SECRET,
+          relayTicketSecret: TICKET_SECRET,
+          localSynodxUrl: core.url,
+          store,
+          webPushCoordinator: coordinator,
+          webPushVapidPublicKey: vapidKeys.publicKey,
+          webPushAllowLoopbackEndpoint: true,
+          pingIntervalMs: 60_000,
+        });
+        bag.add(() => bridge.stop());
+        await bridge.start();
+
+        const fixture = installMiniWindow({ hash: pairOut.pairing_fragment, storage });
+        bag.add(() => fixture.dispose());
+
+        const closeCodes: number[] = [];
+        let createdSockets = 0;
+        const makeTransport = (profile: ConnectionProfile) => new E2eeWssTransport(profile, {
+          storage,
+          locks,
+          wsFactory: (url) => {
+            createdSockets += 1;
+            const sock = createNodeWsAdapter(NodeWebSocket as never)(url);
+            let origClose: ((ev: { code?: number; reason?: string }) => void) | null = null;
+            Object.defineProperty(sock, 'onclose', {
+              configurable: true,
+              get: () => ((ev: { code?: number; reason?: string }) => {
+                closeCodes.push(ev.code ?? 0);
+                origClose?.(ev);
+              }),
+              set: (fn: ((ev: { code?: number; reason?: string }) => void) | null) => { origClose = fn; },
+            });
+            return sock;
+          },
+          reconnectDelayMs: 50,
+        });
+
+        let unsubscribeCalls = 0;
+        let currentSub: PushSubscriptionLike | null = null;
+        const dualP256dh = randomBytes(65);
+        dualP256dh[0] = 0x04;
+        const pushRegistration: PushRegistrationLike = {
+          pushManager: {
+            getSubscription: async () => currentSub,
+            subscribe: async (opts) => {
+              currentSub = {
+                endpoint: 'http://127.0.0.1:9999/push/dual-1',
+                options: { applicationServerKey: opts.applicationServerKey },
+                toJSON: () => ({
+                  endpoint: 'http://127.0.0.1:9999/push/dual-1',
+                  keys: { p256dh: toBase64Url(dualP256dh), auth: toBase64Url(randomBytes(16)) },
+                }),
+                unsubscribe: async () => {
+                  unsubscribeCalls += 1;
+                  currentSub = null;
+                  return true;
+                },
+              };
+              return currentSub;
+            },
+          },
+        };
+
+        // Mount Tab 1 (becomes leader) & enable WebPush.
+        const tab1 = createTabWindow(fixture, { hash: pairOut.pairing_fragment, locks: leaderLocks });
+        const root1 = createRoot(tab1.container as unknown as Element);
+        let root1Mounted = true;
+        bag.add(async () => {
+          if (root1Mounted) {
+            root1Mounted = false;
+            await act(async () => { root1.unmount(); });
+          }
+        });
+        await act(async () => {
+          root1.render(createElement(App as FunctionComponent<AppProps>, {
+            storage, locks, leaderLocks,
+            broadcastChannelFactory: bcHub.factory,
+            windowTarget: tab1.windowTarget,
+            pushRegistration,
+            transportFactory: makeTransport,
+          }));
+          await tick(40);
+        });
+        await waitForDom(() => firstAttrIn(tab1.container, 'data-leadership-role') === 'leader'
+          && tab1.container.textContent.includes('proj-dual'));
+        expect(createdSockets).toBe(1);
+
+        // Enable WebPush on Tab 1 so we verify terminal fence cleanup.
+        await clickAct(requireButton(tab1.container, '连接'));
+        await waitForDom(() => {
+          const toggle = findButtonByText(tab1.container, '开启 WebPush 通知');
+          return toggle !== null
+            && !((toggle as unknown as { disabled?: boolean }).disabled === true || toggle.hasAttribute('disabled'));
+        });
+        await clickAct(requireButton(tab1.container, '开启 WebPush 通知'));
+        await waitForDom(() => readWebPushOwner(storage) !== null);
+
+        // Mount Tab 2 on the same storage + Web Locks -> stays standby_other_tab, zero extra sockets, zero 4001!
+        const tab2 = createTabWindow(fixture, { locks: leaderLocks });
+        const root2 = createRoot(tab2.container as unknown as Element);
+        bag.add(async () => { await act(async () => { root2.unmount(); }); });
+        await act(async () => {
+          root2.render(createElement(App as FunctionComponent<AppProps>, {
+            storage, locks, leaderLocks,
+            broadcastChannelFactory: bcHub.factory,
+            windowTarget: tab2.windowTarget,
+            pushRegistration,
+            transportFactory: makeTransport,
+          }));
+          await tick(60);
+        });
+        await waitForDom(() => firstAttrIn(tab2.container, 'data-leadership-role') === 'standby_other_tab');
+        expect(createdSockets).toBe(1);
+        expect(closeCodes.includes(4001)).toBe(false);
+        expect(relay.stats().onlineClients).toBe(1);
+
+        // Close (unmount) Tab 1 -> Tab 2 instantly takes over leader lock and renders live feed!
+        root1Mounted = false;
+        await act(async () => { root1.unmount(); await tick(40); });
+        await waitForDom(() => firstAttrIn(tab2.container, 'data-leadership-role') === 'leader'
+          && tab2.container.textContent.includes('proj-dual'));
+        expect(closeCodes.includes(4001)).toBe(false);
+        expect(relay.stats().onlineClients).toBe(1);
+
+        // Mount Tab 3 as standby while Tab 2 is leader.
+        const tab3 = createTabWindow(fixture, { locks: leaderLocks });
+        const root3 = createRoot(tab3.container as unknown as Element);
+        bag.add(async () => { await act(async () => { root3.unmount(); }); });
+        await act(async () => {
+          root3.render(createElement(App as FunctionComponent<AppProps>, {
+            storage, locks, leaderLocks,
+            broadcastChannelFactory: bcHub.factory,
+            windowTarget: tab3.windowTarget,
+            pushRegistration,
+            transportFactory: makeTransport,
+          }));
+          await tick(40);
+        });
+        await waitForDom(() => firstAttrIn(tab3.container, 'data-leadership-role') === 'standby_other_tab');
+
+        // Cross-tab 4004 key_rotation_required: both Tab 2 and Tab 3 immediately clear screen + WebPush cleaned up!
+        const rotRes = await runBridgeCliCommand([
+          'rotate-host-key', '--state-dir', stateDir, '--host-id', 'host-s7-dual',
+          '--relay-ws-url', bound.wsUrl, '--pwa-base-url', PWA_BASE_URL,
+        ], { ...process.env, RELAY_TICKET_SECRET: TICKET_SECRET });
+        expect(rotRes.exitCode, rotRes.stderr).toBe(0);
+        await bridge.reconcileState();
+        await waitForDom(() => firstAttrIn(tab2.container, 'data-rotation-required') === 'true'
+          && firstAttrIn(tab3.container, 'data-rotation-required') === 'true');
+        expect(tab2.container.textContent).not.toContain('Secret active task proj-dual');
+        expect(tab3.container.textContent).not.toContain('Secret active task proj-dual');
+        await waitForDom(() => readWebPushOwner(storage) === null && unsubscribeCalls >= 1);
+
+        // Cross-tab 4003 channel_revoked on a fresh host + 2 tabs.
+        const stateDirRev = mkdtempSync(path.join(os.tmpdir(), 'synodx-s7-dualrev-'));
+        bag.add(() => rmSync(stateDirRev, { recursive: true, force: true }));
+        const storageRev = createMemoryStorage();
+        const locksRev = createSerialLockManager();
+        const leaderLocksRev = createSharedWebLockManager();
+        const bcRev = createSharedBroadcastChannelHub();
+        const revKeys = await loadOrCreateDeviceKeyPair(storageRev, locksRev);
+        const revPairRes = await runBridgeCliCommand([
+          'pair', '--device-id', 'mob-rev-1', '--client-pubkey', revKeys.publicKey,
+          '--role', 'owner', '--device-token', 'tok-rev',
+          '--relay-ws-url', bound.wsUrl, '--pwa-base-url', PWA_BASE_URL,
+          '--state-dir', stateDirRev, '--host-id', 'host-s7-rev',
+        ], { ...process.env, RELAY_TICKET_SECRET: TICKET_SECRET });
+        expect(revPairRes.exitCode).toBe(0);
+        const revPairOut = JSON.parse(revPairRes.stdout) as PairCliOutput;
+        const coreRev = await startS7DynamicCore({ hostId: 'host-s7-rev', initialProjects: ['proj-rev'] });
+        bag.add(() => coreRev.close());
+        const storeRev = await HostBridgeStore.openExisting(stateDirRev, 'host-s7-rev');
+        const bridgeRev = new HostOutboundBridge({
+          relayWsUrl: bound.wsUrl,
+          relayHostSecret: HOST_SECRET,
+          localSynodxUrl: coreRev.url,
+          store: storeRev,
+          pingIntervalMs: 60_000,
+        });
+        bag.add(() => bridgeRev.stop());
+        await bridgeRev.start();
+
+        const tabR1 = createTabWindow(fixture, { hash: revPairOut.pairing_fragment, locks: leaderLocksRev });
+        const tabR2 = createTabWindow(fixture, { locks: leaderLocksRev });
+        const rootR1 = createRoot(tabR1.container as unknown as Element);
+        const rootR2 = createRoot(tabR2.container as unknown as Element);
+        bag.add(async () => { await act(async () => { rootR1.unmount(); rootR2.unmount(); }); });
+        const makeRevTransport = (profile: ConnectionProfile) => new E2eeWssTransport(profile, {
+          storage: storageRev, locks: locksRev,
+          wsFactory: createNodeWsAdapter(NodeWebSocket as never), reconnectDelayMs: 50,
+        });
+        await act(async () => {
+          rootR1.render(createElement(App as FunctionComponent<AppProps>, {
+            storage: storageRev, locks: locksRev, leaderLocks: leaderLocksRev,
+            broadcastChannelFactory: bcRev.factory, windowTarget: tabR1.windowTarget,
+            transportFactory: makeRevTransport,
+          }));
+          await tick(40);
+        });
+        await waitForDom(() => tabR1.container.textContent.includes('Secret active task proj-rev'));
+        await act(async () => {
+          rootR2.render(createElement(App as FunctionComponent<AppProps>, {
+            storage: storageRev, locks: locksRev, leaderLocks: leaderLocksRev,
+            broadcastChannelFactory: bcRev.factory, windowTarget: tabR2.windowTarget,
+            transportFactory: makeRevTransport,
+          }));
+          await tick(40);
+        });
+        await waitForDom(() => firstAttrIn(tabR2.container, 'data-leadership-role') === 'standby_other_tab');
+
+        const revCli = await runBridgeCliCommand([
+          'revoke', '--device-id', 'mob-rev-1', '--state-dir', stateDirRev, '--host-id', 'host-s7-rev',
+        ], process.env);
+        expect(revCli.exitCode).toBe(0);
+        await bridgeRev.reconcileState();
+        await waitForDom(() => tabR1.container.textContent.includes('设备已被吊销')
+          && !tabR1.container.textContent.includes('Secret active task proj-rev')
+          && tabR2.container.textContent.includes('设备已被吊销'));
+      } catch (err) {
+        originalFailure = err;
+        throw err;
+      } finally {
+        await bag.dispose(originalFailure);
+      }
+    },
+    60_000,
+  );
+
+  it(
+    '2. authenticated rotation_proof auto-replacement vs fresh-state user-confirmed retirement UI',
+    async () => {
+      const bag = new ResourceBag();
+      let originalFailure: unknown = undefined;
+      const originalNavigator = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+      try {
+        if (originalNavigator) {
+          Object.defineProperty(globalThis, 'navigator', {
+            value: { userAgent: 'node' }, configurable: true, writable: true,
+          });
+        }
+        bag.add(() => {
+          if (originalNavigator) Object.defineProperty(globalThis, 'navigator', originalNavigator);
+          else delete (globalThis as Record<string, unknown>).navigator;
+        });
+        const mediaEnv = createFakeMediaRecorderEnv();
+        bag.add(() => mediaEnv.restore());
+
+        const stateDir = mkdtempSync(path.join(os.tmpdir(), 'synodx-s7-cont-'));
+        bag.add(() => rmSync(stateDir, { recursive: true, force: true }));
+        const freshDir = mkdtempSync(path.join(os.tmpdir(), 'synodx-s7-fresh-'));
+        bag.add(() => rmSync(freshDir, { recursive: true, force: true }));
+        const core = await startS7DynamicCore({ hostId: 'host-cont', initialProjects: ['proj-cont'] });
+        bag.add(() => core.close());
+        const relay = createBlindRelayServer({ hostSecret: HOST_SECRET, ticketSecret: TICKET_SECRET });
+        const bound = await relay.listen(0, '127.0.0.1');
+        bag.add(() => relay.close({ drainTimeoutMs: 50 }));
+
+        const storage = createMemoryStorage();
+        const locks = createSerialLockManager();
+        const leaderLocks = createSharedWebLockManager();
+        const bcHub = createSharedBroadcastChannelHub();
+        const deviceKeys = await loadOrCreateDeviceKeyPair(storage, locks);
+        const env = { ...process.env, RELAY_TICKET_SECRET: TICKET_SECRET };
+
+        const pair1 = JSON.parse((await runBridgeCliCommand([
+          'pair', '--device-id', 'mob-cont-1', '--client-pubkey', deviceKeys.publicKey,
+          '--role', 'owner', '--device-token', 'tok-cont',
+          '--relay-ws-url', bound.wsUrl, '--pwa-base-url', PWA_BASE_URL,
+          '--state-dir', stateDir, '--host-id', 'host-cont',
+        ], env)).stdout) as PairCliOutput;
+
+        const store = await HostBridgeStore.openExisting(stateDir, 'host-cont');
+        const bridge = new HostOutboundBridge({
+          relayWsUrl: bound.wsUrl, relayHostSecret: HOST_SECRET,
+          localSynodxUrl: core.url, store, pingIntervalMs: 60_000,
+        });
+        bag.add(() => bridge.stop());
+        await bridge.start();
+
+        const fixture = installMiniWindow({ hash: pair1.pairing_fragment, storage });
+        bag.add(() => fixture.dispose());
+        const root = createRoot(fixture.container as unknown as Element);
+        bag.add(async () => { await act(async () => { root.unmount(); }); });
+        await act(async () => {
+          root.render(createElement(App as FunctionComponent<AppProps>, {
+            storage, locks, leaderLocks, broadcastChannelFactory: bcHub.factory,
+            windowTarget: fixture.window as unknown as WindowLike,
+            transportFactory: (p) => new E2eeWssTransport(p, {
+              storage, locks, wsFactory: createNodeWsAdapter(NodeWebSocket as never), reconnectDelayMs: 50,
+            }),
+          }));
+          await tick(40);
+        });
+        await waitForDom(() => fixture.container.textContent.includes('Secret active task proj-cont'));
+        const prevHostPub = loadHostProfileBook(storage).hosts[0]!.profile.hostPublicKey;
+
+        // Rotate host key (with rotation_proof) -> 4004 -> paste rotated bundle -> auto-replaced!
+        const rotOut = JSON.parse((await runBridgeCliCommand([
+          'rotate-host-key', '--state-dir', stateDir, '--host-id', 'host-cont',
+          '--relay-ws-url', bound.wsUrl, '--pwa-base-url', PWA_BASE_URL,
+        ], env)).stdout) as { host_pubkey: string; bundles: Array<{ pairing_fragment: string }> };
+        await bridge.reconcileState();
+        await waitForDom(() => firstAttrIn(fixture.container, 'data-rotation-required') === 'true');
+
+        await clickAct(requireButton(fixture.container, '前往重新配对'));
+        const pairInput = requireInput(fixture.container, '一键导入配对链接 / 二维码内容');
+        await act(async () => { setReactTextInput(pairInput, rotOut.bundles[0]!.pairing_fragment); await tick(20); });
+        await clickAct(requireButton(fixture.container, '导入配对'));
+
+        await waitForDom(() => loadHostProfileBook(storage).hosts.length === 1
+          && loadHostProfileBook(storage).hosts[0]!.profile.hostPublicKey === rotOut.host_pubkey);
+        expect(rotOut.host_pubkey).not.toBe(prevHostPub);
+        expect(firstAttrIn(fixture.container, 'data-pending-retirement')).toBeNull();
+        await waitForDom(() => fixture.container.textContent.includes('Secret active task proj-cont'));
+
+        // Fresh-state recovery (new stateDir without rotation_proof) -> preserves old host & prompts confirmation!
+        const freshPair = JSON.parse((await runBridgeCliCommand([
+          'pair', '--device-id', 'mob-cont-1', '--client-pubkey', deviceKeys.publicKey,
+          '--role', 'owner', '--device-token', 'tok-cont-fresh',
+          '--relay-ws-url', bound.wsUrl, '--pwa-base-url', PWA_BASE_URL,
+          '--state-dir', freshDir, '--host-id', 'host-cont',
+        ], env)).stdout) as PairCliOutput;
+
+        await clickAct(requireButton(fixture.container, '连接'));
+        const pairInput2 = requireInput(fixture.container, '一键导入配对链接 / 二维码内容');
+        await act(async () => { setReactTextInput(pairInput2, freshPair.pairing_fragment); await tick(20); });
+        await clickAct(requireButton(fixture.container, '导入配对'));
+
+        await waitForDom(() => firstAttrIn(fixture.container, 'data-pending-retirement') === 'true'
+          && findButtonByText(fixture.container, '确认替换/移除旧主机') !== null);
+        expect(loadHostProfileBook(storage).hosts).toHaveLength(2);
+
+        // User explicitly clicks "确认替换/移除旧主机" -> old entry retired.
+        await clickAct(requireButton(fixture.container, '确认替换/移除旧主机'));
+        await waitForDom(() => loadHostProfileBook(storage).hosts.length === 1
+          && firstAttrIn(fixture.container, 'data-pending-retirement') === null);
+      } catch (err) {
+        originalFailure = err;
+        throw err;
+      } finally {
+        await bag.dispose(originalFailure);
+      }
+    },
+    45_000,
+  );
+
+  it(
+    '3. intersection-based restricted project selection, empty-intersection recovery UI + retry, and mid-session removal ([A]->[B] and [B]->empty)',
+    async () => {
+      const bag = new ResourceBag();
+      let originalFailure: unknown = undefined;
+      const originalNavigator = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+      try {
+        if (originalNavigator) {
+          Object.defineProperty(globalThis, 'navigator', {
+            value: { userAgent: 'node' }, configurable: true, writable: true,
+          });
+        }
+        bag.add(() => {
+          if (originalNavigator) Object.defineProperty(globalThis, 'navigator', originalNavigator);
+          else delete (globalThis as Record<string, unknown>).navigator;
+        });
+        const mediaEnv = createFakeMediaRecorderEnv();
+        bag.add(() => mediaEnv.restore());
+
+        const stateDir = mkdtempSync(path.join(os.tmpdir(), 'synodx-s7-proj-'));
+        bag.add(() => rmSync(stateDir, { recursive: true, force: true }));
+        // Initially Core exposes ONLY proj-x -> empty intersection with allowedProjects [proj-a, proj-b].
+        const core = await startS7DynamicCore({ hostId: 'host-proj', initialProjects: ['proj-x'] });
+        bag.add(() => core.close());
+        const relay = createBlindRelayServer({ hostSecret: HOST_SECRET, ticketSecret: TICKET_SECRET });
+        const bound = await relay.listen(0, '127.0.0.1');
+        bag.add(() => relay.close({ drainTimeoutMs: 50 }));
+
+        const storage = createMemoryStorage();
+        const locks = createSerialLockManager();
+        const leaderLocks = createSharedWebLockManager();
+        const bcHub = createSharedBroadcastChannelHub();
+        const deviceKeys = await loadOrCreateDeviceKeyPair(storage, locks);
+        const env = { ...process.env, RELAY_TICKET_SECRET: TICKET_SECRET };
+
+        const pairOut = JSON.parse((await runBridgeCliCommand([
+          'pair', '--device-id', 'mob-proj-1', '--client-pubkey', deviceKeys.publicKey,
+          '--role', 'operator', '--allowed-projects', 'proj-a,proj-b',
+          '--device-token', 'tok-proj', '--relay-ws-url', bound.wsUrl,
+          '--pwa-base-url', PWA_BASE_URL, '--state-dir', stateDir, '--host-id', 'host-proj',
+        ], env)).stdout) as PairCliOutput;
+
+        const store = await HostBridgeStore.openExisting(stateDir, 'host-proj');
+        const bridge = new HostOutboundBridge({
+          relayWsUrl: bound.wsUrl, relayHostSecret: HOST_SECRET,
+          localSynodxUrl: core.url, store, pingIntervalMs: 60_000,
+        });
+        bag.add(() => bridge.stop());
+        await bridge.start();
+
+        const fixture = installMiniWindow({ hash: pairOut.pairing_fragment, storage });
+        bag.add(() => fixture.dispose());
+        const root = createRoot(fixture.container as unknown as Element);
+        bag.add(async () => { await act(async () => { root.unmount(); }); });
+        await act(async () => {
+          root.render(createElement(App as FunctionComponent<AppProps>, {
+            storage, locks, leaderLocks, broadcastChannelFactory: bcHub.factory,
+            windowTarget: fixture.window as unknown as WindowLike,
+            transportFactory: (p) => new E2eeWssTransport(p, {
+              storage, locks, wsFactory: createNodeWsAdapter(NodeWebSocket as never), reconnectDelayMs: 50,
+            }),
+          }));
+          await tick(40);
+        });
+
+        // Empty intersection recovery UI shown; zero feed calls; writes frozen.
+        await waitForDom(() => firstAttrIn(fixture.container, 'data-empty-intersection') === 'true');
+        expect(fixture.container.textContent).toContain(
+          '当前无可用授权项目（宿主机未注册或无可见项目），请检查宿主机项目配置或联系管理员',
+        );
+        expect(firstAttrIn(fixture.container, 'data-write-frozen')).toBe('true');
+        expect(core.calls.filter((c) => c.path === '/api/v1/mobile/feed')).toHaveLength(0);
+
+        // Register proj-a, proj-b, proj-c on Core and click "重新拉取项目列表".
+        core.setVisibleProjects(['proj-a', 'proj-b', 'proj-c']);
+        await clickAct(requireButton(fixture.container, '重新拉取项目列表'));
+        await waitForDom(() => fixture.container.textContent.includes('Secret active task proj-a')
+          && firstAttrIn(fixture.container, 'data-write-frozen') === 'false');
+        const projSwitcher = findAllByTag(fixture.container, 'SELECT')
+          .find((n) => n.getAttribute('aria-label') === '切换项目')!;
+        expect(projSwitcher).toBeDefined();
+        expect(projSwitcher.options.map((o) => o.textContent)).toEqual(['proj-a', 'proj-b']);
+
+        // Mid-session active project removal ([proj-a, proj-b] -> [proj-b]): immediate clear + manual switch!
+        expect((await runBridgeCliCommand([
+          'update-device', '--device-id', 'mob-proj-1', '--allowed-projects', 'proj-b',
+          '--state-dir', stateDir, '--host-id', 'host-proj',
+        ], env)).exitCode).toBe(0);
+        await bridge.reconcileState();
+        await waitForDom(() => firstAttrIn(fixture.container, 'data-project-removed') === 'true'
+          && firstAttrIn(fixture.container, 'data-write-frozen') === 'true');
+        expect(fixture.container.textContent).not.toContain('Secret active task proj-a');
+        await clickAct(requireButton(fixture.container, 'proj-b'));
+        await waitForDom(() => fixture.container.textContent.includes('Secret active task proj-b')
+          && firstAttrIn(fixture.container, 'data-write-frozen') === 'false');
+
+        // Mid-session removal to empty intersection ([proj-b] -> [proj-z] while Core has [proj-a, proj-b, proj-c]).
+        expect((await runBridgeCliCommand([
+          'update-device', '--device-id', 'mob-proj-1', '--allowed-projects', 'proj-z',
+          '--state-dir', stateDir, '--host-id', 'host-proj',
+        ], env)).exitCode).toBe(0);
+        await bridge.reconcileState();
+        await waitForDom(() => firstAttrIn(fixture.container, 'data-empty-intersection') === 'true'
+          && firstAttrIn(fixture.container, 'data-write-frozen') === 'true');
+        expect(fixture.container.textContent).not.toContain('Secret active task proj-b');
+      } catch (err) {
+        originalFailure = err;
+        throw err;
+      } finally {
+        await bag.dispose(originalFailure);
+      }
+    },
+    45_000,
+  );
+
+  it(
+    '4. same-project owner -> viewer intermediate empty screen -> viewer view -> same-socket owner restoration + deferred feed/decision/voice/renewal discard',
+    async () => {
+      const bag = new ResourceBag();
+      let originalFailure: unknown = undefined;
+      const originalNavigator = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+      try {
+        if (originalNavigator) {
+          Object.defineProperty(globalThis, 'navigator', {
+            value: { userAgent: 'node' }, configurable: true, writable: true,
+          });
+        }
+        bag.add(() => {
+          if (originalNavigator) Object.defineProperty(globalThis, 'navigator', originalNavigator);
+          else delete (globalThis as Record<string, unknown>).navigator;
+        });
+        const mediaEnv = createFakeMediaRecorderEnv();
+        bag.add(() => mediaEnv.restore());
+
+        const stateDir = mkdtempSync(path.join(os.tmpdir(), 'synodx-s7-downgrade-'));
+        bag.add(() => rmSync(stateDir, { recursive: true, force: true }));
+        const core = await startS7DynamicCore({ hostId: 'host-dg', initialProjects: ['proj-dg'] });
+        bag.add(() => core.close());
+        const relay = createBlindRelayServer({ hostSecret: HOST_SECRET, ticketSecret: TICKET_SECRET });
+        const bound = await relay.listen(0, '127.0.0.1');
+        bag.add(() => relay.close({ drainTimeoutMs: 50 }));
+
+        const storage = createMemoryStorage();
+        const locks = createSerialLockManager();
+        const leaderLocks = createSharedWebLockManager();
+        const bcHub = createSharedBroadcastChannelHub();
+        const deviceKeys = await loadOrCreateDeviceKeyPair(storage, locks);
+        const env = { ...process.env, RELAY_TICKET_SECRET: TICKET_SECRET };
+
+        // Mint a 60s ticket + renewWindowSec=60 so ticket renewal triggers immediately while connected!
+        const pairOut = JSON.parse((await runBridgeCliCommand([
+          'pair', '--device-id', 'mob-dg-1', '--client-pubkey', deviceKeys.publicKey,
+          '--role', 'owner', '--device-token', 'tok-dg', '--ttl-sec', '60',
+          '--relay-ws-url', bound.wsUrl, '--pwa-base-url', PWA_BASE_URL,
+          '--state-dir', stateDir, '--host-id', 'host-dg',
+        ], env)).stdout) as PairCliOutput;
+
+        const store = await HostBridgeStore.openExisting(stateDir, 'host-dg');
+        const bridge = new HostOutboundBridge({
+          relayWsUrl: bound.wsUrl, relayHostSecret: HOST_SECRET, relayTicketSecret: TICKET_SECRET,
+          localSynodxUrl: core.url, store, pingIntervalMs: 60_000,
+        });
+        bag.add(() => bridge.stop());
+        await bridge.start();
+
+        // Transport wrapper holding one-shot gates on feed, decision, voice, and ticket renewal!
+        interface Gate { arrived: Promise<void>; release: () => void; }
+        const makeGate = (): Gate => {
+          let arrivedResolve!: () => void;
+          let release!: () => void;
+          const arrived = new Promise<void>((r) => { arrivedResolve = r; });
+          const gatePromise = new Promise<void>((r) => { release = r; });
+          return { arrived, release: () => release(), ...({ arrivedResolve, gatePromise } as object) };
+        };
+        const pendingGates = new Map<string, { arrivedResolve: () => void; wait: Promise<void> }>();
+        const armGate = (pathKey: string): Gate => {
+          let arrivedResolve!: () => void;
+          let release!: () => void;
+          const arrived = new Promise<void>((r) => { arrivedResolve = r; });
+          const wait = new Promise<void>((r) => { release = r; });
+          pendingGates.set(pathKey, { arrivedResolve, wait });
+          return { arrived, release };
+        };
+
+        let socketCount = 0;
+        const fixture = installMiniWindow({ hash: pairOut.pairing_fragment, storage });
+        bag.add(() => fixture.dispose());
+        const root = createRoot(fixture.container as unknown as Element);
+        bag.add(async () => { await act(async () => { root.unmount(); }); });
+
+        const renewGate = armGate(REMOTE_TICKET_RENEW_PATH);
+        const fastRenewNowMs = Date.now() + 31_000;
+        let capturedDecisionHandler: ((item: MobileFeedSnapshot['pending_approvals'][number], d: 'approve' | 'reject') => Promise<void>) | null = null;
+        await act(async () => {
+          root.render(createElement(App as FunctionComponent<AppProps>, {
+            storage, locks, leaderLocks, broadcastChannelFactory: bcHub.factory,
+            renewWindowSec: 60,
+            nowMs: () => fastRenewNowMs,
+            onDecisionHandlerChange: (fn) => { capturedDecisionHandler = fn; },
+            windowTarget: fixture.window as unknown as WindowLike,
+            transportFactory: (p) => {
+              const inner = new E2eeWssTransport(p, {
+                storage, locks,
+                wsFactory: (url) => {
+                  socketCount += 1;
+                  return createNodeWsAdapter(NodeWebSocket as never)(url);
+                },
+                reconnectDelayMs: 50,
+              });
+              const wrapped: RemoteTransport = {
+                mode: inner.mode,
+                capabilities: inner.capabilities,
+                onStatus: (fn) => inner.onStatus(fn),
+                onEvent: (fn) => inner.onEvent(fn),
+                close: () => inner.close(),
+                updateRelayTicket: (t, id) => inner.updateRelayTicket(t, id),
+                request: async <T,>(method: 'GET' | 'POST', reqPath: string, opts?: { query?: Record<string, string>; body?: Record<string, unknown> }) => {
+                  const res = await inner.request<T>(method, reqPath, opts);
+                  const gate = pendingGates.get(reqPath);
+                  if (gate) {
+                    pendingGates.delete(reqPath);
+                    gate.arrivedResolve();
+                    await gate.wait;
+                  }
+                  return res;
+                },
+              };
+              return wrapped;
+            },
+          }));
+          await tick(40);
+        });
+
+        await waitForDom(() => fixture.container.textContent.includes('Secret active task proj-dg')
+          && firstAttrIn(fixture.container, 'data-write-frozen') === 'false');
+        await renewGate.arrived;
+        expect(socketCount).toBe(1);
+        const ticketBeforeDowngrade = loadHostProfileBook(storage).hosts[0]!.profile.relayTicket;
+
+        // Launch 3 more in-flight requests (feed, decision, voice transcribe) BEFORE downgrade and hold them.
+        const staleFeedGate = armGate('/api/v1/mobile/feed');
+        const staleDecisionGate = armGate('/api/v1/intents');
+        const staleVoiceGate = armGate('/api/v1/voice/transcribe');
+
+        const staleDecisionPromise = capturedDecisionHandler!({
+          id: 'help:proj-dg', kind: 'help_request', title: 'Secret owner approval proj-dg',
+          summary: 'Secret owner summary proj-dg', status: 'open', expected_revision: 1,
+        }, 'approve');
+        await clickAct(requireButton(fixture.container, '刷新'));
+        await clickAct(requireButton(fixture.container, '录音'));
+        await clickAct(requireButton(fixture.container, '停止'));
+        await Promise.all([staleFeedGate.arrived, staleDecisionGate.arrived, staleVoiceGate.arrived]);
+
+        // Hold the post-downgrade viewer feed briefly so we explicitly observe the intermediate empty screen!
+        const viewerFeedGate = armGate('/api/v1/mobile/feed');
+
+        // Downgrade owner -> viewer on Bridge (same project, same socket!).
+        expect((await runBridgeCliCommand([
+          'update-device', '--device-id', 'mob-dg-1', '--role', 'viewer',
+          '--state-dir', stateDir, '--host-id', 'host-dg',
+        ], env)).exitCode).toBe(0);
+        await bridge.reconcileState();
+
+        // Intermediate empty screen: owner feed immediately cleared, sessionRole = viewer, same single socket!
+        await waitForDom(() => firstAttrIn(fixture.container, 'data-session-role') === 'viewer'
+          && !fixture.container.textContent.includes('Secret active task proj-dg'));
+        expect(socketCount).toBe(1);
+
+        // Release ALL 4 pre-downgrade deferred responses -> ALL 4 MUST be discarded!
+        staleFeedGate.release();
+        staleDecisionGate.release();
+        staleVoiceGate.release();
+        renewGate.release();
+        await staleDecisionPromise;
+        await actTick(60);
+        expect(fixture.container.textContent).not.toContain('Secret active task proj-dg');
+        expect(fixture.container.textContent).not.toContain('已提交：批准');
+        const voiceInput = requireInput(fixture.container, '输入法语音口述或输入指令…');
+        expect(voiceInput.value).toBe('');
+        expect(loadHostProfileBook(storage).hosts[0]!.profile.relayTicket).toBe(ticketBeforeDowngrade);
+
+        // Now release viewer feed -> redacted viewer view renders on the exact same socket!
+        await viewerFeedGate.arrived;
+        viewerFeedGate.release();
+        await waitForDom(() => fixture.container.textContent.includes('进行中任务（访客只读摘要）'));
+        expect(fixture.container.textContent).toContain('访客只读 (viewer)');
+        expect(firstAttrIn(fixture.container, 'data-write-frozen')).toBe('true');
+        expect(socketCount).toBe(1);
+
+        // Restore viewer -> owner on Bridge -> same-socket restoration, full owner feed returns!
+        expect((await runBridgeCliCommand([
+          'update-device', '--device-id', 'mob-dg-1', '--role', 'owner',
+          '--state-dir', stateDir, '--host-id', 'host-dg',
+        ], env)).exitCode).toBe(0);
+        await bridge.reconcileState();
+        await waitForDom(() => firstAttrIn(fixture.container, 'data-session-role') === 'owner'
+          && fixture.container.textContent.includes('Secret active task proj-dg')
+          && firstAttrIn(fixture.container, 'data-write-frozen') === 'false');
+        expect(socketCount).toBe(1);
+        void makeGate;
+      } catch (err) {
+        originalFailure = err;
+        throw err;
+      } finally {
+        await bag.dispose(originalFailure);
+      }
+    },
+    60_000,
+  );
+
+  it(
+    '5. lockless_single_tab_only mode (manual takeover on 4001 + pre-write /remote/session) and BroadcastChannel / localStorage error fallback',
+    async () => {
+      const bag = new ResourceBag();
+      let originalFailure: unknown = undefined;
+      const originalNavigator = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+      try {
+        if (originalNavigator) {
+          Object.defineProperty(globalThis, 'navigator', {
+            value: { userAgent: 'node' }, configurable: true, writable: true,
+          });
+        }
+        bag.add(() => {
+          if (originalNavigator) Object.defineProperty(globalThis, 'navigator', originalNavigator);
+          else delete (globalThis as Record<string, unknown>).navigator;
+        });
+        const mediaEnv = createFakeMediaRecorderEnv();
+        bag.add(() => mediaEnv.restore());
+
+        const stateDir = mkdtempSync(path.join(os.tmpdir(), 'synodx-s7-lockless-'));
+        bag.add(() => rmSync(stateDir, { recursive: true, force: true }));
+        const core = await startS7DynamicCore({ hostId: 'host-lockless', initialProjects: ['proj-ll'] });
+        bag.add(() => core.close());
+        const relay = createBlindRelayServer({ hostSecret: HOST_SECRET, ticketSecret: TICKET_SECRET });
+        const bound = await relay.listen(0, '127.0.0.1');
+        bag.add(() => relay.close({ drainTimeoutMs: 50 }));
+
+        const storage = createMemoryStorage();
+        const locks = createSerialLockManager();
+        const bcHub = createSharedBroadcastChannelHub();
+        const deviceKeys = await loadOrCreateDeviceKeyPair(storage, locks);
+        const env = { ...process.env, RELAY_TICKET_SECRET: TICKET_SECRET };
+
+        const pairOut = JSON.parse((await runBridgeCliCommand([
+          'pair', '--device-id', 'mob-ll-1', '--client-pubkey', deviceKeys.publicKey,
+          '--role', 'owner', '--device-token', 'tok-ll',
+          '--relay-ws-url', bound.wsUrl, '--pwa-base-url', PWA_BASE_URL,
+          '--state-dir', stateDir, '--host-id', 'host-lockless',
+        ], env)).stdout) as PairCliOutput;
+        const parsedBundle = parsePairingInput(pairOut.pairing_fragment);
+        if (!parsedBundle.ok) throw new Error(parsedBundle.error);
+
+        const store = await HostBridgeStore.openExisting(stateDir, 'host-lockless');
+        const bridge = new HostOutboundBridge({
+          relayWsUrl: bound.wsUrl, relayHostSecret: HOST_SECRET,
+          localSynodxUrl: core.url, store, pingIntervalMs: 60_000,
+        });
+        bag.add(() => bridge.stop());
+        await bridge.start();
+
+        const fixture = installMiniWindow({ hash: pairOut.pairing_fragment, storage });
+        bag.add(() => fixture.dispose());
+        let remoteSessionChecks = 0;
+        const root = createRoot(fixture.container as unknown as Element);
+        bag.add(async () => { await act(async () => { root.unmount(); }); });
+        await act(async () => {
+          root.render(createElement(App as FunctionComponent<AppProps>, {
+            storage,
+            locks,
+            leaderLocks: null,
+            broadcastChannelFactory: bcHub.factory,
+            windowTarget: fixture.window as unknown as WindowLike,
+            transportFactory: (p) => {
+              const inner = new E2eeWssTransport(p, {
+                storage, locks, wsFactory: createNodeWsAdapter(NodeWebSocket as never), reconnectDelayMs: 50,
+              });
+              const wrapped: RemoteTransport = {
+                mode: inner.mode,
+                capabilities: inner.capabilities,
+                onStatus: (fn) => inner.onStatus(fn),
+                onEvent: (fn) => inner.onEvent(fn),
+                close: () => inner.close(),
+                updateRelayTicket: (t, id) => inner.updateRelayTicket(t, id),
+                request: async <T,>(method: 'GET' | 'POST', reqPath: string, opts?: { query?: Record<string, string>; body?: Record<string, unknown> }) => {
+                  if (reqPath === REMOTE_SESSION_PATH) remoteSessionChecks += 1;
+                  return inner.request<T>(method, reqPath, opts);
+                },
+              };
+              return wrapped;
+            },
+          }));
+          await tick(40);
+        });
+
+        await waitForDom(() => firstAttrIn(fixture.container, 'data-leadership-mode') === 'lockless_single_tab_only'
+          && fixture.container.textContent.includes('Secret active task proj-ll'));
+
+        // Open a competing raw client WS with the same ticket -> Relay sends 4001 to mounted App -> manual takeover only!
+        const competeUrl = new URL(parsedBundle.bundle.relay_ws_url);
+        competeUrl.searchParams.set('role', 'client');
+        competeUrl.searchParams.set('host_id', 'host-lockless');
+        competeUrl.searchParams.set('device_id', 'mob-ll-1');
+        competeUrl.searchParams.set('ticket', parsedBundle.bundle.relay_ticket);
+        const competitor = new NodeWebSocket(competeUrl.toString());
+        bag.add(() => { if (competitor.readyState !== NodeWebSocket.CLOSED) competitor.terminate(); });
+        await new Promise<void>((resolve) => competitor.once('open', () => resolve()));
+
+        await waitForDom(() => firstAttrIn(fixture.container, 'data-standby-reason') === 'ws_replaced_4001'
+          && findButtonByText(fixture.container, '接管连接') !== null);
+        // Verify zero auto-takeover oscillation while in standby.
+        await actTick(120);
+        expect(firstAttrIn(fixture.container, 'data-standby-reason')).toBe('ws_replaced_4001');
+
+        // Close competitor and click manual "接管连接" -> reconnects cleanly!
+        competitor.close();
+        await clickAct(requireButton(fixture.container, '接管连接'));
+        await waitForDom(() => firstAttrIn(fixture.container, 'data-leadership-role') === 'leader'
+          && firstAttrIn(fixture.container, 'data-write-frozen') === 'false');
+
+        // Pre-write /remote/session check in lockless mode: downgrade device on disk WITHOUT reconciling yet,
+        // click "批准" -> pre-write GET /api/v1/remote/session discovers viewer role and blocks POST /api/v1/intents!
+        await clickAct(requireButton(fixture.container, '审批'));
+        await waitForDom(() => findButtonByText(fixture.container, '批准') !== null);
+        expect((await runBridgeCliCommand([
+          'update-device', '--device-id', 'mob-ll-1', '--role', 'viewer',
+          '--state-dir', stateDir, '--host-id', 'host-lockless',
+        ], env)).exitCode).toBe(0);
+        const sessionChecksBeforeWrite = remoteSessionChecks;
+        const intentsBeforeWrite = core.calls.filter((c) => c.path === '/api/v1/intents').length;
+        await clickAct(requireButton(fixture.container, '批准'));
+        await waitForDom(() => remoteSessionChecks > sessionChecksBeforeWrite
+          && firstAttrIn(fixture.container, 'data-session-role') === 'viewer');
+        expect(core.calls.filter((c) => c.path === '/api/v1/intents')).toHaveLength(intentsBeforeWrite);
+
+        // ---- localStorage + BroadcastChannel error fallback: fail-closed warning banner & in-memory clear ----
+        const baseErrStorage = createMemoryStorage();
+        const errStorage: StorageLike = {
+          getItem: (k) => baseErrStorage.getItem(k),
+          setItem: (k, v) => {
+            if (k === ACCESS_FENCE_STORAGE_KEY) throw new Error('quota_exceeded');
+            baseErrStorage.setItem(k, v);
+          },
+          removeItem: (k) => baseErrStorage.removeItem(k),
+        };
+        const errLocks = createSerialLockManager();
+        const errBc = createSharedBroadcastChannelHub();
+        errBc.setThrowOnPost(true);
+        const errKeys = await loadOrCreateDeviceKeyPair(errStorage, errLocks);
+        const errPair = JSON.parse((await runBridgeCliCommand([
+          'pair', '--device-id', 'mob-err-1', '--client-pubkey', errKeys.publicKey,
+          '--role', 'owner', '--device-token', 'tok-err',
+          '--relay-ws-url', bound.wsUrl, '--pwa-base-url', PWA_BASE_URL,
+          '--state-dir', stateDir, '--host-id', 'host-lockless',
+        ], env)).stdout) as PairCliOutput;
+
+        const tabErr = createTabWindow(fixture, { hash: errPair.pairing_fragment });
+        const rootErr = createRoot(tabErr.container as unknown as Element);
+        bag.add(async () => { await act(async () => { rootErr.unmount(); }); });
+        await act(async () => {
+          rootErr.render(createElement(App as FunctionComponent<AppProps>, {
+            storage: errStorage, locks: errLocks, leaderLocks: createSharedWebLockManager(),
+            broadcastChannelFactory: errBc.factory,
+            windowTarget: tabErr.windowTarget,
+            transportFactory: (p) => new E2eeWssTransport(p, {
+              storage: errStorage, locks: errLocks,
+              wsFactory: createNodeWsAdapter(NodeWebSocket as never), reconnectDelayMs: 50,
+            }),
+          }));
+          await tick(40);
+        });
+        await waitForDom(() => tabErr.container.textContent.includes('Secret active task proj-ll'));
+
+        expect((await runBridgeCliCommand([
+          'revoke', '--device-id', 'mob-err-1', '--state-dir', stateDir, '--host-id', 'host-lockless',
+        ], env)).exitCode).toBe(0);
+        await bridge.reconcileState();
+        await waitForDom(() => firstAttrIn(tabErr.container, 'data-fence-storage-error') === 'true'
+          && !tabErr.container.textContent.includes('Secret active task proj-ll'));
+        expect(tabErr.container.textContent).toContain('本地权限隔离存储不可用，已启用内存只读保护');
+      } catch (err) {
+        originalFailure = err;
+        throw err;
+      } finally {
+        await bag.dispose(originalFailure);
+      }
+    },
+    60_000,
+  );
 });
