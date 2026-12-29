@@ -1,6 +1,6 @@
 {
   "name": "@synodx/relay",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "type": "module",
   "license": "LicenseRef-MITNC-1.1",
   "exports": {
@@ -10,7 +10,7 @@
     }
   },
   "dependencies": {
-    "@synodx/protocol": "0.1.0",
+    "@synodx/protocol": "0.2.0",
     "ws": "^8.18.1"
   },
   "devDependencies": {

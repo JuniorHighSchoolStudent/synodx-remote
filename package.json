@@ -1,6 +1,6 @@
 {
   "name": "synodx-remote",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "description": "Zero-knowledge E2EE remote control suite (WSS blind relay, outbound bridge, Feishu/WeCom notifier, and Mobile-First PWA) for SynodX.",
   "license": "LicenseRef-MITNC-1.1",
@@ -21,6 +21,7 @@
     "test:live-e2e:real": "node scripts/live-e2e.mjs --real-core",
     "test:playwright-mobile": "python scripts/playwright-mobile-e2e.py",
     "check:governance": "node scripts/check-governance.mjs",
+    "check:release": "node scripts/release-check.mjs",
     "bindings:refresh": "node scripts/check-governance.mjs --refresh-bindings",
     "hooks:install": "git config core.hooksPath .githooks",
     "relay": "node packages/relay/dist/cli.js",

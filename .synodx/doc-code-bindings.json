@@ -11,12 +11,12 @@
         "独立开发与验证",
         "自托管部署"
       ],
-      "doc_sha256": "4bf35c06d55f8f0c5e3d9059216b2c1922f1b84bc6e52df370db85200cb7f13b",
+      "doc_sha256": "158f034bcf9c127e97b90b3ce3583b922d6bcdda5424baa0c19b60ba38393bef",
       "bound_code_paths": [
         "package.json",
         "packages/bridge/src/cliCommands.ts"
       ],
-      "bound_code_digest": "f7a408a00e46599dcfd55fe44da4295d0205a59e201716a18ca4028534eb1846"
+      "bound_code_digest": "3c2920502fda00b38a6f7318e6284881a850d6ab1b2369bac495c2895557a59d"
     },
     {
       "doc_slot": "architecture_contract",
@@ -29,7 +29,7 @@
         "4. 核心安全不变量",
         "5. 独立开发与演进路线"
       ],
-      "doc_sha256": "021ecde8a9f7713b3e5195e31e3577aa2578f22d1bd31cd6db3e4307e2e00331",
+      "doc_sha256": "d171bfe7edf83ed52be8143f566538ef0cbabbd11ad7f2407585baf116e78a34",
       "bound_code_paths": [
         "packages/protocol/src/index.ts",
         "packages/notifier/src/index.ts",
@@ -50,7 +50,7 @@
         "4. 密文内 RPC 与事件协议（`synodx-rpc/1`）",
         "5. 脱敏通知与卡片回调契约"
       ],
-      "doc_sha256": "6fa5424bc444d302c166ecdbe326280884430cfa3da3f41643c8ea52e01a0e19",
+      "doc_sha256": "8246fe70309bd85045858543267ddcddba59418c12c4b4a1ea4b6829b7272afb",
       "bound_code_paths": [
         "packages/protocol/src/types.ts",
         "packages/protocol/src/e2ee.ts",
@@ -59,6 +59,29 @@
         "packages/protocol/src/ticket.ts"
       ],
       "bound_code_digest": "3ed5f49eb24d8a42e8f84786532eac4e3a0a14da539407e6b12715fb996ff736"
+    },
+    {
+      "doc_slot": "compatibility_and_release",
+      "path": "docs/compatibility-and-release.md",
+      "owner_role": "release_compatibility_owner",
+      "required_headings": [
+        "1. 协议兼容基线与升级顺序",
+        "2. 8 组合混部兼容矩阵（v0.1.0 与 v0.2.0）",
+        "3. Relay 四阶段双密钥滚动切换手册",
+        "4. 部署模式边界与运维恢复策略",
+        "5. v0.2.0 发版检查单与 v1.0.0 GA 门禁"
+      ],
+      "doc_sha256": "3fe4fa6ac79b76aa41e4a91c2b58dad1dea7fca0f379eee42eb026cba495b782",
+      "bound_code_paths": [
+        "packages/protocol/src/types.ts",
+        "packages/protocol/src/pairing.ts",
+        "packages/protocol/src/ticket.ts",
+        "packages/relay/src/cli.ts",
+        "packages/bridge/src/cliCommands.ts",
+        "deploy/.env.example",
+        "deploy/docker-compose.relay.yml"
+      ],
+      "bound_code_digest": "236ec1bd6d4df2f41f8b2d790b0f18aef9261fbb07e6f105dd722f7dc9819fad"
     },
     {
       "doc_slot": "roadmap_plan",
@@ -70,7 +93,7 @@
         "当前与后续受管产品切片矩阵",
         "历史交付入口"
       ],
-      "doc_sha256": "e7725ba8533ba2469329532719e77eaadc1007f7dd3e83253b4e7b3505fd08ba",
+      "doc_sha256": "c2126248d5479b218d2c69a18277549c98d73fee88c7778620ae08e42e44f8b4",
       "bound_code_paths": [
         "scripts/check-governance.mjs",
         "scripts/test-affected.mjs"
@@ -84,7 +107,7 @@
       "required_headings": [
         "历史切片归档"
       ],
-      "doc_sha256": "d3b4daf870123c7ec842729d501a4da9e72aa48ffe6a33628a69a2c6c37eb9f8",
+      "doc_sha256": "1621c6371addb9e9dc10e0a6c93d801f5c685b0ebd822cbde51214ed89e1497f",
       "bound_code_paths": [
         "scripts/check-governance.mjs"
       ],

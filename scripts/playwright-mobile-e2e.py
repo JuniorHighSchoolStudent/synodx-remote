@@ -121,6 +121,21 @@ INIT_SCRIPT = r"""
     writable: true,
     value: FakeMediaRecorder,
   });
+  window.__synodxWsOpenUrls = [];
+  window.__synodxWsCloses = [];
+  const NativeWebSocket = window.WebSocket;
+  if (typeof NativeWebSocket === 'function') {
+    class InstrumentedWebSocket extends NativeWebSocket {
+      constructor(url, protocols) {
+        super(url, protocols);
+        window.__synodxWsOpenUrls.push(String(url));
+        this.addEventListener('close', (ev) => {
+          window.__synodxWsCloses.push({ url: String(url), code: ev.code, reason: ev.reason || '' });
+        });
+      }
+    }
+    window.WebSocket = InstrumentedWebSocket;
+  }
 })();
 """
 
@@ -193,6 +208,35 @@ class CoreState:
         self.feed_hold_armed = False
         self.feed_hold_entered = threading.Event()
         self.feed_release_event = threading.Event()
+        # S7 SSE stream queue for deterministic immediate reconcile triggers.
+        self.sse_clients: list[tuple[threading.Event, list[str]]] = []
+        self.sse_connected = threading.Event()
+
+    def register_sse_client(self) -> tuple[threading.Event, list[str]]:
+        entry: tuple[threading.Event, list[str]] = (threading.Event(), [])
+        with self.lock:
+            self.sse_clients.append(entry)
+        self.sse_connected.set()
+        return entry
+
+    def unregister_sse_client(self, entry: tuple[threading.Event, list[str]]) -> None:
+        with self.lock:
+            if entry in self.sse_clients:
+                self.sse_clients.remove(entry)
+
+    def push_sse(self, frame: str) -> None:
+        with self.lock:
+            clients = list(self.sse_clients)
+        for ev, buf in clients:
+            buf.append(frame)
+            ev.set()
+
+    def close_sse(self) -> None:
+        with self.lock:
+            clients = list(self.sse_clients)
+        for ev, buf in clients:
+            buf.append("__CLOSE__")
+            ev.set()
 
     def seed_open_approval(self, approval_id: str, title: str) -> None:
         with self.lock:
@@ -260,6 +304,32 @@ def make_handler(state: CoreState) -> type[BaseHTTPRequestHandler]:
 
         def do_GET(self) -> None:
             path = self.path.split("?", 1)[0]
+            if path == "/api/v1/events":
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                self.send_header("Cache-Control", "no-cache")
+                self.send_header("X-Coop-Event-Cursor", f"ep-{state.host_id}:1")
+                self.end_headers()
+                self.wfile.write(b": connected\n\n")
+                self.wfile.flush()
+                entry = state.register_sse_client()
+                ev, buf = entry
+                try:
+                    while True:
+                        ev.wait(timeout=1.0)
+                        ev.clear()
+                        with state.lock:
+                            pending = list(buf)
+                            buf.clear()
+                        for frame in pending:
+                            if frame == "__CLOSE__":
+                                return
+                            self.wfile.write(frame.encode("utf-8"))
+                            self.wfile.flush()
+                except (OSError, BrokenPipeError, ConnectionResetError):
+                    return
+                finally:
+                    state.unregister_sse_client(entry)
             if path == "/api/v1/mobile/feed":
                 with state.lock:
                     hold_feed = state.feed_hold_armed
@@ -1242,7 +1312,7 @@ def verify_pair_import_url_clean(page: Any, pair_url: str,
 
 def run_pair_cli(device_id: str, client_pubkey: str, device_token: str,
                  relay_ws_url: str, pwa_base_url: str, state_dir: Path,
-                 host_id: str, env: dict[str, str]) -> str:
+                 host_id: str, env: dict[str, str], *, ttl_sec: int | None = None) -> str:
     cmd = [
         "node", str(BRIDGE_CLI), "pair",
         "--device-id", device_id,
@@ -1254,6 +1324,8 @@ def run_pair_cli(device_id: str, client_pubkey: str, device_token: str,
         "--state-dir", str(state_dir),
         "--host-id", host_id,
     ]
+    if ttl_sec is not None:
+        cmd.extend(["--ttl-sec", str(ttl_sec)])
     completed = subprocess.run(cmd, cwd=str(REPO_ROOT), env=env,
                                capture_output=True, text=True,
                                encoding="utf-8", errors="replace", timeout=30)
@@ -1263,6 +1335,37 @@ def run_pair_cli(device_id: str, client_pubkey: str, device_token: str,
     pairing_url = out.get("pairing_url")
     assert_true(isinstance(pairing_url, str) and "#pair=" in pairing_url, "bridge_pairing_url_missing")
     return pairing_url
+
+
+def run_bridge_cli(args: list[str], env: dict[str, str]) -> dict[str, Any]:
+    cmd = ["node", str(BRIDGE_CLI), *args]
+    completed = subprocess.run(cmd, cwd=str(REPO_ROOT), env=env,
+                               capture_output=True, text=True,
+                               encoding="utf-8", errors="replace", timeout=30)
+    assert_true(completed.returncode == 0,
+                f"bridge_cli_failed:{args[0]}:{completed.stderr.strip()}")
+    return json.loads(completed.stdout.strip())
+
+
+def decode_ticket_exp(ticket: str) -> int:
+    payload_b64 = ticket.split(".", 1)[0]
+    pad = "=" * ((4 - len(payload_b64) % 4) % 4)
+    raw = base64.urlsafe_b64decode(payload_b64 + pad)
+    payload = json.loads(raw.decode("utf-8"))
+    return int(payload["exp"])
+
+
+def read_host_ticket_from_page(page: Any, host_id: str) -> str | None:
+    return page.evaluate(
+        """(hostId) => {
+            const raw = window.localStorage.getItem('synodx_remote_hosts_v1');
+            if (!raw) return null;
+            const book = JSON.parse(raw);
+            const entry = (book.hosts || []).find((h) => h.profile && h.profile.hostId === hostId);
+            return entry ? entry.profile.relayTicket : null;
+        }""",
+        host_id,
+    )
 
 
 def main() -> None:
@@ -1284,6 +1387,7 @@ def main() -> None:
         for core in cores:
             try:
                 core.release_held_feed()
+                core.close_sse()
             except Exception as exc:  # noqa: BLE001
                 cleanup_errors.append(f"core_feed_release_failed:{exc}")
 
@@ -1330,13 +1434,17 @@ def main() -> None:
     try:
         core_a = CoreState("host-a", "proj-alpha", "help:101", "Deploy approval alpha", cas_conflict=True)
         core_b = CoreState("host-b", "proj-beta", "help:201", "Beta release check", cas_conflict=False)
-        cores.extend([core_a, core_b])
+        core_s7 = CoreState("host-s7", "proj-s7", "help:701", "S7 dual-tab approval", cas_conflict=False)
+        cores.extend([core_a, core_b, core_s7])
         server_a = start_core(core_a)
         servers.append(server_a)
         server_b = start_core(core_b)
         servers.append(server_b)
+        server_s7 = start_core(core_s7)
+        servers.append(server_s7)
         core_a_url = f"http://127.0.0.1:{server_a.server_address[1]}"
         core_b_url = f"http://127.0.0.1:{server_b.server_address[1]}"
+        core_s7_url = f"http://127.0.0.1:{server_s7.server_address[1]}"
 
         clean_base_env = build_clean_base_env()
 
@@ -1403,18 +1511,24 @@ def main() -> None:
             pair_url_b = run_pair_cli(
                 "mobile-2", browser_pub_key, "tok-b", relay_ws_url, pwa_base_url,
                 tmp_dir / "bridge-b", "host-b", pair_env)
+            # Pair host-s7 with 60s TTL early so in-band E2EE ticket renewal fires promptly in Step 7.
+            pair_url_s7 = run_pair_cli(
+                "mobile-s7", browser_pub_key, "tok-s7", relay_ws_url, pwa_base_url,
+                tmp_dir / "bridge-s7", "host-s7", pair_env, ttl_sec=60)
 
-            for host_id, state_dir, core_url in (
-                ("host-a", tmp_dir / "bridge-a", core_a_url),
-                ("host-b", tmp_dir / "bridge-b", core_b_url),
+            for host_id, state_dir, core_url, enable_sse in (
+                ("host-a", tmp_dir / "bridge-a", core_a_url, False),
+                ("host-b", tmp_dir / "bridge-b", core_b_url, False),
+                ("host-s7", tmp_dir / "bridge-s7", core_s7_url, True),
             ):
                 bridge_env = clean_base_env.copy()
                 bridge_env.update({
                     "RELAY_HOST_SECRET": HOST_SECRET,
+                    "RELAY_TICKET_SECRET": TICKET_SECRET,
                     "RELAY_WS_URL": relay_ws_url,
                     "SYNODX_LOCAL_URL": core_url,
                     "SYNODX_HOST_ID": host_id,
-                    "SYNODX_ENABLE_SSE": "false",
+                    "SYNODX_ENABLE_SSE": "true" if enable_sse else "false",
                 })
                 bridge_err = tmp_dir / f"bridge-{host_id}.stderr.log"
                 bridge_out = tmp_dir / f"bridge-{host_id}.stdout.log"
@@ -1425,9 +1539,10 @@ def main() -> None:
                 processes.append(managed)
 
             wait_until(
-                lambda: (http_get_json(f"{relay_base}/health") or {}).get("online_hosts") == 2,
+                lambda: (http_get_json(f"{relay_base}/health") or {}).get("online_hosts") == 3,
                 20000, "relay_online_hosts_timeout",
             )
+            assert_true(core_s7.sse_connected.wait(timeout=15.0), "s7_bridge_sse_connect_timeout")
 
             # Step 3: fresh document mount for Host A #pair=.
             page_a = context.new_page()
@@ -2285,6 +2400,367 @@ def main() -> None:
                     cleanup_errors.append(f"cache_probe_server_close_failed:{exc}")
                 probe_thread.join(timeout=5.0)
             page_b.close()
+
+            # Step 7: S7 real Chromium 390x844 dual-tab E2E (same browser context):
+            # - real navigator.locks single-socket leader election with zero 4001 oscillation
+            # - real in-band E2EE POST /api/v1/remote/ticket/renew surviving page reload
+            # - leader tab close -> standby automatic takeover
+            # - < 500ms cross-tab screen clear on owner -> viewer, 4004, and 4003
+            sse_seq = 10
+
+            def nudge_s7_bridge() -> None:
+                nonlocal sse_seq
+                sse_seq += 1
+                core_s7.push_sse(
+                    f"id: ep-host-s7:{sse_seq}\nevent: delta\ndata: "
+                    + json.dumps({
+                        "event_type": "heartbeat_nudge",
+                        "state_revision": str(sse_seq),
+                        "payload": {"project_id": "proj-s7"},
+                    })
+                    + "\n\n"
+                )
+
+            def assert_no_4001(page: Any, label: str) -> None:
+                closes = page.evaluate("() => window.__synodxWsCloses || []")
+                assert_true(
+                    not any(c.get("code") == 4001 for c in closes),
+                    f"{label}_unexpected_4001_oscillation:{closes}",
+                )
+
+            # 7.1: Open tab1 (leader) and tab2 (standby) in the same Chromium context.
+            tab1 = context.new_page()
+            tab1.goto(pair_url_s7, wait_until="domcontentloaded")
+            verify_pair_import_url_clean(tab1, pair_url_s7, expected_origin, "host_s7")
+            tab1.get_by_text("proj-s7", exact=True).wait_for(state="visible", timeout=20000)
+            wait_until(
+                lambda: tab1.locator(".app-shell").get_attribute("data-leadership-role") == "leader",
+                15000, "s7_tab1_leader_timeout",
+            )
+            initial_s7_ticket = read_host_ticket_from_page(tab1, "host-s7")
+            assert_true(isinstance(initial_s7_ticket, str) and "." in initial_s7_ticket,
+                        "s7_initial_ticket_missing")
+            initial_s7_exp = decode_ticket_exp(initial_s7_ticket)
+
+            tab2 = context.new_page()
+            tab2.goto(f"{pwa_base_url}/", wait_until="domcontentloaded")
+            wait_until(
+                lambda: tab2.locator(".app-shell").get_attribute("data-leadership-role") == "standby_other_tab",
+                15000, "s7_tab2_standby_timeout",
+            )
+            tab2.wait_for_timeout(300)
+            tab1_s7_opens = tab1.evaluate(
+                "() => (window.__synodxWsOpenUrls || []).filter((u) => u.includes('host_id=host-s7')).length"
+            )
+            tab2_s7_opens = tab2.evaluate(
+                "() => (window.__synodxWsOpenUrls || []).filter((u) => u.includes('host_id=host-s7')).length"
+            )
+            assert_true(tab1_s7_opens == 1,
+                        f"s7_tab1_opened_multiple_host_s7_sockets:{tab1_s7_opens}")
+            assert_true(tab2_s7_opens == 0,
+                        f"s7_tab2_opened_socket_while_standby:{tab2_s7_opens}")
+            assert_no_4001(tab1, "s7_dual_tab1")
+            assert_no_4001(tab2, "s7_dual_tab2")
+            assert_true((http_get_json(f"{relay_base}/health") or {}).get("online_clients") == 1,
+                        "s7_relay_expected_single_client_socket")
+
+            # 7.2: Real in-band E2EE POST /api/v1/remote/ticket/renew (60s -> 30d ticket).
+            renewed_s7_ticket = wait_until(
+                lambda: (lambda cur: cur if (isinstance(cur, str) and cur != initial_s7_ticket) else None)(
+                    read_host_ticket_from_page(tab1, "host-s7")
+                ),
+                45000, "s7_inband_ticket_renewal_timeout",
+            )
+            renewed_s7_exp = decode_ticket_exp(renewed_s7_ticket)
+            assert_true(renewed_s7_exp > initial_s7_exp + 86400,
+                        f"s7_renewed_ticket_exp_not_extended:{initial_s7_exp}->{renewed_s7_exp}")
+
+            # 7.3: Leader close -> standby tab2 automatic navigator.locks takeover (zero 4001).
+            tab1.close()
+            wait_until(
+                lambda: tab2.locator(".app-shell").get_attribute("data-leadership-role") == "leader",
+                15000, "s7_tab2_takeover_leader_timeout",
+            )
+            tab2.get_by_text("proj-s7", exact=True).wait_for(state="visible", timeout=15000)
+            assert_no_4001(tab2, "s7_tab2_post_takeover")
+            assert_true((http_get_json(f"{relay_base}/health") or {}).get("online_clients") == 1,
+                        "s7_relay_expected_single_client_after_takeover")
+
+            # 7.4: Renewed ticket survives page reload and reconnects cleanly.
+            tab2.reload(wait_until="domcontentloaded")
+            tab2.get_by_text("proj-s7", exact=True).wait_for(state="visible", timeout=15000)
+            wait_until(
+                lambda: tab2.locator(".app-shell").get_attribute("data-leadership-role") == "leader",
+                15000, "s7_tab2_leader_after_reload_timeout",
+            )
+            reloaded_ticket = read_host_ticket_from_page(tab2, "host-s7")
+            assert_true(reloaded_ticket == renewed_s7_ticket,
+                        "s7_renewed_ticket_lost_after_reload")
+
+            # 7.5: < 500ms cross-tab convergence & leader DOM clearance on owner->viewer, 4004, and 4003.
+            def assert_crosstab_clear_within_budget(abs_delta_ms: float, label: str, max_ms: float = 500.0) -> None:
+                assert_true(0.0 <= abs_delta_ms < max_ms, f"{label}_exceeded_{int(max_ms)}ms:{abs_delta_ms:.1f}")
+
+            def arm_browser_clear_probe(page, forbidden_text: str, state_predicate_js: str) -> dict:
+                return page.evaluate(
+                    """([forbidden, predSource]) => {
+                        const pred = new Function('return Boolean(' + predSource + ');');
+                        if (window.__s7ClearObs) {
+                            try { window.__s7ClearObs.disconnect(); } catch {}
+                        }
+                        const initialText = document.body ? (document.body.innerText || '') : '';
+                        const seenBefore = Boolean(forbidden && initialText.includes(forbidden));
+                        const armedAt = Date.now();
+                        const check = () => {
+                            const text = document.body ? (document.body.innerText || '') : '';
+                            const textCleared = !forbidden || !text.includes(forbidden);
+                            if (textCleared && pred()) {
+                                window.__s7ClearProbe = { armedAt, seenBefore, clearedAt: Date.now(), textCleared: true };
+                                if (window.__s7ClearObs) {
+                                    try { window.__s7ClearObs.disconnect(); } catch {}
+                                }
+                                return true;
+                            }
+                            return false;
+                        };
+                        window.__s7ClearProbe = { armedAt, seenBefore, clearedAt: null, textCleared: false };
+                        if (!check()) {
+                            const obs = new MutationObserver(() => { check(); });
+                            obs.observe(document.documentElement, { subtree: true, childList: true, characterData: true, attributes: true });
+                            window.__s7ClearObs = obs;
+                        }
+                        return { armedAt, seenBefore };
+                    }""",
+                    [forbidden_text, state_predicate_js],
+                )
+
+            def read_browser_clear_probe(page) -> dict:
+                return page.evaluate("() => window.__s7ClearProbe || { armedAt: null, seenBefore: false, clearedAt: null, textCleared: false }")
+
+            def measure_bidirectional_convergence(leader_probe: dict, standby_probe: dict, label: str) -> dict:
+                t_leader = float(leader_probe["clearedAt"])
+                t_standby = float(standby_probe["clearedAt"])
+                signed_ms = t_standby - t_leader
+                abs_ms = abs(signed_ms)
+                assert_crosstab_clear_within_budget(abs_ms, label)
+                return {
+                    "leader_cleared_at_ms": int(t_leader),
+                    "standby_cleared_at_ms": int(t_standby),
+                    "abs_delta_ms": abs_ms,
+                    "signed_delta_ms": signed_ms,
+                }
+
+            tab3 = context.new_page()
+            tab3.goto(f"{pwa_base_url}/", wait_until="domcontentloaded")
+            wait_until(
+                lambda: tab3.locator(".app-shell").get_attribute("data-leadership-role") == "standby_other_tab",
+                15000, "s7_tab3_standby_timeout",
+            )
+            # Explicitly verify standby-by-design invariant: standby opens zero host-s7 sockets and holds zero business content.
+            tab3_ws_opens = tab3.evaluate(
+                "() => (window.__synodxWsOpenUrls || []).filter((u) => u.includes('host_id=host-s7')).length"
+            )
+            assert_true(tab3_ws_opens == 0, f"s7_tab3_standby_opened_socket:{tab3_ws_opens}")
+            assert_true("S7 dual-tab approval" not in tab3.locator("body").inner_text(),
+                        "s7_tab3_standby_unexpected_business_content")
+
+            # Negative measurement-path check: exercise real browser MutationObserver delay (>= 500ms)
+            # through measure_bidirectional_convergence in BOTH orderings (leader-before-standby and standby-before-leader).
+            for probe_page in (tab2, tab3):
+                probe_page.evaluate(
+                    """() => {
+                        const el = document.createElement('div');
+                        el.id = '__s7-delay-probe';
+                        el.textContent = 'SYNODX_DELAY_MARKER';
+                        document.body.appendChild(el);
+                    }"""
+                )
+            fast_arm = arm_browser_clear_probe(
+                tab2,
+                "SYNODX_DELAY_MARKER",
+                "document.getElementById('__s7-delay-probe') === null",
+            )
+            delay_arm = arm_browser_clear_probe(
+                tab3,
+                "SYNODX_DELAY_MARKER",
+                "document.getElementById('__s7-delay-probe') === null",
+            )
+            assert_true(fast_arm.get("seenBefore") is True, "s7_fast_probe_marker_not_seen_before")
+            assert_true(delay_arm.get("seenBefore") is True, "s7_delay_probe_marker_not_seen_before")
+            tab2.evaluate("() => { setTimeout(() => { document.getElementById('__s7-delay-probe')?.remove(); }, 10); }")
+            tab3.evaluate("() => { setTimeout(() => { document.getElementById('__s7-delay-probe')?.remove(); }, 600); }")
+            wait_until(
+                lambda: read_browser_clear_probe(tab2).get("clearedAt") is not None
+                and read_browser_clear_probe(tab3).get("clearedAt") is not None,
+                3000, "s7_delay_probe_timeout",
+            )
+            fast_probe = read_browser_clear_probe(tab2)
+            delay_probe = read_browser_clear_probe(tab3)
+            for order_label, p_leader, p_standby in (
+                ("negative_delayed_standby_order", fast_probe, delay_probe),
+                ("negative_delayed_leader_order", delay_probe, fast_probe),
+            ):
+                delayed_rejected = False
+                try:
+                    measure_bidirectional_convergence(p_leader, p_standby, order_label)
+                except AssertionError:
+                    delayed_rejected = True
+                assert_true(
+                    delayed_rejected,
+                    f"s7_crosstab_{order_label}_not_rejected:{fast_probe}:{delay_probe}",
+                )
+
+            # 7.5a: owner -> viewer downgrade cross-tab convergence (< 500ms) with pre-transition leader business text verified.
+            tab2.get_by_role("button", name="审批", exact=False).first.click()
+            tab2.get_by_text("S7 dual-tab approval", exact=False).wait_for(state="visible", timeout=15000)
+            arm_l_down = arm_browser_clear_probe(
+                tab2,
+                "S7 dual-tab approval",
+                "document.querySelector('.app-shell')?.getAttribute('data-session-role') === 'viewer' && document.querySelector('.app-shell')?.getAttribute('data-write-frozen') === 'true'",
+            )
+            arm_s_down = arm_browser_clear_probe(
+                tab3,
+                "S7 dual-tab approval",
+                "document.querySelector('.app-shell')?.getAttribute('data-session-role') === 'viewer'",
+            )
+            assert_true(arm_l_down.get("seenBefore") is True, "s7_tab2_downgrade_missing_pre_content")
+            assert_true(arm_s_down.get("seenBefore") is False, "s7_tab3_downgrade_unexpected_pre_content")
+            run_bridge_cli([
+                "update-device", "--device-id", "mobile-s7", "--role", "viewer",
+                "--state-dir", str(tmp_dir / "bridge-s7"), "--host-id", "host-s7",
+            ], pair_env)
+            nudge_s7_bridge()
+            wait_until(
+                lambda: read_browser_clear_probe(tab2).get("clearedAt") is not None,
+                15000, "s7_tab2_viewer_downgrade_timeout",
+            )
+            wait_until(
+                lambda: read_browser_clear_probe(tab3).get("clearedAt") is not None,
+                5000, "s7_tab3_viewer_downgrade_timeout",
+            )
+            downgrade_timing = measure_bidirectional_convergence(
+                read_browser_clear_probe(tab2), read_browser_clear_probe(tab3), "s7_downgrade_crosstab_clear",
+            )
+            downgrade_lag_ms = downgrade_timing["abs_delta_ms"]
+            assert_true("S7 dual-tab approval" not in tab2.locator("body").inner_text(),
+                        "s7_tab2_viewer_business_text_not_cleared")
+            assert_true("S7 dual-tab approval" not in tab3.locator("body").inner_text(),
+                        "s7_tab3_viewer_business_text_not_cleared")
+            assert_true(tab2.locator(".app-shell").get_attribute("data-write-frozen") == "true",
+                        "s7_tab2_viewer_not_frozen")
+
+            # Restore owner and verify business text returns before testing 4004.
+            run_bridge_cli([
+                "update-device", "--device-id", "mobile-s7", "--role", "owner",
+                "--state-dir", str(tmp_dir / "bridge-s7"), "--host-id", "host-s7",
+            ], pair_env)
+            nudge_s7_bridge()
+            wait_until(
+                lambda: tab2.locator(".app-shell").get_attribute("data-session-role") == "owner",
+                15000, "s7_tab2_owner_restore_timeout",
+            )
+            tab2.get_by_text("S7 dual-tab approval", exact=False).wait_for(state="visible", timeout=15000)
+
+            # 7.5b: 4004 key_rotation_required cross-tab screen clear (< 500ms).
+            arm_l_4004 = arm_browser_clear_probe(
+                tab2,
+                "S7 dual-tab approval",
+                "document.querySelector('[data-rotation-required=\"true\"]') !== null",
+            )
+            arm_s_4004 = arm_browser_clear_probe(
+                tab3,
+                "S7 dual-tab approval",
+                "document.querySelector('[data-rotation-required=\"true\"]') !== null",
+            )
+            assert_true(arm_l_4004.get("seenBefore") is True, "s7_tab2_4004_missing_pre_content")
+            assert_true(arm_s_4004.get("seenBefore") is False, "s7_tab3_4004_unexpected_pre_content")
+            rot_out = run_bridge_cli([
+                "rotate-host-key",
+                "--state-dir", str(tmp_dir / "bridge-s7"), "--host-id", "host-s7",
+                "--relay-ws-url", relay_ws_url, "--pwa-base-url", pwa_base_url,
+            ], pair_env)
+            rotated_url_s7 = rot_out["bundles"][0]["pairing_url"]
+            assert_true(isinstance(rotated_url_s7, str) and "#pair=" in rotated_url_s7,
+                        "s7_rotated_pairing_url_missing")
+            nudge_s7_bridge()
+            wait_until(
+                lambda: read_browser_clear_probe(tab2).get("clearedAt") is not None,
+                15000, "s7_tab2_4004_clear_timeout",
+            )
+            wait_until(
+                lambda: read_browser_clear_probe(tab3).get("clearedAt") is not None,
+                5000, "s7_tab3_4004_clear_timeout",
+            )
+            rot_4004_timing = measure_bidirectional_convergence(
+                read_browser_clear_probe(tab2), read_browser_clear_probe(tab3), "s7_4004_crosstab_clear",
+            )
+            rot_4004_lag_ms = rot_4004_timing["abs_delta_ms"]
+            assert_true("S7 dual-tab approval" not in tab2.locator("body").inner_text(),
+                        "s7_tab2_4004_screen_not_cleared")
+            assert_true("S7 dual-tab approval" not in tab3.locator("body").inner_text(),
+                        "s7_tab3_4004_screen_not_cleared")
+            tab3.close()
+
+            # 7.5c: fresh document mount for rotated rotation_proof bundle, open tab4 standby, then 4003 revoke (< 500ms).
+            tab2.close()
+            tab2_rot = context.new_page()
+            tab2_rot.goto(rotated_url_s7, wait_until="domcontentloaded")
+            verify_pair_import_url_clean(tab2_rot, rotated_url_s7, expected_origin, "host_s7_rot")
+            tab2_rot.get_by_text("proj-s7", exact=True).wait_for(state="visible", timeout=20000)
+            tab2_rot.get_by_role("button", name="审批", exact=False).first.click()
+            tab2_rot.get_by_text("S7 dual-tab approval", exact=False).wait_for(state="visible", timeout=15000)
+            wait_until(
+                lambda: tab2_rot.locator(".app-shell").get_attribute("data-leadership-role") == "leader",
+                15000, "s7_tab2_leader_after_rotation_timeout",
+            )
+            tab4 = context.new_page()
+            tab4.goto(f"{pwa_base_url}/", wait_until="domcontentloaded")
+            wait_until(
+                lambda: tab4.locator(".app-shell").get_attribute("data-leadership-role") == "standby_other_tab",
+                15000, "s7_tab4_standby_timeout",
+            )
+            tab4_ws_opens = tab4.evaluate(
+                "() => (window.__synodxWsOpenUrls || []).filter((u) => u.includes('host_id=host-s7')).length"
+            )
+            assert_true(tab4_ws_opens == 0, f"s7_tab4_standby_opened_socket:{tab4_ws_opens}")
+
+            arm_l_4003 = arm_browser_clear_probe(
+                tab2_rot,
+                "S7 dual-tab approval",
+                "(document.body?.innerText || '').includes('设备已被吊销')",
+            )
+            arm_s_4003 = arm_browser_clear_probe(
+                tab4,
+                "S7 dual-tab approval",
+                "(document.body?.innerText || '').includes('设备已被吊销')",
+            )
+            assert_true(arm_l_4003.get("seenBefore") is True, "s7_tab2_4003_missing_pre_content")
+            assert_true(arm_s_4003.get("seenBefore") is False, "s7_tab4_4003_unexpected_pre_content")
+            run_bridge_cli([
+                "revoke", "--device-id", "mobile-s7",
+                "--state-dir", str(tmp_dir / "bridge-s7"), "--host-id", "host-s7",
+            ], pair_env)
+            nudge_s7_bridge()
+            wait_until(
+                lambda: read_browser_clear_probe(tab2_rot).get("clearedAt") is not None,
+                15000, "s7_tab2_4003_clear_timeout",
+            )
+            wait_until(
+                lambda: read_browser_clear_probe(tab4).get("clearedAt") is not None,
+                5000, "s7_tab4_4003_clear_timeout",
+            )
+            rev_4003_timing = measure_bidirectional_convergence(
+                read_browser_clear_probe(tab2_rot), read_browser_clear_probe(tab4), "s7_4003_crosstab_clear",
+            )
+            rev_4003_lag_ms = rev_4003_timing["abs_delta_ms"]
+            assert_true("S7 dual-tab approval" not in tab2_rot.locator("body").inner_text(),
+                        "s7_tab2_4003_screen_not_cleared")
+            assert_true("S7 dual-tab approval" not in tab4.locator("body").inner_text(),
+                        "s7_tab4_4003_screen_not_cleared")
+            assert_no_4001(tab2_rot, "s7_tab2_final")
+            assert_no_4001(tab4, "s7_tab4_final")
+            tab4.close()
+            tab2_rot.close()
         finally:
             # Release any armed/held feed gate before closing the browser or servers.
             release_all_feed_holds()
@@ -2298,7 +2774,7 @@ def main() -> None:
             "status": "passed",
             "mode": "playwright_mobile_e2e",
             "viewport": "390x844",
-            "hosts_verified": ["host-a", "host-b"],
+            "hosts_verified": ["host-a", "host-b", "host-s7"],
             "keypair_persisted": True,
             "cas_409_to_200": True,
             "voice_two_step": True,
@@ -2306,6 +2782,14 @@ def main() -> None:
             "sw_installed_no_store_verified": True,
             "sw_notificationclick_harness_verified": True,
             "sw_invalid_source_and_origin_rejected": True,
+            "s7_dual_tab_navigator_locks_zero_4001": True,
+            "s7_inband_ticket_renewal_survived_reload": True,
+            "s7_leader_close_standby_takeover": True,
+            "s7_crosstab_clear_under_500ms": {
+                "downgrade_ms": round(downgrade_lag_ms, 1),
+                "rotate_4004_ms": round(rot_4004_lag_ms, 1),
+                "revoke_4003_ms": round(rev_4003_lag_ms, 1),
+            },
         }
     except BaseException as primary_exc:
         cleanup()

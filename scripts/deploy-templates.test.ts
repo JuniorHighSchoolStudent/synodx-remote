@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { parseEnv } from 'node:util';
 import { describe, expect, it } from 'vitest';
 import { resolveBridgeEnvDefaults } from '../packages/bridge/src/cliCommands.js';
-import { resolveRelayCliConfig } from '../packages/relay/src/cli.js';
+import { buildRelayStartupLog, resolveRelayCliConfig } from '../packages/relay/src/cli.js';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const DEPLOY_DIR = path.join(REPO_ROOT, 'deploy');
@@ -61,7 +61,12 @@ const S6_BRIDGE_ONLY_ENV_KEYS = [
   'WECOM_MAX_SKEW_SEC',
 ];
 
-const SECRET_BEARING_KEY_RE = /_(?:SECRET|TOKEN|PRIVATE_KEY|AES_KEY|BINDINGS_JSON)\b/i;
+const S7_RELAY_DUAL_SECRET_KEYS = [
+  'RELAY_HOST_SECRET_PREVIOUS',
+  'RELAY_TICKET_SECRET_PREVIOUS',
+];
+
+const SECRET_BEARING_KEY_RE = /_(?:SECRET|TOKEN|PRIVATE_KEY|AES_KEY|BINDINGS_JSON)(?:_PREVIOUS)?\b/i;
 
 function read(file: string): string {
   return fs.readFileSync(file, 'utf8');
@@ -293,9 +298,9 @@ function findEnvValidationErrors(content: string): string[] {
 function isAllowedSecretValue(value: string): boolean {
   if (value === '') return true;
   if (/^(?:replace-with-|example|changeme|your-|<[^>]*>)/i.test(value)) return true;
-  // REV-005: allow only ${VAR} or ${VAR:?required message}; reject default-value
-  // fallbacks such as ${VAR:-literal_secret} and ${VAR-literal_secret}.
-  if (/^\$\{[A-Za-z_][A-Za-z0-9_]*(?::\?.+)?\}$/.test(value)) return true;
+  // REV-005 / S7: allow only ${VAR}, ${VAR:?required message}, or empty-default ${VAR:-};
+  // reject non-empty default-value fallbacks such as ${VAR:-literal_secret} and ${VAR-literal_secret}.
+  if (/^\$\{[A-Za-z_][A-Za-z0-9_]*(?::\?.+|:-)?\}$/.test(value)) return true;
   return false;
 }
 
@@ -354,9 +359,9 @@ function extractStaticCliEnvKeys(content: string): Set<string> {
   for (const match of content.matchAll(/\b(?:process\.env|env)\[['"]([A-Z][A-Z0-9_]*)['"]\]/g)) {
     keys.add(match[1]!);
   }
-  // Helper-call string literals: parsePositiveIntEnv(env, 'RELAY_MAX_HOSTS', ...)
+  // Helper-call string literals: parsePositiveIntEnv / parseOptionalPreviousSecretEnv
   for (const match of content.matchAll(
-    /\bparsePositiveIntEnv\(\s*env\s*,\s*['"]([A-Z][A-Z0-9_]*)['"]/g,
+    /\b(?:parsePositiveIntEnv|parseOptionalPreviousSecretEnv)\(\s*env\s*,\s*['"]([A-Z][A-Z0-9_]*)['"]/g,
   )) {
     keys.add(match[1]!);
   }
@@ -426,9 +431,11 @@ describe('AC-S5-03 deploy templates', () => {
       expect(config.host).toBe(env.RELAY_HOST);
       expect(config.port).toBe(Number(env.RELAY_PORT));
       expect(config.hostSecret).toBe(env.RELAY_HOST_SECRET);
+      expect(config.previousHostSecret).toBeUndefined();
       expect(config.ticketSecret).toBe(env.RELAY_TICKET_SECRET);
+      expect(config.previousTicketSecret).toBeUndefined();
       expect(config.pwaDistDir).toBe(env.PWA_DIST_DIR);
-      expect(config.enableWeComEgress).toBe(true);
+      expect(config.enableWeComEgress).toBe(false);
       expect(config.drainTimeoutMs).toBe(Number(env.RELAY_DRAIN_TIMEOUT_MS));
       expect(config.maxHosts).toBe(Number(env.RELAY_MAX_HOSTS));
       expect(config.maxClientsPerHost).toBe(Number(env.RELAY_MAX_CLIENTS_PER_HOST));
@@ -1004,6 +1011,109 @@ describe('AC-S5-03 deploy templates', () => {
         `<key>WECOM_ENCODING_AES_KEY</key><string>${literal}</string>`,
       ]);
       expect(findSecretHygieneViolations('WEBPUSH_VAPID_PRIVATE_KEY=\nWECOM_CALLBACK_TOKEN=\nWECOM_ENCODING_AES_KEY=\nWECOM_USERID_BINDINGS_JSON=')).toEqual([]);
+    });
+  });
+
+  describe('9. S7 dual-secret rollover & blind vs optional WeCom egress modes', () => {
+    const compose = read(COMPOSE_FILE);
+    const env = parseEnvAssignments(read(ENV_EXAMPLE));
+
+    it('declares S7 dual-secret env vars in deploy/.env.example and passes empty defaults in Compose', () => {
+      for (const key of S7_RELAY_DUAL_SECRET_KEYS) {
+        expect(Object.hasOwn(env, key), key).toBe(true);
+        expect(env[key], key).toBe('');
+        expect(compose, key).toMatch(new RegExp(`^\\s*${key}:\\s*\\$\\{${key}:-\\}\\s*$`, 'm'));
+      }
+      expect(findSecretHygieneViolations(compose)).toEqual([]);
+      expect(findSecretHygieneViolations(read(ENV_EXAMPLE))).toEqual([]);
+    });
+
+    it('defaults to Zero-Knowledge Blind E2EE Mode (ENABLE_WECOM_EGRESS=false) in .env.example and Compose', () => {
+      expect(env.ENABLE_WECOM_EGRESS).toBe('false');
+      expect(compose).toMatch(/^\s*ENABLE_WECOM_EGRESS:\s*\$\{ENABLE_WECOM_EGRESS:-false\}\s*$/m);
+
+      const blindConfig = resolveRelayCliConfig(env);
+      expect(blindConfig.enableWeComEgress).toBe(false);
+      expect(blindConfig.enableWeComCallback).toBe(false);
+      expect(blindConfig.previousHostSecret).toBeUndefined();
+      expect(blindConfig.previousTicketSecret).toBeUndefined();
+
+      const startupLog = buildRelayStartupLog(blindConfig, { host: '0.0.0.0', port: 8790 });
+      expect(startupLog).toMatchObject({
+        ok: true,
+        mode: 'zero_knowledge_blind_relay',
+        wecom_egress: false,
+        wecom_callback: false,
+        dual_host_secret_active: false,
+        dual_ticket_secret_active: false,
+      });
+    });
+
+    it('supports Optional Fixed-IP WeCom Egress Mode (ENABLE_WECOM_EGRESS=true) without exposing host-only secrets', () => {
+      const egressConfig = resolveRelayCliConfig({
+        ...env,
+        ENABLE_WECOM_EGRESS: 'true',
+      });
+      expect(egressConfig.enableWeComEgress).toBe(true);
+      const startupLog = buildRelayStartupLog(egressConfig, { host: '0.0.0.0', port: 8790 });
+      expect(startupLog.wecom_egress).toBe(true);
+
+      // Host-only secrets remain strictly forbidden in docker-compose.relay.yml even when egress is enabled.
+      for (const forbiddenKey of [
+        'WECOM_CORP_ID',
+        'WECOM_CORP_SECRET',
+        'WECOM_CALLBACK_TOKEN',
+        'WECOM_ENCODING_AES_KEY',
+        'WEBPUSH_VAPID_PRIVATE_KEY',
+        'FEISHU_APP_SECRET',
+      ]) {
+        expect(compose, forbiddenKey).not.toContain(forbiddenKey);
+      }
+    });
+
+    it('resolves valid S7 dual-secret overlap windows and rejects invalid or hardcoded previous secrets', () => {
+      const prevHost = 'previous-host-secret-rollover-0123456789';
+      const prevTicket = 'previous-ticket-secret-rollover-9876543210';
+      const rolloverConfig = resolveRelayCliConfig({
+        ...env,
+        RELAY_HOST_SECRET_PREVIOUS: prevHost,
+        RELAY_TICKET_SECRET_PREVIOUS: prevTicket,
+      });
+      expect(rolloverConfig.previousHostSecret).toBe(prevHost);
+      expect(rolloverConfig.previousTicketSecret).toBe(prevTicket);
+
+      const startupLog = buildRelayStartupLog(rolloverConfig, { host: '0.0.0.0', port: 8790 });
+      expect(startupLog.dual_host_secret_active).toBe(true);
+      expect(startupLog.dual_ticket_secret_active).toBe(true);
+      // Startup log must never echo secret material.
+      const serialized = JSON.stringify(startupLog);
+      expect(serialized).not.toContain(prevHost);
+      expect(serialized).not.toContain(prevTicket);
+
+      expect(() =>
+        resolveRelayCliConfig({ ...env, RELAY_HOST_SECRET_PREVIOUS: 'too-short' }),
+      ).toThrow('relay_previous_host_secret_too_short');
+      expect(() =>
+        resolveRelayCliConfig({ ...env, RELAY_HOST_SECRET_PREVIOUS: env.RELAY_HOST_SECRET }),
+      ).toThrow('relay_previous_host_secret_matches_primary');
+      expect(() =>
+        resolveRelayCliConfig({ ...env, RELAY_TICKET_SECRET_PREVIOUS: env.RELAY_TICKET_SECRET }),
+      ).toThrow('relay_previous_ticket_secret_matches_primary');
+
+      // Secret hygiene rejects hardcoded literals on *_SECRET_PREVIOUS in .env and Compose defaults.
+      const literal = 'a1b2c3d4e5f60718293a4b5c6d7e8f90';
+      expect(findSecretHygieneViolations(`RELAY_HOST_SECRET_PREVIOUS=${literal}`)).toEqual([
+        `RELAY_HOST_SECRET_PREVIOUS=${literal}`,
+      ]);
+      expect(findSecretHygieneViolations(`RELAY_TICKET_SECRET_PREVIOUS=${literal}`)).toEqual([
+        `RELAY_TICKET_SECRET_PREVIOUS=${literal}`,
+      ]);
+      expect(
+        findSecretHygieneViolations(`RELAY_HOST_SECRET_PREVIOUS: \${RELAY_HOST_SECRET_PREVIOUS:-${literal}}`),
+      ).toEqual([`RELAY_HOST_SECRET_PREVIOUS: \${RELAY_HOST_SECRET_PREVIOUS:-${literal}}`]);
+      expect(
+        findSecretHygieneViolations('RELAY_HOST_SECRET_PREVIOUS: ${RELAY_HOST_SECRET_PREVIOUS:-}'),
+      ).toEqual([]);
     });
   });
 });

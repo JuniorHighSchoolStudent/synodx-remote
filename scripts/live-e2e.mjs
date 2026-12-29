@@ -895,17 +895,21 @@ async function rpcRoundTrip(client, rpc, timeoutMs = 5000) {
 }
 
 async function pairViaCli(opts) {
-  const res = await runBridgeCliCommand([
+  const args = [
     'pair',
     '--device-id', opts.deviceId,
     '--client-pubkey', opts.clientPublicKey,
-    '--role', 'owner',
-    '--device-token', DEVICE_TOKEN,
+    '--role', opts.role ?? 'owner',
+    '--device-token', opts.deviceToken ?? DEVICE_TOKEN,
     '--relay-ws-url', opts.relayWsUrl,
     '--pwa-base-url', PWA_BASE_URL,
     '--state-dir', opts.stateDir,
     '--host-id', opts.hostId,
-  ], { ...process.env, RELAY_TICKET_SECRET: TICKET_SECRET });
+  ];
+  if (Array.isArray(opts.allowedProjects) && opts.allowedProjects.length > 0) {
+    args.push('--allowed-projects', opts.allowedProjects.join(','));
+  }
+  const res = await runBridgeCliCommand(args, { ...process.env, RELAY_TICKET_SECRET: TICKET_SECRET });
   assert(res.exitCode === 0, `bridge_pair_failed:${res.stderr}`);
   const out = JSON.parse(res.stdout);
   assert(out.ok === true && out.host_id === opts.hostId, 'bridge_pair_output_mismatch');
@@ -1055,15 +1059,481 @@ async function runMockCoreMode() {
     const revoke = await runMockCoreRevoke({
       cleanups, core, client: drain.client, bundle: paired.bundle, stateDir, hostId: MOCK_HOST_ID,
     });
+    const s7Rbac = await runMockCoreS7RbacSuite(cleanups);
     const negativeControlsPassed = runDeterministicNegativeControls(MOCK_HOST_ID, MOCK_PROJECT_ID);
     return {
       status: 'passed',
       mode: 'mock_core',
       negative_controls_passed: negativeControlsPassed,
-      assertions: { ...assertions, ...drain.assertions, ...revoke },
+      assertions: { ...assertions, ...drain.assertions, ...revoke, s7_rbac: s7Rbac },
     };
   }, cleanups);
   console.log(JSON.stringify(passedResult, null, 2));
+}
+
+function canonicalJson(value) {
+  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`;
+  if (isRecord(value)) {
+    const keys = Object.keys(value).sort();
+    return `{${keys.map((k) => `${JSON.stringify(k)}:${canonicalJson(value[k])}`).join(',')}}`;
+  }
+  return JSON.stringify(value);
+}
+
+function assertDeepEqualJson(actual, expected, label) {
+  const left = canonicalJson(actual);
+  const right = canonicalJson(expected);
+  assert(left === right, `${label}\nactual:   ${left}\nexpected: ${right}`);
+}
+
+function normalizeProjectsForCompare(body) {
+  if (!isRecord(body)) return body;
+  const copy = { ...body };
+  delete copy.generated_at;
+  return copy;
+}
+
+const S7_SAFE_BRIDGE_KEYS = new Set([
+  'running', 'active_turn_id', 'processed_count', 'executors_configured',
+  'connected', 'online', 'status', 'mode',
+]);
+
+function stripTurnsVolatileFields(body) {
+  if (!isRecord(body)) return body;
+  const copy = { ...body };
+  delete copy.actor_id;
+  delete copy.bridge;
+  return copy;
+}
+
+function assertS7TurnsBridgeParity(actualBridge, expectedBridge) {
+  assert(isRecord(actualBridge) && Object.keys(actualBridge).length > 0,
+    's7_viewer_turns_bridge_metadata_empty');
+  assert(isRecord(expectedBridge), 's7_expected_turns_bridge_not_object');
+  for (const [key, val] of Object.entries(actualBridge)) {
+    assert(S7_SAFE_BRIDGE_KEYS.has(key), `s7_viewer_turns_bridge_unexpected_key:${key}`);
+    if (key === 'processed_count') {
+      assert(typeof val === 'number' && Number.isSafeInteger(val) && val >= 0,
+        's7_viewer_turns_bridge_processed_count_invalid');
+      if (typeof expectedBridge.processed_count === 'number') {
+        assert(val >= expectedBridge.processed_count, 's7_viewer_turns_bridge_processed_count_regressed');
+      }
+    } else {
+      assertDeepEqualJson(val, expectedBridge[key], `s7_viewer_turns_bridge_field_mismatch:${key}`);
+    }
+  }
+  for (const key of S7_SAFE_BRIDGE_KEYS) {
+    if (key in expectedBridge && (expectedBridge[key] === null || typeof expectedBridge[key] !== 'object')) {
+      assert(key in actualBridge, `s7_viewer_turns_bridge_missing_safe_key:${key}`);
+    }
+  }
+}
+
+function assertNoSecretsInJson(payload, secrets, label) {
+  const text = JSON.stringify(payload);
+  for (const secret of secrets) {
+    assert(!text.includes(secret), `${label}_leaked_secret:${secret}`);
+  }
+}
+
+const S7_MOCK_SECRETS = [
+  'S7-MOCK-SECRET-HELP-TITLE',
+  'S7-MOCK-SECRET-HELP-QUESTION',
+  'S7-MOCK-SECRET-TURN-PROMPT',
+  'S7-MOCK-SECRET-DIGEST',
+  '/secret/s7/alpha',
+  '/secret/s7/bridge-cwd',
+  's7-owner-core-actor-77',
+];
+
+function buildS7MockPayloads(hostId, projectId, state) {
+  const projects = [
+    {
+      project_id: 'proj-s7-a', display_name: 'S7 Alpha', mode: 'active', healthy: true,
+      is_primary: true, target_root: '/secret/s7/alpha', config_path: '/secret/s7/alpha/synodx.json',
+    },
+    {
+      project_id: 'proj-s7-b', display_name: 'S7 Beta', mode: 'observe', healthy: true,
+      is_primary: false, target_root: '/secret/s7/beta', config_path: '/secret/s7/beta/synodx.json',
+    },
+  ];
+  const turnRow = {
+    turn_id: 'turn-s7-1', project_id: projectId, session_id: 'sess-s7-1', status: 'running',
+    mode: 'ask', created_at: 1760001000, started_at: 1760001001, finished_at: null,
+    updated_at: 1760001002, approval_required: false, cancel_requested: false,
+    paused_deferred: false, duration_ms: 15, exit_code: null,
+    prompt: 'S7-MOCK-SECRET-TURN-PROMPT', output: 'S7-MOCK-SECRET-TURN-PROMPT',
+    cwd: '/secret/s7/bridge-cwd', created_actor_id: 's7-owner-core-actor-77',
+  };
+  return {
+    projects: {
+      ok: true, schema: 'synodx-projects-list/2', revision: 3, generated_at: '2026-12-28T00:00:00Z',
+      project_scope: { mode: 'all', project_ids: projects.map((p) => p.project_id), restricted: false },
+      viewer_redacted: false,
+      data: { projects, total: projects.length, active_project_id: 'proj-s7-a' },
+      empty_state: null,
+    },
+    feed: {
+      schema: MOBILE_FEED_SCHEMA, host_id: hostId, project_id: projectId, dispatch_state: 'awaiting_owner',
+      inbox_revision: 5, latest_cursor: 'ep-s7:5',
+      pending_approvals: [
+        {
+          id: 'help:s7-1', kind: 'help_request', title: 'S7-MOCK-SECRET-HELP-TITLE',
+          summary: 'S7-MOCK-SECRET-HELP-QUESTION', status: 'open', expected_revision: 5, created_at: 1760001000,
+        },
+        {
+          id: 'turn-s7-2', kind: 'turn_approval', title: 'S7-MOCK-SECRET-TURN-PROMPT',
+          summary: 'S7-MOCK-SECRET-TURN-PROMPT', status: 'awaiting_approval',
+          approval_digest: 'S7-MOCK-SECRET-DIGEST', created_at: 1760001010,
+        },
+      ],
+      active_tasks: [{ id: 'turn-s7-1', title: 'S7-MOCK-SECRET-TURN-PROMPT', stage: 'ask', status: 'running' }],
+    },
+    turns: {
+      turns: [turnRow],
+      pending_approvals: [{ ...turnRow, turn_id: 'turn-s7-2', status: 'awaiting_approval', approval_required: true }],
+      total_turns: 2, has_more: false, actor_id: 's7-owner-core-actor-77',
+      actor_verifiable: true, has_unreadable_turns: false,
+      key_lookup: { 'k-1': turnRow, 'k-none': null, 'k-unv': 'unverifiable' },
+      key_lookup_truncated: false,
+      bridge: {
+        running: true, active_turn_id: 'turn-s7-1', processed_count: 5, executors_configured: true,
+        cwd: '/secret/s7/bridge-cwd', pid: 43210, token: 'secret-bridge-tok',
+      },
+    },
+    inbox: {
+      ...(state.scopedInbox ? { project_id: projectId } : {}),
+      dispatch_state: 'awaiting_owner', inbox_revision: 5,
+      help_requests: [{
+        help_id: 'help:s7-1', ...(state.scopedInbox ? { project_id: projectId } : {}),
+        status: 'open', title: 'S7-MOCK-SECRET-HELP-TITLE',
+        question: 'S7-MOCK-SECRET-HELP-QUESTION', created_at: 1760001000, updated_at: 1760001005,
+      }],
+    },
+  };
+}
+
+function buildS7MockViewerOracles(hostId, projectId) {
+  const safeTurn = {
+    turn_id: 'turn-s7-1', project_id: projectId, session_id: 'sess-s7-1', status: 'running',
+    mode: 'ask', created_at: 1760001000, started_at: 1760001001, finished_at: null,
+    updated_at: 1760001002, approval_required: false, cancel_requested: false,
+    paused_deferred: false, duration_ms: 15, exit_code: null, redacted: true,
+  };
+  return {
+    feed: {
+      schema: MOBILE_FEED_SCHEMA, host_id: hostId, project_id: projectId, dispatch_state: 'awaiting_owner',
+      inbox_revision: 5, latest_cursor: 'ep-s7:5', viewer: true, redacted: true,
+      pending_approvals: [
+        {
+          id: 'help:s7-1', kind: 'help_request', title: '待处理求助（访客只读摘要）',
+          summary: '', status: 'open', expected_revision: 5, created_at: 1760001000,
+        },
+        {
+          id: 'turn-s7-2', kind: 'turn_approval', title: '待审批回合（访客只读摘要）',
+          summary: '', status: 'awaiting_approval', created_at: 1760001010,
+        },
+      ],
+      active_tasks: [{ id: 'turn-s7-1', title: '进行中任务（访客只读摘要）', stage: 'ask', status: 'running' }],
+    },
+    projects: {
+      ok: true, schema: 'synodx-projects-list/2', revision: 3,
+      project_scope: { mode: 'all', project_ids: ['proj-s7-a', 'proj-s7-b'], restricted: false },
+      viewer_redacted: true,
+      data: {
+        projects: [
+          {
+            project_id: 'proj-s7-a', display_name: 'S7 Alpha', mode: 'active',
+            healthy: true, is_primary: true, target_root: null, config_path: null,
+          },
+          {
+            project_id: 'proj-s7-b', display_name: 'S7 Beta', mode: 'observe',
+            healthy: true, is_primary: false, target_root: null, config_path: null,
+          },
+        ],
+        total: 2, active_project_id: 'proj-s7-a',
+      },
+      empty_state: null,
+    },
+    turns: {
+      turns: [safeTurn],
+      pending_approvals: [{ ...safeTurn, turn_id: 'turn-s7-2', status: 'awaiting_approval', approval_required: true }],
+      total_turns: 2, has_more: false, actor_id: 's7-owner-core-actor-77',
+      actor_verifiable: true, has_unreadable_turns: false,
+      key_lookup: { 'k-1': safeTurn, 'k-none': null, 'k-unv': 'unverifiable' },
+      key_lookup_truncated: false,
+      bridge: { running: true, active_turn_id: 'turn-s7-1', processed_count: 5, executors_configured: true },
+      viewer: true, redacted: true,
+    },
+  };
+}
+
+async function startS7MockCore(hostId) {
+  const state = { feed404: false, scopedInbox: true };
+  const server = http.createServer((req, res) => {
+    const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+    const projectId = url.searchParams.get('project') || 'proj-s7-a';
+    const data = buildS7MockPayloads(hostId, projectId, state);
+    let status = 200;
+    let payload = { ok: true };
+    if (req.method === 'GET' && url.pathname === '/api/v1/projects') payload = data.projects;
+    else if (req.method === 'GET' && url.pathname === '/api/v1/mobile/feed') {
+      if (state.feed404) { status = 404; payload = { error: 'not_found' }; }
+      else payload = data.feed;
+    } else if (req.method === 'GET' && url.pathname === '/api/v1/turns') payload = data.turns;
+    else if (req.method === 'GET' && url.pathname === '/api/v1/inbox') payload = data.inbox;
+    else if (req.method === 'POST' && (url.pathname === '/api/v1/intents' || url.pathname === '/api/v1/turns')) {
+      payload = { ok: true };
+    } else { status = 404; payload = { error: 'not_found' }; }
+    res.writeHead(status, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify(payload));
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  return {
+    url: `http://127.0.0.1:${server.address().port}`,
+    state,
+    close: () => new Promise((resolve) => { server.close(resolve); server.closeAllConnections?.(); }),
+  };
+}
+
+const S7_VIEWER_INBOX_TOP_KEYS = new Set([
+  'project_id',
+  'dispatch_state',
+  'inbox_revision',
+  'help_requests',
+  'viewer',
+  'redacted',
+]);
+
+const S7_VIEWER_INBOX_ITEM_KEYS = new Set([
+  'help_id',
+  'project_id',
+  'status',
+  'title',
+  'question',
+  'created_at',
+  'updated_at',
+  'redacted',
+]);
+
+function assertS7ViewerInboxStrictSubset(body, secrets) {
+  assert(body && typeof body === 'object' && !Array.isArray(body), 's7_viewer_inbox_not_object');
+  const unexpectedTop = Object.keys(body).filter((k) => !S7_VIEWER_INBOX_TOP_KEYS.has(k));
+  assert(unexpectedTop.length === 0, `s7_viewer_inbox_unexpected_top_keys:${unexpectedTop.join(',')}`);
+  assert(body.viewer === true && body.redacted === true, 's7_viewer_inbox_flags_missing');
+  assert(typeof body.inbox_revision === 'number', 's7_viewer_inbox_revision_missing');
+  assert(Array.isArray(body.help_requests) && body.help_requests.length > 0, 's7_viewer_inbox_empty_help_requests');
+  for (const h of body.help_requests) {
+    assert(h && typeof h === 'object' && !Array.isArray(h), 's7_viewer_inbox_item_not_object');
+    const unexpectedItem = Object.keys(h).filter((k) => !S7_VIEWER_INBOX_ITEM_KEYS.has(k));
+    assert(unexpectedItem.length === 0, `s7_viewer_inbox_unexpected_item_keys:${unexpectedItem.join(',')}`);
+    assert(typeof h.help_id === 'string' && h.help_id.length > 0, 's7_viewer_inbox_help_id_missing');
+    assert(h.title === '待处理求助（访客只读摘要）', `s7_viewer_inbox_unexpected_title:${String(h.title)}`);
+    assert(h.question === '' && h.redacted === true, 's7_viewer_inbox_not_redacted');
+  }
+  assertNoSecretsInJson(body, secrets, 's7_viewer_inbox_unrest');
+}
+
+function assertS7ViewerInboxNegativeFixtures() {
+  const validFixture = {
+    inbox_revision: 1,
+    viewer: true,
+    redacted: true,
+    help_requests: [
+      {
+        help_id: 'help-1',
+        status: 'open',
+        title: '待处理求助（访客只读摘要）',
+        question: '',
+        redacted: true,
+      },
+    ],
+  };
+  assertS7ViewerInboxStrictSubset(validFixture, []);
+  let rejectedTop = false;
+  try {
+    assertS7ViewerInboxStrictSubset({ ...validFixture, actor_id: 'owner-leak' }, []);
+  } catch (err) {
+    rejectedTop = String(err.message).includes('s7_viewer_inbox_unexpected_top_keys:actor_id');
+  }
+  assert(rejectedTop, 's7_viewer_inbox_top_allowlist_negative_failed');
+  let rejectedItem = false;
+  try {
+    assertS7ViewerInboxStrictSubset({
+      ...validFixture,
+      help_requests: [{ ...validFixture.help_requests[0], raw_prompt: 'secret-leak' }],
+    }, []);
+  } catch (err) {
+    rejectedItem = String(err.message).includes('s7_viewer_inbox_unexpected_item_keys:raw_prompt');
+  }
+  assert(rejectedItem, 's7_viewer_inbox_item_allowlist_negative_failed');
+}
+
+async function assertS7ViewerParity(opts) {
+  const {
+    clientUnrest, clientRest, allowedProject, coreViewerFeed,
+    coreViewerProjects, coreOwnerTurns, coreViewerTurns, secrets,
+  } = opts;
+  assert(typeof coreOwnerTurns?.actor_id === 'string' && coreOwnerTurns.actor_id.length > 0,
+    's7_upstream_owner_actor_id_must_be_non_null');
+  const feedRes = await rpcRoundTrip(clientUnrest, {
+    schema: RPC_SCHEMA, kind: 'req', req_id: 's7-v-feed', method: 'GET',
+    path: '/api/v1/mobile/feed', query: { project: allowedProject },
+  }, 10000);
+  assert(feedRes.status === 200, `s7_viewer_feed_not_200:${JSON.stringify(feedRes.body)}`);
+  assert(feedRes.body?.viewer === true && feedRes.body?.redacted === true, 's7_viewer_feed_flags_missing');
+  assert(Array.isArray(feedRes.body?.pending_approvals) && feedRes.body.pending_approvals.length > 0,
+    's7_viewer_feed_empty_approvals');
+  assertDeepEqualJson(feedRes.body, coreViewerFeed, 's7_viewer_feed_core_parity_mismatch');
+  assertNoSecretsInJson(feedRes.body, secrets, 's7_viewer_feed');
+
+  const projUnrest = await rpcRoundTrip(clientUnrest, {
+    schema: RPC_SCHEMA, kind: 'req', req_id: 's7-v-proj-u', method: 'GET', path: '/api/v1/projects',
+  }, 10000);
+  assert(projUnrest.status === 200, `s7_viewer_projects_unrest_not_200:${JSON.stringify(projUnrest.body)}`);
+  assert(projUnrest.body?.viewer_redacted === true, 's7_viewer_projects_flag_missing');
+  assertDeepEqualJson(
+    normalizeProjectsForCompare(projUnrest.body),
+    normalizeProjectsForCompare(coreViewerProjects),
+    's7_viewer_projects_core_parity_mismatch',
+  );
+  assertNoSecretsInJson(projUnrest.body, secrets, 's7_viewer_projects_unrest');
+
+  const projRest = await rpcRoundTrip(clientRest, {
+    schema: RPC_SCHEMA, kind: 'req', req_id: 's7-v-proj-r', method: 'GET', path: '/api/v1/projects',
+  }, 10000);
+  assert(projRest.status === 200, `s7_viewer_projects_rest_not_200:${JSON.stringify(projRest.body)}`);
+  assert(projRest.body?.viewer_redacted === true, 's7_restricted_projects_viewer_flag_missing');
+  assert(projRest.body?.project_scope?.restricted === true, 's7_restricted_projects_scope_flag_missing');
+  assert(projRest.body?.data?.total === 1, `s7_restricted_projects_total_mismatch:${JSON.stringify(projRest.body)}`);
+  assert(projRest.body?.data?.projects?.[0]?.project_id === allowedProject, 's7_restricted_projects_id_mismatch');
+  assert(projRest.body?.data?.projects?.[0]?.target_root === null, 's7_restricted_projects_target_root_not_null');
+
+  const turnsRes = await rpcRoundTrip(clientUnrest, {
+    schema: RPC_SCHEMA, kind: 'req', req_id: 's7-v-turns', method: 'GET',
+    path: '/api/v1/turns', query: { project: allowedProject },
+  }, 10000);
+  assert(turnsRes.status === 200, `s7_viewer_turns_not_200:${JSON.stringify(turnsRes.body)}`);
+  assert(!('actor_id' in turnsRes.body), 's7_viewer_turns_must_omit_actor_id');
+  assertS7TurnsBridgeParity(turnsRes.body?.bridge, coreViewerTurns?.bridge);
+  assertDeepEqualJson(
+    stripTurnsVolatileFields(turnsRes.body),
+    stripTurnsVolatileFields(coreViewerTurns),
+    's7_viewer_turns_core_parity_mismatch',
+  );
+  assertNoSecretsInJson(turnsRes.body, secrets, 's7_viewer_turns');
+
+  const inboxUnrest = await rpcRoundTrip(clientUnrest, {
+    schema: RPC_SCHEMA, kind: 'req', req_id: 's7-v-inbox-u', method: 'GET',
+    path: '/api/v1/inbox', query: { project: allowedProject },
+  }, 10000);
+  assert(inboxUnrest.status === 200, `s7_viewer_inbox_unrest_not_200:${JSON.stringify(inboxUnrest.body)}`);
+  assertS7ViewerInboxStrictSubset(inboxUnrest.body, secrets);
+  assertS7ViewerInboxNegativeFixtures();
+}
+
+async function assertS7NegativeRejections(opts) {
+  const { clientUnrest, clientRest, allowedProject, disallowedProject } = opts;
+  const restInbox = await rpcRoundTrip(clientRest, {
+    schema: RPC_SCHEMA, kind: 'req', req_id: 's7-neg-inbox', method: 'GET',
+    path: '/api/v1/inbox', query: { project: allowedProject },
+  }, 10000);
+  assert(restInbox.status === 403 && restInbox.body?.error === 'project_scope_forbidden',
+    `s7_unscoped_inbox_failed_open:${JSON.stringify(restInbox)}`);
+
+  const writeIntent = await rpcRoundTrip(clientUnrest, {
+    schema: RPC_SCHEMA, kind: 'req', req_id: 's7-neg-intent', method: 'POST',
+    path: '/api/v1/intents', query: { project: allowedProject },
+    body: { intent_type: 'resolve_help_request', idempotency_key: 'k', expected_revision: 1, payload: {} },
+  }, 10000);
+  assert(writeIntent.status === 403 && writeIntent.body?.error === 'role_forbidden_write',
+    `s7_viewer_write_intent_failed_open:${JSON.stringify(writeIntent)}`);
+
+  const writeTurn = await rpcRoundTrip(clientRest, {
+    schema: RPC_SCHEMA, kind: 'req', req_id: 's7-neg-turn', method: 'POST',
+    path: '/api/v1/turns', query: { project: allowedProject },
+    body: { project_id: allowedProject, prompt: 'forbidden', mode: 'ask' },
+  }, 10000);
+  assert(writeTurn.status === 403 && writeTurn.body?.error === 'role_forbidden_write',
+    `s7_viewer_write_turn_failed_open:${JSON.stringify(writeTurn)}`);
+
+  const disallowedFeed = await rpcRoundTrip(clientRest, {
+    schema: RPC_SCHEMA, kind: 'req', req_id: 's7-neg-scope', method: 'GET',
+    path: '/api/v1/mobile/feed', query: { project: disallowedProject },
+  }, 10000);
+  assert(disallowedFeed.status === 403 && disallowedFeed.body?.error === 'project_scope_forbidden',
+    `s7_disallowed_project_failed_open:${JSON.stringify(disallowedFeed)}`);
+}
+
+async function runMockCoreS7RbacSuite(cleanups) {
+  const hostId = 'host-s7-mock';
+  const stateDir = createTempDir(cleanups, 'synodx-live-s7-mock-');
+  const core = await startS7MockCore(hostId);
+  cleanups.push(() => core.close());
+  const relay = createBlindRelayServer({ hostSecret: HOST_SECRET, ticketSecret: TICKET_SECRET });
+  const bound = await relay.listen(0, '127.0.0.1');
+  cleanups.push(() => relay.close({ drainTimeoutMs: 50 }));
+
+  const keysU = await generateX25519KeyPair();
+  const keysR = await generateX25519KeyPair();
+  const pairU = await pairViaCli({
+    relayWsUrl: bound.wsUrl, stateDir, hostId, deviceId: 'mob-s7-u',
+    clientPublicKey: keysU.publicKey, role: 'viewer', deviceToken: DEVICE_TOKEN,
+  });
+  const pairR = await pairViaCli({
+    relayWsUrl: bound.wsUrl, stateDir, hostId, deviceId: 'mob-s7-r',
+    clientPublicKey: keysR.publicKey, role: 'viewer', deviceToken: DEVICE_TOKEN,
+    allowedProjects: ['proj-s7-a'],
+  });
+  const store = await HostBridgeStore.openExisting(stateDir, hostId);
+  const bridge = new HostOutboundBridge({
+    relayWsUrl: bound.wsUrl, relayHostSecret: HOST_SECRET, relayTicketSecret: TICKET_SECRET,
+    localSynodxUrl: core.url, store, pingIntervalMs: 60_000,
+  });
+  cleanups.push(() => bridge.stop());
+  await bridge.start();
+
+  const clientUnrest = await connectE2eeClient(cleanups, { bundle: pairU.bundle, clientKeys: keysU });
+  const clientRest = await connectE2eeClient(cleanups, { bundle: pairR.bundle, clientKeys: keysR });
+  const oracles = buildS7MockViewerOracles(hostId, 'proj-s7-a');
+  const ownerTurns = buildS7MockPayloads(hostId, 'proj-s7-a', core.state).turns;
+
+  await assertS7ViewerParity({
+    clientUnrest, clientRest, allowedProject: 'proj-s7-a',
+    coreViewerFeed: oracles.feed, coreViewerProjects: oracles.projects,
+    coreOwnerTurns: ownerTurns, coreViewerTurns: oracles.turns, secrets: S7_MOCK_SECRETS,
+  });
+
+  // Positive restricted scoped /inbox & 404-fallback aggregate feed when mock Core emits inbox.project_id.
+  core.state.scopedInbox = true;
+  const scopedInboxRes = await rpcRoundTrip(clientRest, {
+    schema: RPC_SCHEMA, kind: 'req', req_id: 's7-m-inbox-ok', method: 'GET',
+    path: '/api/v1/inbox', query: { project: 'proj-s7-a' },
+  });
+  assert(scopedInboxRes.status === 200 && scopedInboxRes.body?.viewer === true && scopedInboxRes.body?.redacted === true,
+    `s7_mock_scoped_inbox_failed:${JSON.stringify(scopedInboxRes)}`);
+  core.state.feed404 = true;
+  const fallbackRes = await rpcRoundTrip(clientRest, {
+    schema: RPC_SCHEMA, kind: 'req', req_id: 's7-m-fb-ok', method: 'GET',
+    path: '/api/v1/mobile/feed', query: { project: 'proj-s7-a' },
+  });
+  assert(fallbackRes.status === 200 && fallbackRes.body?.viewer === true && fallbackRes.body?.redacted === true,
+    `s7_mock_404_fallback_failed:${JSON.stringify(fallbackRes)}`);
+  assertNoSecretsInJson(fallbackRes.body, S7_MOCK_SECRETS, 's7_mock_404_fallback');
+
+  // Negative fail-closed checks (unscoped /inbox, viewer writes, disallowed project).
+  core.state.feed404 = false;
+  core.state.scopedInbox = false;
+  await assertS7NegativeRejections({
+    clientUnrest, clientRest, allowedProject: 'proj-s7-a', disallowedProject: 'proj-s7-b',
+  });
+  return {
+    viewer_parity_ok: true,
+    turns_actor_id_omitted: true,
+    restricted_scoped_inbox_ok: true,
+    restricted_404_fallback_ok: true,
+    fail_closed_rejections_ok: true,
+  };
 }
 
 function isSynodxPythonAvailable(pythonBin) {
@@ -2909,6 +3379,156 @@ async function runNegativeSelfChecks(options = {}) {
   return true;
 }
 
+const SEED_REAL_CORE_S7_PY = String.raw`
+import json, sys
+from pathlib import Path
+from synodx.orchestration.mobile.mobile_task_turn_store import cancel_task_turn, create_task_turn
+from synodx.orchestration.scheduler.owner_intent_gateway import submit_owner_help_request
+from synodx.policy.lifecycle.device_pairing_policy import (
+    complete_device_pairing, create_pairing_challenge, default_device_ledger_path,
+)
+
+primary_root = Path(sys.argv[1])
+other_root = Path(sys.argv[2])
+other_id = sys.argv[3]
+registry_path = Path(sys.argv[4])
+
+reg = json.loads(registry_path.read_text(encoding='utf-8'))
+reg.setdefault('projects', {})[other_id] = {
+    'project_id': other_id,
+    'display_name': 'S7 Other Project',
+    'target_root': str(other_root),
+    'mode': 'observe',
+    'healthy': True,
+}
+registry_path.write_text(json.dumps(reg, indent=2), encoding='utf-8')
+
+ledger = default_device_ledger_path(primary_root)
+c_owner = create_pairing_challenge(ledger, role='owner', endpoint_url='http://127.0.0.1:8765', ttl_sec=600)
+p_owner = complete_device_pairing(
+    ledger, challenge_id=c_owner['challenge_id'], one_time_code=c_owner['one_time_code'], device_label='s7-owner',
+)
+c_viewer = create_pairing_challenge(ledger, role='viewer', endpoint_url='http://127.0.0.1:8765', ttl_sec=600)
+p_viewer = complete_device_pairing(
+    ledger, challenge_id=c_viewer['challenge_id'], one_time_code=c_viewer['one_time_code'], device_label='s7-viewer',
+)
+submit_owner_help_request(
+    primary_root,
+    work_ref='work-s7-1',
+    role_id='dev',
+    title='S7-REAL-SECRET-HELP-TITLE',
+    question='S7-REAL-SECRET-HELP-QUESTION',
+    options=['approve', 'reject'],
+    severity='awaiting_owner',
+)
+turn = create_task_turn(
+    primary_root,
+    prompt='S7-REAL-SECRET-TURN-PROMPT',
+    mode='work',
+    actor_id=p_owner['device_id'],
+    initial_status='awaiting_approval',
+    extra_fields={'approval_digest': 'S7-REAL-SECRET-DIGEST'},
+)
+cancel_task_turn(primary_root, turn['turn_id'], reason='s7_fixture_settled')
+print(json.dumps({
+    'owner_token': p_owner['device_token'],
+    'owner_device_id': p_owner['device_id'],
+    'viewer_token': p_viewer['device_token'],
+    'viewer_device_id': p_viewer['device_id'],
+}))
+`;
+
+function seedRealCoreS7Fixtures(opts) {
+  const otherProjectId = `s7-other-${randomBytes(3).toString('hex')}`;
+  const otherProjectRoot = path.join(opts.tmpRoot, otherProjectId);
+  fs.mkdirSync(otherProjectRoot, { recursive: true });
+  fs.writeFileSync(path.join(otherProjectRoot, 'README.md'), '# S7 Other Isolated Project\n');
+  initIsolatedGitRepo(otherProjectRoot, path.join(opts.tmpRoot, 'home'), opts.gitTemplateDir);
+  const res = spawnSync(opts.pythonBin, [
+    '-B', '-c', SEED_REAL_CORE_S7_PY,
+    opts.primaryProjectRoot, otherProjectRoot, otherProjectId, opts.childEnv.SYNODX_REGISTRY_PATH,
+  ], { env: opts.childEnv, encoding: 'utf-8' });
+  assert(res.status === 0, `seed_real_core_s7_failed:${res.stderr ?? res.error ?? ''}`);
+  const seeded = JSON.parse(String(res.stdout ?? '').trim());
+  assert(typeof seeded.owner_token === 'string' && seeded.owner_token.length > 0, 'seed_owner_token_missing');
+  assert(typeof seeded.viewer_token === 'string' && seeded.viewer_token.length > 0, 'seed_viewer_token_missing');
+  return {
+    otherProjectId,
+    ownerToken: seeded.owner_token,
+    ownerDeviceId: seeded.owner_device_id,
+    viewerToken: seeded.viewer_token,
+    secrets: [
+      'S7-REAL-SECRET-HELP-TITLE',
+      'S7-REAL-SECRET-HELP-QUESTION',
+      'S7-REAL-SECRET-TURN-PROMPT',
+      'S7-REAL-SECRET-DIGEST',
+      seeded.owner_device_id,
+      opts.primaryProjectRoot,
+    ],
+  };
+}
+
+async function fetchCoreJson(url, headers = {}) {
+  const res = await fetch(url, { headers, redirect: 'error' });
+  assert(res.status === 200, `real_core_direct_fetch_failed:${url}:${res.status}`);
+  return res.json();
+}
+
+async function runRealCoreS7RbacSuite(opts) {
+  const seeded = seedRealCoreS7Fixtures(opts);
+  const s7StateDir = createTempDir(opts.cleanups, 'synodx-live-real-s7-');
+  const relay = createBlindRelayServer({ hostSecret: HOST_SECRET, ticketSecret: TICKET_SECRET });
+  const bound = await relay.listen(0, '127.0.0.1');
+  opts.cleanups.push(() => relay.close({ drainTimeoutMs: 50 }));
+
+  const keysU = await generateX25519KeyPair();
+  const keysR = await generateX25519KeyPair();
+  const pairU = await pairViaCli({
+    relayWsUrl: bound.wsUrl, stateDir: s7StateDir, hostId: opts.coreHostId,
+    deviceId: 'mob-real-s7-u', clientPublicKey: keysU.publicKey,
+    role: 'viewer', deviceToken: seeded.ownerToken,
+  });
+  const pairR = await pairViaCli({
+    relayWsUrl: bound.wsUrl, stateDir: s7StateDir, hostId: opts.coreHostId,
+    deviceId: 'mob-real-s7-r', clientPublicKey: keysR.publicKey,
+    role: 'viewer', deviceToken: seeded.ownerToken, allowedProjects: [opts.coreProjectId],
+  });
+  const store = await HostBridgeStore.openExisting(s7StateDir, opts.coreHostId);
+  const bridge = new HostOutboundBridge({
+    relayWsUrl: bound.wsUrl, relayHostSecret: HOST_SECRET, relayTicketSecret: TICKET_SECRET,
+    localSynodxUrl: opts.coreUrl, store, pingIntervalMs: 60_000,
+  });
+  opts.cleanups.push(() => bridge.stop());
+  await bridge.start();
+
+  const clientUnrest = await connectE2eeClient(opts.cleanups, { bundle: pairU.bundle, clientKeys: keysU });
+  const clientRest = await connectE2eeClient(opts.cleanups, { bundle: pairR.bundle, clientKeys: keysR });
+  const q = `?project=${encodeURIComponent(opts.coreProjectId)}`;
+  const ownerHeaders = { Authorization: `Bearer ${seeded.ownerToken}` };
+  // X-Forwarded-For disables direct-loopback owner bypass so live Core enforces viewer_token redaction.
+  const viewerHeaders = { Authorization: `Bearer ${seeded.viewerToken}`, 'X-Forwarded-For': '127.0.0.1' };
+  const coreOwnerTurns = await fetchCoreJson(`${opts.coreUrl}/api/v1/turns${q}`, ownerHeaders);
+  const coreViewerFeed = await fetchCoreJson(`${opts.coreUrl}/api/v1/mobile/feed${q}`, viewerHeaders);
+  const coreViewerProjects = await fetchCoreJson(`${opts.coreUrl}/api/v1/projects`, viewerHeaders);
+  const coreViewerTurns = await fetchCoreJson(`${opts.coreUrl}/api/v1/turns${q}`, viewerHeaders);
+
+  await assertS7ViewerParity({
+    clientUnrest, clientRest, allowedProject: opts.coreProjectId,
+    coreViewerFeed, coreViewerProjects, coreOwnerTurns, coreViewerTurns, secrets: seeded.secrets,
+  });
+  await assertS7NegativeRejections({
+    clientUnrest, clientRest, allowedProject: opts.coreProjectId, disallowedProject: seeded.otherProjectId,
+  });
+  return {
+    viewer_parity_ok: true,
+    turns_actor_id_omitted: true,
+    unrestricted_inbox_viewer_ok: true,
+    restricted_unscoped_inbox_403: true,
+    viewer_write_403: true,
+    disallowed_project_403: true,
+  };
+}
+
 async function runRealCoreMode() {
   const pythonBin = process.env.SYNODX_PYTHON || 'python';
   if (!isSynodxPythonAvailable(pythonBin)) {
@@ -2944,6 +3564,17 @@ async function runRealCoreMode() {
       tree: core.tree,
       port: core.port,
     });
+    const s7Rbac = await runRealCoreS7RbacSuite({
+      cleanups,
+      pythonBin,
+      childEnv: isolated.childEnv,
+      tmpRoot: isolated.tmpRoot,
+      gitTemplateDir: isolated.gitTemplateDir,
+      primaryProjectRoot: isolated.tmpProject,
+      coreUrl: core.url,
+      coreHostId,
+      coreProjectId: expectedProjectId,
+    });
     await assertCoreLivenessAndOwnership(core.tree, core.port, 'real_core_pre_accept');
     const negativeControlsPassed = runDeterministicNegativeControls(coreHostId, expectedProjectId);
     return {
@@ -2955,6 +3586,7 @@ async function runRealCoreMode() {
       native_feed_http_200: gate.native_feed_http_200,
       fallback_requests: gate.fallback_requests,
       negative_controls_passed: negativeControlsPassed,
+      s7_rbac: s7Rbac,
     };
   }, cleanups);
   console.log(JSON.stringify(passedResult, null, 2));
